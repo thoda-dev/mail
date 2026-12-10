@@ -103,11 +103,6 @@ impl FolderRole {
             _ => return None,
         })
     }
-
-    /// La liste principale couvre tous les dossiers sauf ceux-ci.
-    pub fn hidden_from_list(self) -> bool {
-        matches!(self, Self::Trash | Self::Junk | Self::All)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -157,8 +152,7 @@ pub struct Account {
     pub view_mode: ViewMode,
 }
 
-/// Données nécessaires pour créer un compte. Le secret (mot de passe, clé API)
-/// ne passe jamais par ici : il va dans le trousseau de l'OS.
+/// Données pour créer un compte. Le secret (mot de passe, clé API) n'y passe jamais : il va dans le trousseau de l'OS.
 #[derive(Debug, Clone)]
 pub struct NewAccount {
     pub kind: AccountKind,
@@ -179,8 +173,7 @@ pub struct RemoteFolder {
     pub role: Option<FolderRole>,
 }
 
-/// Point de reprise de la synchro d'un dossier. Chaque fournisseur utilise les
-/// champs qui le concernent (UID/MODSEQ pour IMAP, jeton opaque pour Resend).
+/// Point de reprise de la synchro d'un dossier : UID/MODSEQ pour IMAP, jeton opaque pour Resend.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncCursor {
     pub uidvalidity: Option<i64>,
@@ -214,11 +207,26 @@ pub struct IncomingMessage {
 /// Résultat d'une passe de synchro sur un dossier.
 #[derive(Debug, Clone, Default)]
 pub struct FolderDelta {
-    /// Messages nouveaux ou modifiés.
-    pub upserts: Vec<IncomingMessage>,
+    /// Les identifiants distants ont changé de sens (UIDVALIDITY IMAP) : les emplacements locaux du dossier sont oubliés avant d'appliquer le delta.
+    pub reset: bool,
+    /// Liste complète des identifiants côté serveur, si le fournisseur la connaît : tout emplacement local absent a disparu.
+    pub present: Option<Vec<String>>,
     /// Identifiants distants disparus du dossier.
     pub removed: Vec<String>,
+    /// Messages nouveaux ou modifiés.
+    pub upserts: Vec<IncomingMessage>,
+    /// Flags changés sur des messages déjà connus, sans renvoyer tout le message.
+    pub flags: Vec<FlagUpdate>,
+    /// Lot partiel : le moteur rappelle le fournisseur avec le nouveau curseur, et la boîte s'affiche au fur et à mesure.
+    pub has_more: bool,
     pub cursor: SyncCursor,
+}
+
+/// État lu / non lu d'un message déjà synchronisé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagUpdate {
+    pub remote_id: String,
+    pub is_unread: bool,
 }
 
 /// Modification de flags à appliquer.

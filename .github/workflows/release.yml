@@ -1,9 +1,6 @@
 name: Release
 
-# Pushed by `pnpm release` (scripts/release.mjs): vX.Y.Z for a stable version, vX.Y.Z-beta.N for a
-# beta. Builds the app for macOS, Windows and Linux into a *draft* release. Publishing the draft is a
-# human click, after reading the notes and checking every build landed — and it is that click, not
-# this workflow, that hands the version to the auto-updater (updater-manifests.yml).
+# Tag pushed by `pnpm release` (vX.Y.Z or vX.Y.Z-beta.N): builds every platform into a draft release. Publishing the draft by hand is what hands the version to the auto-updater (updater-manifests.yml).
 
 on:
   push:
@@ -32,8 +29,7 @@ jobs:
             exit 1
           fi
 
-      # The notes pnpm release wrote into CHANGELOG.md for this version: the section from its
-      # "## vX.Y.Z" heading down to the next one.
+      # The CHANGELOG.md section from "## vX.Y.Z" to the next heading.
       - name: Create the draft
         id: create
         env:
@@ -101,8 +97,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # MSI (Windows) and RPM (Linux) reject a "-beta.N" version, so betas ship NSIS, AppImage and
-      # deb only. Auto-update relies on NSIS, AppImage and the .app anyway.
+      # MSI and RPM reject a "-beta.N" version: betas ship NSIS, AppImage and deb only.
       - name: Bundles to build
         id: bundles
         shell: bash
@@ -115,21 +110,41 @@ jobs:
             echo "args=" >> "$GITHUB_OUTPUT"
           fi
 
+      # Same secrets as Pairwise: Developer ID certificate (CSC_LINK, CSC_KEY_PASSWORD) and App Store Connect API key (APPLE_API_KEY with the .p8 content, APPLE_API_KEY_ID, APPLE_API_ISSUER). Without them the build is unsigned.
+      - name: Apple signing and notarization
+        if: runner.os == 'macOS'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -z "$CSC_LINK" ] || [ -z "$APPLE_API_KEY_CONTENT" ]; then
+            echo "::warning::No Apple certificate or API key in the secrets: the macOS build is not signed nor notarized."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/apple-api-key.p8"
+          printf '%s' "$APPLE_API_KEY_CONTENT" > "$key"
+          # Tauri reads these: the certificate is imported in a temporary keychain and its identity used to sign. APPLE_SIGNING_IDENTITY makes the build fail if that identity is not a Developer ID one, which notarization requires.
+          {
+            echo "APPLE_CERTIFICATE<<CERT_EOF"
+            echo "$CSC_LINK"
+            echo "CERT_EOF"
+            echo "APPLE_CERTIFICATE_PASSWORD=$CSC_KEY_PASSWORD"
+            echo "APPLE_SIGNING_IDENTITY=Developer ID Application"
+            echo "APPLE_API_KEY=$APPLE_API_KEY_ID"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+            echo "APPLE_API_KEY_PATH=$key"
+          } >> "$GITHUB_ENV"
+
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Update signing (required): see the README, "Update signing keys".
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Apple signing and notarization (later, needs a paid developer account):
-          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # APPLE_ID: ${{ secrets.APPLE_ID }}
-          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Windows code signing (later, needs a certificate): bundle.windows in tauri.conf.json
-          # (certificateThumbprint or signCommand).
+          # Windows code signing (later, needs a certificate): bundle.windows in tauri.conf.json (certificateThumbprint or signCommand).
         with:
           releaseId: ${{ needs.draft.outputs.release-id }}
           uploadUpdaterJson: true

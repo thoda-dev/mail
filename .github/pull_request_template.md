@@ -2,8 +2,7 @@
 
 Closes #
 
-<!-- Every pull request has to close an issue — CI checks it. Open one first if it doesn't exist
-     yet, so the discussion happens before the work. Then one or two sentences here. -->
+<!-- Every pull request has to close an issue — CI checks it. Open one first if it doesn't exist yet, so the discussion happens before the work. Then one or two sentences here. -->
 
 ## Why
 
@@ -19,8 +18,7 @@ Closes #
 
 ## AI assistance
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md#ai-assistance). Disclosure is not held against you: it tells
-the reviewer where to look hardest.
+See [CONTRIBUTING.md](../CONTRIBUTING.md#ai-assistance). Disclosure is not held against you: it tells the reviewer where to look hardest.
 
 - [ ] No AI tool was used
 - [ ] An AI tool was used — which one, and roughly how much of the change:

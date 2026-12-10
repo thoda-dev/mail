@@ -11,10 +11,7 @@ watch(open, async (isOpen) => {
 </script>
 
 <template>
-  <!--
-    Mentions légales appropriées (GPL-3.0, articles 5 d et 7 b) :
-    les versions modifiées doivent conserver ce contenu, crédit compris (voir NOTICE).
-  -->
+  <!-- Mentions légales (GPL-3.0, articles 5 d et 7 b) : les versions modifiées doivent les conserver, crédit compris (voir NOTICE). -->
   <UModal
     v-model:open="open"
     title="À propos de Thoda Mail"
@@ -38,8 +35,7 @@ watch(open, async (isOpen) => {
           >github.com/thoda-dev/mail</a>
         </p>
         <p class="text-toned">
-          © 2026 Thomas — thoda.dev. Logiciel libre sous licence GNU GPL version 3 ou ultérieure,
-          avec une condition d’attribution (fichier NOTICE). Fourni sans aucune garantie.
+          © 2026 Thomas — thoda.dev. Logiciel libre sous licence GNU GPL version 3 ou ultérieure, avec une condition d’attribution (fichier NOTICE). Fourni sans aucune garantie.
         </p>
       </div>
     </template>

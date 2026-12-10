@@ -1,0 +1,292 @@
+//! Tests contre un vrai serveur IMAP : le conteneur Dovecot de `tests/dovecot-test.conf`.
+//!
+//! ```sh
+//! podman run -d --rm --name thoda-dovecot -e USER_PASSWORD=pass -p 31143:31143 \
+//!   -v "$PWD/crates/thoda-imap/tests/dovecot-test.conf:/etc/dovecot/conf.d/thoda-test.conf:ro" \
+//!   docker.io/dovecot/dovecot:latest
+//! THODA_TEST_IMAP=127.0.0.1:31143 cargo test -p thoda-imap live
+//! ```
+//!
+//! Sans `THODA_TEST_IMAP`, ces tests ne font rien. Chaque test prend un utilisateur neuf : Dovecot accepte n'importe quel nom avec le mot de passe `pass`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::{StreamExt, TryStreamExt};
+use thoda_core::{FolderRole, MailProvider, RemoteFolder, SyncCursor};
+
+use crate::config::{Security, ServerConfig};
+use crate::connect::{Session, connect};
+use crate::provider::ImapProvider;
+
+const PASSWORD: &str = "pass";
+
+fn server() -> Option<ServerConfig> {
+    let target = std::env::var("THODA_TEST_IMAP").ok()?;
+    let (host, port) = target.rsplit_once(':')?;
+    // Les tests tournent en parallèle : l'horloge seule peut donner deux fois le même nom.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    Some(ServerConfig {
+        host: host.into(),
+        port: port.parse().ok()?,
+        security: Security::None,
+        username: format!("test{nanos}x{n}"),
+    })
+}
+
+fn mail(n: usize, subject: &str) -> String {
+    format!(
+        "From: Julien <julien@exemple.fr>\r\nTo: moi@exemple.fr\r\nSubject: {subject}\r\n\
+         Message-ID: <m{n}@exemple.fr>\r\nDate: Tue, 1 Dec 2026 10:{:02}:00 +0100\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\nCorps {n}\r\n",
+        n % 60
+    )
+}
+
+async fn append(session: &mut Session, mailbox: &str, count: usize) {
+    for n in 1..=count {
+        session
+            .append(mailbox, None, None, mail(n, &format!("Message {n}")))
+            .await
+            .unwrap();
+    }
+}
+
+async fn inbox(provider: &ImapProvider) -> RemoteFolder {
+    provider
+        .list_folders()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.role == Some(FolderRole::Inbox))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn live_folders_and_incremental_sync() {
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    admin.create("Projets/&AMk-t&AOk-").await.unwrap();
+    append(&mut admin, "INBOX", 3).await;
+
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+    let folders = provider.list_folders().await.unwrap();
+    let names: Vec<_> = folders
+        .iter()
+        .map(|f| (f.display_name.as_str(), f.role))
+        .collect();
+    assert_eq!(names[0], ("Inbox", Some(FolderRole::Inbox)));
+    assert!(names.contains(&("Envoyés", Some(FolderRole::Sent))));
+    assert!(names.contains(&("Corbeille", Some(FolderRole::Trash))));
+    assert!(names.contains(&("Projets / Été", None)));
+
+    let inbox = inbox(&provider).await;
+    let first = provider
+        .sync_folder(&inbox, &SyncCursor::default())
+        .await
+        .unwrap();
+    assert_eq!(first.upserts.len(), 3);
+    assert!(!first.has_more && !first.reset);
+    assert!(first.upserts.iter().all(|m| m.is_unread));
+    let third = first.upserts.iter().find(|m| m.remote_id == "3").unwrap();
+    assert_eq!(third.subject, "Message 3");
+    assert_eq!(third.text_plain.as_deref().map(str::trim), Some("Corps 3"));
+
+    // Rien de neuf.
+    let idle = provider.sync_folder(&inbox, &first.cursor).await.unwrap();
+    assert!(idle.upserts.is_empty() && idle.flags.is_empty());
+
+    // Lu sur un autre appareil, un nouveau message, un message supprimé.
+    admin.select("INBOX").await.unwrap();
+    let _: Vec<_> = admin
+        .uid_store("1", "+FLAGS (\\Seen)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let _: Vec<_> = admin
+        .uid_store("2", "+FLAGS (\\Deleted)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let _: Vec<_> = admin.expunge().await.unwrap().try_collect().await.unwrap();
+    admin
+        .append("INBOX", None, None, mail(4, "Message 4"))
+        .await
+        .unwrap();
+
+    let next = provider.sync_folder(&inbox, &idle.cursor).await.unwrap();
+    let subjects: Vec<_> = next.upserts.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Message 4"]);
+    assert_eq!(next.flags.len(), 1);
+    assert_eq!(
+        (next.flags[0].remote_id.as_str(), next.flags[0].is_unread),
+        ("1", false)
+    );
+    assert_eq!(
+        next.present.as_deref(),
+        Some(&["1".to_owned(), "3".into(), "4".into()][..])
+    );
+}
+
+#[tokio::test]
+async fn live_big_mailbox_arrives_in_batches() {
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    append(&mut admin, "INBOX", 230).await;
+
+    let provider = ImapProvider::new(server, PASSWORD.into());
+    let inbox = inbox(&provider).await;
+    let first = provider
+        .sync_folder(&inbox, &SyncCursor::default())
+        .await
+        .unwrap();
+    assert_eq!(first.upserts.len(), 200);
+    assert!(first.has_more);
+    assert_eq!(first.present.as_ref().map(Vec::len), Some(230));
+
+    // Arrivé pendant l'import : pris à la passe suivante, pas perdu. Idem pour un message du premier lot lu ailleurs.
+    admin
+        .append("INBOX", None, None, mail(999, "Arrivé pendant l'import"))
+        .await
+        .unwrap();
+    admin.select("INBOX").await.unwrap();
+    let _: Vec<_> = admin
+        .uid_store("230", "+FLAGS (\\Seen)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+    let second = provider.sync_folder(&inbox, &first.cursor).await.unwrap();
+    assert_eq!(second.upserts.len(), 30);
+    assert!(!second.has_more);
+    assert_eq!(
+        second.present, None,
+        "l'inventaire du premier lot sert pour tout l'import"
+    );
+
+    let third = provider.sync_folder(&inbox, &second.cursor).await.unwrap();
+    let subjects: Vec<_> = third.upserts.iter().map(|m| m.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Arrivé pendant l'import"]);
+    assert!(
+        third.flags.iter().any(|f| f.remote_id == "230" && !f.is_unread),
+        "le changement de flag pendant l'import n'est pas perdu : {:?}",
+        third.flags
+    );
+    // Le premier lot a pris les 200 plus récents ; le second, le reste de l'historique.
+    assert!(
+        first
+            .upserts
+            .iter()
+            .all(|m| m.remote_id.parse::<u32>().unwrap() > 30)
+    );
+    assert!(
+        second
+            .upserts
+            .iter()
+            .all(|m| m.remote_id.parse::<u32>().unwrap() <= 30)
+    );
+}
+
+#[tokio::test]
+async fn live_idle_announces_new_mail() {
+    let Some(server) = server() else { return };
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+    let mut hints = provider.watch();
+    // Le temps que la connexion IDLE s'installe.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    append(&mut admin, "INBOX", 1).await;
+    let hint = tokio::time::timeout(Duration::from_secs(10), hints.next()).await;
+    assert!(matches!(hint, Ok(Some(_))), "IDLE a signalé le nouveau message");
+}
+
+/// Moteur de synchro, fournisseur IMAP et cache SQLite ensemble.
+#[tokio::test]
+async fn live_account_sync_end_to_end() {
+    use thoda_core::{AccountKind, NewAccount};
+    use thoda_store::{ListMode, ListQuery, Store};
+
+    struct Silent;
+    impl thoda_sync::EventSink for Silent {
+        fn mail_changed(&self, _: thoda_core::AccountId, _: Vec<thoda_core::ThreadId>) {}
+        fn sync_status(&self, _: thoda_core::AccountId, _: bool, _: Option<String>) {}
+    }
+
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    // Un fil : la question dans la boîte de réception, ma réponse dans Envoyés.
+    admin
+        .append(
+            "INBOX",
+            None,
+            None,
+            "From: Julien <julien@exemple.fr>\r\nTo: moi@exemple.fr\r\nSubject: Devis\r\n\
+             Message-ID: <q@exemple.fr>\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\n\r\nCombien ?\r\n",
+        )
+        .await
+        .unwrap();
+    admin
+        .append(
+            "Sent",
+            Some("(\\Seen)"),
+            None,
+            "From: Moi <moi@exemple.fr>\r\nTo: julien@exemple.fr\r\nSubject: Re: Devis\r\n\
+             Message-ID: <r@exemple.fr>\r\nIn-Reply-To: <q@exemple.fr>\r\nReferences: <q@exemple.fr>\r\n\
+             Date: Tue, 1 Dec 2026 11:00:00 +0100\r\n\r\n1200 euros.\r\n",
+        )
+        .await
+        .unwrap();
+
+    let store = Store::open_in_memory().await.unwrap();
+    let id = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "Test".into(),
+            email: "moi@exemple.fr".into(),
+            display_name: None,
+            color: "#000".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let account = store.account(id).await.unwrap();
+    let provider = ImapProvider::new(server, PASSWORD.into());
+
+    thoda_sync::sync_account(&store, &provider, &account, &Silent)
+        .await
+        .unwrap();
+    let threads = store
+        .list_rows(&ListQuery {
+            mode: ListMode::Threads,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(threads.len(), 1, "question et réponse forment un fil");
+    assert_eq!(threads[0].message_count, 2);
+    assert_eq!(threads[0].folders, vec!["Inbox".to_owned(), "Envoyés".to_owned()]);
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 1);
+
+    // Lu sur le téléphone : la passe suivante le reporte.
+    admin.select("INBOX").await.unwrap();
+    let _: Vec<_> = admin
+        .uid_store("1", "+FLAGS (\\Seen)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    thoda_sync::sync_account(&store, &provider, &account, &Silent)
+        .await
+        .unwrap();
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 0);
+}

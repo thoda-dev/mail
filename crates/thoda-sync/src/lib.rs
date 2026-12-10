@@ -1,8 +1,4 @@
-//! Moteur de synchronisation : une tâche par compte, qui interroge son
-//! [`MailProvider`], range les deltas dans le [`Store`] et signale les fils
-//! modifiés via un [`EventSink`] (des événements Tauri dans l'application).
-//!
-//! Le front ne fait jamais de polling : il relit le cache quand on le prévient.
+//! Moteur de synchronisation : une tâche par compte interroge son [`MailProvider`], range les deltas dans le [`Store`] et signale les fils modifiés via un [`EventSink`]. Le front ne fait jamais de polling.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,6 +9,7 @@ use futures::stream::BoxStream;
 use thoda_core::{Account, AccountId, MailProvider, ProviderError, ThreadId, WatchHint};
 use thoda_store::{Store, StoreError};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 /// Intervalle de synchro de secours, quand le fournisseur ne pousse rien.
@@ -36,11 +33,30 @@ pub trait EventSink: Send + Sync + 'static {
     fn sync_status(&self, account: AccountId, syncing: bool, error: Option<String>);
 }
 
+/// Démarrage en préparation (mot de passe en cours de lecture…), annulé si le compte est arrêté entre-temps.
+pub struct Ticket {
+    account: AccountId,
+    generation: u64,
+}
+
+struct Worker {
+    task: JoinHandle<()>,
+    /// Réveille la tâche pour une passe immédiate.
+    wake: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct Workers {
+    running: HashMap<AccountId, Worker>,
+    /// Augmente à chaque arrêt : un ticket plus ancien ne démarre plus rien.
+    generations: HashMap<AccountId, u64>,
+}
+
 pub struct SyncEngine {
     store: Store,
     sink: Arc<dyn EventSink>,
     runtime: Handle,
-    workers: Mutex<HashMap<AccountId, JoinHandle<()>>>,
+    workers: Mutex<Workers>,
 }
 
 impl SyncEngine {
@@ -49,37 +65,104 @@ impl SyncEngine {
             store,
             sink,
             runtime,
-            workers: Mutex::new(HashMap::new()),
+            workers: Mutex::default(),
         }
+    }
+
+    fn workers(&self) -> std::sync::MutexGuard<'_, Workers> {
+        self.workers.lock().expect("verrou des tâches")
     }
 
     /// Lance (ou relance) la tâche de synchro d'un compte.
     pub fn start(&self, account: Account, provider: Arc<dyn MailProvider>) {
-        let store = self.store.clone();
-        let sink = self.sink.clone();
+        let mut workers = self.workers();
+        self.spawn(&mut workers, account, provider);
+    }
+
+    /// À appeler avant une préparation asynchrone, puis [`SyncEngine::start_prepared`].
+    pub fn prepare(&self, account: AccountId) -> Ticket {
+        let generation = self
+            .workers()
+            .generations
+            .get(&account)
+            .copied()
+            .unwrap_or_default();
+        Ticket { account, generation }
+    }
+
+    /// Le compte n'a pas été arrêté depuis [`SyncEngine::prepare`].
+    pub fn is_current(&self, ticket: &Ticket) -> bool {
+        self.workers()
+            .generations
+            .get(&ticket.account)
+            .copied()
+            .unwrap_or_default()
+            == ticket.generation
+    }
+
+    /// Démarre si le compte n'a pas été arrêté depuis [`SyncEngine::prepare`]. Renvoie `false` sinon.
+    pub fn start_prepared(&self, ticket: Ticket, account: Account, provider: Arc<dyn MailProvider>) -> bool {
+        let mut workers = self.workers();
+        let current = workers
+            .generations
+            .get(&ticket.account)
+            .copied()
+            .unwrap_or_default();
+        if current != ticket.generation || account.id != ticket.account {
+            return false;
+        }
+        self.spawn(&mut workers, account, provider);
+        true
+    }
+
+    fn spawn(&self, workers: &mut Workers, account: Account, provider: Arc<dyn MailProvider>) {
         let id = account.id;
         let interval = if provider.capabilities().push {
             PUSH_FALLBACK_INTERVAL
         } else {
             POLL_INTERVAL
         };
-        let handle = self
-            .runtime
-            .spawn(run_worker(store, sink, account, provider, interval));
-        if let Some(previous) = self.workers.lock().expect("verrou des tâches").insert(id, handle) {
-            previous.abort();
+        let wake = Arc::new(Notify::new());
+        let task = self.runtime.spawn(run_worker(
+            self.store.clone(),
+            self.sink.clone(),
+            account,
+            provider,
+            interval,
+            wake.clone(),
+        ));
+        if let Some(previous) = workers.running.insert(id, Worker { task, wake }) {
+            previous.task.abort();
         }
     }
 
+    /// Demande une passe tout de suite, ou juste après celle en cours. `false` si le compte n'a pas de tâche.
+    pub fn sync_now(&self, account: AccountId) -> bool {
+        match self.workers().running.get(&account) {
+            Some(worker) => {
+                worker.wake.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn is_running(&self, account: AccountId) -> bool {
+        self.workers().running.contains_key(&account)
+    }
+
     pub fn stop(&self, account: AccountId) {
-        if let Some(handle) = self.workers.lock().expect("verrou des tâches").remove(&account) {
-            handle.abort();
+        let mut workers = self.workers();
+        *workers.generations.entry(account).or_default() += 1;
+        if let Some(worker) = workers.running.remove(&account) {
+            worker.task.abort();
         }
     }
 
     pub fn stop_all(&self) {
-        for (_, handle) in self.workers.lock().expect("verrou des tâches").drain() {
-            handle.abort();
+        let mut workers = self.workers();
+        for (_, worker) in workers.running.drain() {
+            worker.task.abort();
         }
     }
 }
@@ -96,6 +179,7 @@ async fn run_worker(
     account: Account,
     provider: Arc<dyn MailProvider>,
     interval: Duration,
+    wake: Arc<Notify>,
 ) {
     let mut hints = Some(provider.watch());
     loop {
@@ -109,17 +193,18 @@ async fn run_worker(
         };
         sink.sync_status(account.id, false, error);
 
-        // Flux fermé à la passe précédente (IDLE coupé…) : on se réabonne, au plus
-        // une fois par intervalle, ce qui sert de temporisation.
+        // Flux fermé (IDLE coupé…) : on se réabonne, au plus une fois par intervalle.
         if hints.is_none() {
             hints = Some(provider.watch());
         }
-        wait_for_change(&mut hints, interval, account.id).await;
+        tokio::select! {
+            () = wait_for_change(&mut hints, interval, account.id) => {}
+            () = wake.notified() => {}
+        }
     }
 }
 
-/// Attend un indice de changement du fournisseur, ou à défaut la fin de l'intervalle.
-/// Un flux qui se ferme n'est pas un changement : il est abandonné et l'attente continue.
+/// Attend un indice de changement du fournisseur, ou la fin de l'intervalle. Un flux qui se ferme n'est pas un changement : l'attente continue.
 async fn wait_for_change(
     hints: &mut Option<BoxStream<'static, WatchHint>>,
     interval: Duration,
@@ -145,8 +230,7 @@ async fn wait_for_change(
     tokio::time::sleep_until(deadline).await;
 }
 
-/// Une passe complète sur tous les dossiers d'un compte.
-/// Les changements sont signalés dossier par dossier, pour un affichage progressif.
+/// Une passe complète sur tous les dossiers d'un compte, signalée dossier par dossier.
 pub async fn sync_account(
     store: &Store,
     provider: &dyn MailProvider,
@@ -162,21 +246,22 @@ pub async fn sync_account(
     }
 
     for folder in folders {
-        // Un dossier qui change de rôle (devenu corbeille…) change la visibilité de ses fils.
-        // Ce changement est déjà enregistré : on le signale avant l'appel réseau, qui peut
-        // échouer. Sinon la passe suivante, qui ne voit plus de différence, ne le ferait jamais.
+        // Changement de rôle déjà enregistré : signalé avant l'appel réseau, qui peut échouer, sinon il ne le serait jamais.
         let (folder_id, renamed) = store.upsert_folder(account.id, &folder).await?;
         if !renamed.is_empty() {
             sink.mail_changed(account.id, renamed.into_iter().collect());
         }
-        let cursor = store.folder_cursor(folder_id).await?;
-        let delta = provider.sync_folder(&folder, &cursor).await?;
-
-        // Delta et curseur sont validés ensemble : un échec n'enregistre rien, et la passe
-        // suivante rejoue le delta et signale ses fils.
-        let touched = store.apply_delta(account, folder_id, &delta).await?;
-        if !touched.is_empty() {
-            sink.mail_changed(account.id, touched.into_iter().collect());
+        // Un lot à la fois, signalé dès qu'il est rangé. Après un échec, la passe suivante reprend au dernier lot rangé.
+        loop {
+            let cursor = store.folder_cursor(folder_id).await?;
+            let delta = provider.sync_folder(&folder, &cursor).await?;
+            let touched = store.apply_delta(account, folder_id, &delta).await?;
+            if !touched.is_empty() {
+                sink.mail_changed(account.id, touched.into_iter().collect());
+            }
+            if !delta.has_more {
+                break;
+            }
         }
     }
     store.gc_orphans(account).await?;
@@ -249,8 +334,7 @@ mod tests {
         assert_eq!(store.list_rows(&ListQuery::default()).await.unwrap().len(), 2);
     }
 
-    /// Fournisseur sans dossier, dont le flux de notifications se ferme aussitôt
-    /// (IDLE coupé, par exemple). Il compte les passes de synchro.
+    /// Fournisseur sans dossier dont le flux de notifications se ferme aussitôt. Compte les passes.
     struct ClosedWatch {
         passes: std::sync::atomic::AtomicUsize,
         watches: std::sync::atomic::AtomicUsize,
@@ -333,6 +417,7 @@ mod tests {
             account,
             provider.clone(),
             interval,
+            Arc::default(),
         ));
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -352,12 +437,36 @@ mod tests {
         worker.abort();
     }
 
-    /// Faux serveur : une liste de dossiers modifiable, chacun contenant un message
-    /// non lu livré à la première synchro du dossier.
+    /// « Synchroniser maintenant » lance une passe sans attendre l'intervalle ; demandé pendant une passe, il en relance une juste après.
+    #[tokio::test]
+    async fn manual_sync_runs_a_pass_right_away() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let engine = SyncEngine::new(store, Arc::new(Recorder::default()), Handle::current());
+        let provider = Arc::new(ClosedWatch {
+            passes: 0.into(),
+            watches: 0.into(),
+        });
+        engine.start(account.clone(), provider.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(provider.passes.load(SeqCst), 1);
+
+        assert!(engine.sync_now(account.id));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(provider.passes.load(SeqCst), 2);
+        assert!(!engine.sync_now(account.id + 1), "compte sans tâche");
+        engine.stop_all();
+    }
+
+    /// Faux serveur : des dossiers modifiables, livrant chacun des messages non lus.
     struct FakeServer {
         folders: Mutex<Vec<thoda_core::RemoteFolder>>,
         /// Simule une panne réseau pendant la récupération des messages.
         offline: std::sync::atomic::AtomicBool,
+        /// Nombre de lots par dossier, un message par lot.
+        batches: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeServer {
@@ -373,6 +482,7 @@ mod tests {
             Self {
                 folders: Mutex::new(folders),
                 offline: false.into(),
+                batches: 1.into(),
             }
         }
     }
@@ -398,34 +508,38 @@ mod tests {
             if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(ProviderError::Network("connexion perdue".into()));
             }
-            let done = thoda_core::SyncCursor {
-                token: Some("done".into()),
-                ..Default::default()
-            };
-            if cursor.token.is_some() {
+            // Le jeton compte les lots déjà livrés.
+            let delivered: usize = cursor.token.as_deref().map_or(0, |t| t.parse().unwrap());
+            let batches = self.batches.load(std::sync::atomic::Ordering::SeqCst);
+            if delivered >= batches {
                 return Ok(thoda_core::FolderDelta {
-                    cursor: done,
+                    cursor: cursor.clone(),
                     ..Default::default()
                 });
             }
+            let n = delivered + 1;
             Ok(thoda_core::FolderDelta {
                 upserts: vec![thoda_core::IncomingMessage {
-                    remote_id: "1".into(),
-                    message_id: format!("{}-1@exemple.fr", folder.remote_name),
+                    remote_id: n.to_string(),
+                    message_id: format!("{}-{n}@exemple.fr", folder.remote_name),
                     in_reply_to: None,
                     references: vec![],
-                    subject: format!("Message de {}", folder.remote_name),
+                    subject: format!("Message {n} de {}", folder.remote_name),
                     from: thoda_core::Address::new("Julien", "julien@exemple.fr"),
                     to: vec![],
                     cc: vec![],
-                    date: 1_796_900_000,
+                    date: 1_796_900_000 + n as i64,
                     is_unread: true,
                     has_attachments: false,
                     text_plain: Some("Bonjour".into()),
                     html: None,
                 }],
-                removed: vec![],
-                cursor: done,
+                has_more: n < batches,
+                cursor: thoda_core::SyncCursor {
+                    token: Some(n.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
             })
         }
         async fn fetch_raw(&self, _: &thoda_core::RemoteFolder, _: &str) -> Result<Vec<u8>, ProviderError> {
@@ -492,7 +606,7 @@ mod tests {
 
         let rows = store.list_rows(&ListQuery::default()).await.unwrap();
         assert_eq!(rows.len(), 1, "le message du dossier supprimé disparaît");
-        assert_eq!(rows[0].subject, "Message de INBOX");
+        assert_eq!(rows[0].subject, "Message 1 de INBOX");
         assert_eq!(store.unread_thread_count(None).await.unwrap(), 1);
         assert_eq!(sink.0.lock().unwrap().len(), 1, "le front est prévenu");
     }
@@ -541,5 +655,39 @@ mod tests {
             1,
             "le changement déjà enregistré est signalé"
         );
+    }
+
+    /// Chaque lot est rangé et signalé dès qu'il arrive, jusqu'au dernier.
+    #[tokio::test]
+    async fn batched_folder_is_fetched_whole_and_shown_progressively() {
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let provider = FakeServer::new(&[("INBOX", Some(thoda_core::FolderRole::Inbox))]);
+        provider.batches.store(3, std::sync::atomic::Ordering::SeqCst);
+        let sink = Recorder::default();
+
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+
+        let rows = store.list_rows(&ListQuery::default()).await.unwrap();
+        assert_eq!(rows.len(), 3, "les trois lots sont rangés en une passe");
+        assert_eq!(sink.0.lock().unwrap().len(), 3, "un événement par lot");
+    }
+
+    /// Un compte retiré pendant que son démarrage se prépare (lecture du trousseau) ne doit pas démarrer ensuite.
+    #[tokio::test]
+    async fn stopping_cancels_a_start_still_in_preparation() {
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let engine = SyncEngine::new(store, Arc::new(Recorder::default()), Handle::current());
+
+        let ticket = engine.prepare(account.id);
+        engine.stop(account.id);
+        let provider = Arc::new(FakeServer::new(&[]));
+        assert!(!engine.start_prepared(ticket, account.clone(), provider.clone()));
+        assert!(!engine.is_running(account.id));
+
+        let ticket = engine.prepare(account.id);
+        assert!(engine.start_prepared(ticket, account.clone(), provider));
+        assert!(engine.is_running(account.id));
     }
 }

@@ -1,9 +1,7 @@
 //! Mises à jour automatiques signées (tauri-plugin-updater).
 //!
-//! - Les manifestes sont publiés par la CI dans la release GitHub fixe `updater` :
-//!   `stable.json` (versions stables) et `beta.json` (bêtas et stables).
-//! - Vérification au lancement puis toutes les 6 h ; la mise à jour est téléchargée
-//!   en tâche de fond, puis installée à la fermeture de l'appli ou tout de suite à la demande.
+//! - Manifestes publiés par la CI dans la release GitHub fixe `updater` : `stable.json` et `beta.json`.
+//! - Vérification au lancement puis toutes les 6 h ; téléchargement en tâche de fond, installation à la fermeture ou à la demande.
 //! - Désactivé en développement.
 
 use std::sync::Mutex;
@@ -25,16 +23,13 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 #[derive(Default)]
 pub struct PendingUpdate {
     slot: Mutex<Slot<(Update, Vec<u8>)>>,
-    /// Une seule vérification à la fois : une vérification manuelle lancée pendant la
-    /// vérification automatique attend sa fin, puis retrouve le paquet déjà prêt au lieu
-    /// d'en télécharger un second (et de publier des états contradictoires).
+    /// Une seule vérification à la fois : une vérification manuelle attend l'automatique et retrouve son paquet au lieu d'en télécharger un second.
     running: tokio::sync::Mutex<()>,
 }
 
 /// Emplacement d'une mise à jour téléchargée, lié au canal qui l'a proposée.
 ///
-/// Changer de canal l'invalide, et fait passer la génération à la suivante : un
-/// téléchargement lancé avant le changement est alors refusé à son arrivée.
+/// Changer de canal l'invalide et incrémente la génération : un téléchargement lancé avant le changement est refusé à son arrivée.
 struct Slot<T> {
     generation: u64,
     item: Option<(UpdateChannel, T)>,
@@ -91,16 +86,12 @@ fn emit(app: &AppHandle, status: UpdateStatus) {
 
 /// Vérifie, télécharge si besoin, et signale chaque étape au front.
 ///
-/// Chaque vérification est liée à une génération : si le canal change pendant qu'elle
-/// attend le réseau, elle devient obsolète et ne publie plus rien (ni état, ni erreur).
-/// Sinon, une ancienne vérification bêta pourrait annoncer « téléchargement » ou
-/// « à jour » après la vérification stable, et effacer sa notification.
+/// Si le canal change pendant la vérification, elle devient obsolète et ne publie plus rien : sinon une ancienne vérification bêta pourrait effacer la notification de la stable.
 async fn check_and_download(app: &AppHandle) -> Result<Option<String>, String> {
     let pending = app.state::<PendingUpdate>();
     let _running = pending.running.lock().await;
 
-    // Génération lue avant le canal : un changement de canal entre les deux rend
-    // cette vérification obsolète au lieu de l'associer au mauvais canal.
+    // Génération lue avant le canal : un changement entre les deux rend la vérification obsolète au lieu de l'associer au mauvais canal.
     let started = current_generation(app);
     let channel = Prefs::load(&app.state::<AppState>().store).await.update_channel;
     let (generation, already) = {
@@ -188,8 +179,7 @@ fn current_generation(app: &AppHandle) -> u64 {
         .generation
 }
 
-/// Le canal de mise à jour a changé : la mise à jour en attente ou en cours de
-/// téléchargement est abandonnée, puis le nouveau canal est consulté.
+/// Le canal a changé : abandonne la mise à jour en attente ou en cours, puis consulte le nouveau canal.
 pub fn channel_changed(app: &AppHandle) {
     app.state::<PendingUpdate>()
         .slot
@@ -203,7 +193,7 @@ pub fn channel_changed(app: &AppHandle) {
     });
 }
 
-/// Vérification de fond : l'erreur est déjà publiée (si elle est d'actualité), on la journalise.
+/// Vérification de fond : l'erreur, déjà publiée si elle est d'actualité, est journalisée.
 async fn check_reporting_errors(app: &AppHandle) -> Option<String> {
     check_and_download(app)
         .await
@@ -212,7 +202,6 @@ async fn check_reporting_errors(app: &AppHandle) -> Option<String> {
         .flatten()
 }
 
-/// Vérifications automatiques (hors développement).
 pub fn spawn_periodic_checks(app: AppHandle) {
     if cfg!(debug_assertions) {
         return;
@@ -226,9 +215,7 @@ pub fn spawn_periodic_checks(app: AppHandle) {
     });
 }
 
-/// Installe la mise à jour en attente, s'il y en a une. Appelé à la fermeture de l'appli :
-/// l'utilisateur vient de quitter, l'installateur Windows ne doit donc pas la relancer.
-/// (« Redémarrer maintenant » garde le redémarrage, voir [`restart_to_update`].)
+/// Installe la mise à jour en attente, à la fermeture de l'appli : l'utilisateur vient de quitter, l'installateur Windows ne doit pas la relancer (voir [`restart_to_update`] pour le redémarrage).
 pub fn install_pending(app: &AppHandle) {
     let pending = app.state::<PendingUpdate>().slot.lock().expect("verrou").take();
     if let Some((update, bytes)) = pending {

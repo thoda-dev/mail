@@ -1,5 +1,7 @@
 //! Requêtes de la liste principale (modes Fils et Lignes).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use sqlx::Row;
@@ -18,12 +20,32 @@ pub enum ListMode {
     Lines,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum ListFilter {
+    #[default]
+    All,
+    Unread,
+    /// Ce que j'ai écrit : les fils où j'ai répondu, ou mes seuls messages en mode Lignes.
+    Sent,
+}
+
+impl ListFilter {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Unread => "unread",
+            Self::Sent => "sent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ListQuery {
     /// Comptes à afficher (None : tous).
     pub accounts: Option<Vec<AccountId>>,
-    pub unread_only: bool,
+    pub filter: ListFilter,
     pub mode: ListMode,
     /// Fil ouvert : reste visible en mode Non lus tant qu'il a le focus.
     pub keep_thread: Option<ThreadId>,
@@ -51,8 +73,7 @@ pub struct ListRow {
     pub from_me: bool,
 }
 
-/// Badges de dossier (tableau JSON) des messages `fm` qui vérifient `$scope`.
-/// La boîte de réception vient en premier, puis les autres par ordre alphabétique.
+/// Badges de dossier (tableau JSON) des messages `fm` qui vérifient `$scope` : la boîte de réception d'abord, puis l'ordre alphabétique.
 macro_rules! folders_of {
     ($scope:literal) => {
         concat!(
@@ -62,7 +83,7 @@ macro_rules! folders_of {
                  JOIN folders f ON f.id = l.folder_id
                  WHERE ",
             $scope,
-            " AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all'))
+            " AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all') OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations l2 JOIN folders f2 ON f2.id = l2.folder_id WHERE l2.message_id = fm.id AND (f2.role IS NULL OR f2.role <> 'all'))))
                  ORDER BY is_inbox DESC, name))"
         )
     };
@@ -92,13 +113,16 @@ impl Store {
              FROM threads t JOIN accounts a ON a.id = t.account_id
              WHERE t.message_count > 0
                AND (?1 IS NULL OR t.account_id IN (SELECT value FROM json_each(?1)))
-               AND (?2 = 0 OR t.unread_count > 0 OR t.id = ?3)
+               AND (?2 = 'all' OR (?2 = 'unread' AND (t.unread_count > 0 OR t.id = ?3))
+                    OR (?2 = 'sent' AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 1 AND ",
+            visible_message!(),
+            ")))
              ORDER BY t.last_date DESC, t.id DESC
              LIMIT ?4"
         );
         let rows = sqlx::query(sql)
             .bind(accounts)
-            .bind(q.unread_only)
+            .bind(q.filter.as_str())
             .bind(q.keep_thread)
             .bind(limit)
             .fetch_all(&self.pool)
@@ -135,13 +159,13 @@ impl Store {
             visible_message!(),
             "
                AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
-               AND (?2 = 0 OR m.is_unread = 1 OR m.thread_id = ?3)
+               AND (?2 = 'all' OR (?2 = 'unread' AND (m.is_unread = 1 OR m.thread_id = ?3)) OR (?2 = 'sent' AND m.is_from_me = 1))
              ORDER BY m.date DESC, m.id DESC
              LIMIT ?4"
         );
         let rows = sqlx::query(sql)
             .bind(accounts)
-            .bind(q.unread_only)
+            .bind(q.filter.as_str())
             .bind(q.keep_thread)
             .bind(limit)
             .fetch_all(&self.pool)
@@ -179,6 +203,19 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok(n)
+    }
+}
+
+impl Store {
+    /// Fils non lus de chaque compte qui en a.
+    pub async fn unread_by_account(&self) -> Result<HashMap<AccountId, i64>> {
+        Ok(sqlx::query_as(
+            "SELECT t.account_id, COUNT(*) FROM threads t WHERE t.message_count > 0 AND t.unread_count > 0 GROUP BY t.account_id",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
     }
 }
 

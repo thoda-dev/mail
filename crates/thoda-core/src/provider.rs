@@ -21,16 +21,14 @@ pub enum ProviderError {
 
 /// Abstraction d'un type de compte (IMAP/SMTP, Resend, plus tard Proton, JMAP…).
 ///
-/// Le moteur de synchro ne parle qu'à ce trait. Un fournisseur ne touche jamais
-/// au cache local : il renvoie des deltas, que le moteur range dans SQLite.
+/// Le moteur de synchro ne parle qu'à ce trait. Un fournisseur ne touche jamais au cache : il renvoie des deltas, que le moteur range.
 #[async_trait]
 pub trait MailProvider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
 
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>, ProviderError>;
 
-    /// Renvoie ce qui a changé dans `folder` depuis `cursor`
-    /// (curseur par défaut : synchro initiale).
+    /// Ce qui a changé dans `folder` depuis `cursor` (curseur par défaut : synchro initiale).
     async fn sync_folder(
         &self,
         folder: &RemoteFolder,
@@ -57,7 +55,6 @@ pub trait MailProvider: Send + Sync {
 
     async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError>;
 
-    /// Flux d'indices de changement (IDLE pour IMAP). Un flux qui ne produit
-    /// jamais rien est valide : le moteur synchronise aussi à intervalle régulier.
+    /// Flux d'indices de changement (IDLE pour IMAP). Un flux muet est valide : le moteur synchronise aussi à intervalle régulier.
     fn watch(&self) -> BoxStream<'static, WatchHint>;
 }

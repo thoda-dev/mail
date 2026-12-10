@@ -8,10 +8,7 @@ function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1)
 }
 
-/**
- * Date courte de la liste, comme dans la maquette :
- * « 09:14 » aujourd'hui, « Hier », « Lun. » dans la semaine, « 8 déc. » cette année, sinon « 8 déc. 2025 ».
- */
+/** Date courte de la liste : « 09:14 », « Hier », « Lun. », « 8 déc. » ou « 8 déc. 2025 ». */
 export function formatListDate(unixSeconds: number, now: Date = new Date()): string {
   const date = new Date(unixSeconds * 1000)
   const days = Math.round((startOfDay(now) - startOfDay(date)) / DAY)

@@ -1,6 +1,19 @@
 <script setup lang="ts">
+defineEmits<{ addAccount: [] }>()
+
 const mail = useMailStore()
 const loadingDemo = ref(false)
+
+const failures = computed(() =>
+  Object.entries(mail.syncErrors).flatMap(([id, message]) => {
+    const account = mail.accounts.find(a => a.id === Number(id))
+    return account ? [{ account, message }] : []
+  }),
+)
+
+const syncingLabels = computed(() =>
+  mail.accounts.filter(a => mail.syncing.has(a.id)).map(a => a.label),
+)
 
 async function loadDemo() {
   loadingDemo.value = true
@@ -20,6 +33,18 @@ async function loadDemo() {
       class="m-5 rounded-md bg-(--thoda-warn-bg) px-3 py-2 text-xs text-warning"
     >
       {{ mail.error }}
+    </div>
+
+    <div
+      v-for="failure in failures"
+      :key="failure.account.id"
+      class="mx-5 mt-3 flex items-start gap-2 rounded-md bg-(--thoda-warn-bg) px-3 py-2 text-xs text-warning"
+    >
+      <UIcon
+        name="i-lucide-circle-alert"
+        class="mt-px size-3.5 shrink-0"
+      />
+      <span><strong>{{ failure.account.label }}</strong> ({{ failure.account.email }}) : {{ failure.message }}</span>
     </div>
 
     <template v-if="mail.rows.length">
@@ -42,22 +67,46 @@ async function loadDemo() {
         Aucun compte pour l’instant
       </p>
       <p class="text-muted">
-        L’ajout de comptes IMAP arrive au jalon 2. En attendant, tu peux charger les fils de la maquette pour voir l’interface.
+        Ajoute une adresse et son mot de passe : Thoda Mail trouve les réglages et télécharge tes messages, les plus récents d’abord.
       </p>
       <UButton
-        label="Charger les données de démonstration"
+        label="Ajouter un compte"
+        icon="i-lucide-user-plus"
+        @click="$emit('addAccount')"
+      />
+      <UButton
+        label="Ou voir l’interface avec des données de démonstration"
         color="neutral"
-        variant="outline"
+        variant="link"
+        size="sm"
         :loading="loadingDemo"
         @click="loadDemo"
       />
     </div>
 
     <p
-      v-else-if="mail.ready && mail.prefs.unreadOnly"
+      v-else-if="mail.ready && syncingLabels.length"
+      class="mx-5 my-16 flex items-center justify-center gap-2 text-center text-muted"
+    >
+      <UIcon
+        name="i-lucide-loader-circle"
+        class="size-4 animate-spin"
+      />
+      Synchronisation de {{ syncingLabels.join(', ') }}…
+    </p>
+
+    <p
+      v-else-if="mail.ready && mail.prefs.filter === 'unread'"
       class="mx-5 my-16 text-center text-muted"
     >
       Rien de non lu dans les comptes affichés.
+    </p>
+
+    <p
+      v-else-if="mail.ready && mail.prefs.filter === 'sent'"
+      class="mx-5 my-16 text-center text-muted"
+    >
+      Aucun message envoyé dans les comptes affichés.
     </p>
 
     <p

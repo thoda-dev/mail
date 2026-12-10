@@ -55,7 +55,5 @@ body:
     attributes:
       label: Relevant logs
       description: >
-        macOS `~/Library/Logs/dev.thoda.mail/`, Windows `%LOCALAPPDATA%\dev.thoda.mail\logs\`,
-        Linux `~/.local/share/dev.thoda.mail/logs/`. They can contain addresses and subjects:
-        redact anything personal — this issue is public.
+        macOS `~/Library/Logs/dev.thoda.mail/`, Windows `%LOCALAPPDATA%\dev.thoda.mail\logs\`, Linux `~/.local/share/dev.thoda.mail/logs/`. They can contain addresses and subjects: redact anything personal — this issue is public.
       render: shell

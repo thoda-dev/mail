@@ -1,25 +1,19 @@
 # Thoda Mail
 
-[![CI](https://github.com/thoda-dev/mail/actions/workflows/ci.yml/badge.svg)](https://github.com/thoda-dev/mail/actions/workflows/ci.yml)
-[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![CI](https://github.com/thoda-dev/mail/actions/workflows/ci.yml/badge.svg)](https://github.com/thoda-dev/mail/actions/workflows/ci.yml) [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 > One list, one drawer, your keyboard.
 
 A clean, keyboard-first desktop mail client. Open source, for macOS, Linux and Windows.
 
-- **Uncluttered.** A single list, two filters and a reading drawer. Everything else goes through the
-  command palette (`⌘K` / `Ctrl+K`).
+- **Uncluttered.** A single list, two filters and a reading drawer. Everything else goes through the command palette (`⌘K` / `Ctrl+K`).
 - **Next to no setup.** An address and a password; the app works out the rest.
 - **Private by default.** Sanitized HTML, remote images blocked, a plain-text mode.
-- **Local-first.** Everything is cached locally in SQLite: the app opens instantly and search works
-  offline.
+- **Local-first.** Everything is cached locally in SQLite: the app opens instantly and search works offline.
 
-Built with [Tauri 2](https://tauri.app), [Nuxt 4](https://nuxt.com) and [Nuxt UI](https://ui.nuxt.com).
-The interface is in French for now.
+Built with [Tauri 2](https://tauri.app), [Nuxt 4](https://nuxt.com) and [Nuxt UI](https://ui.nuxt.com). The interface is in French for now.
 
-> **Status: milestone 1 (foundation).** The interface, the local cache, the sync engine and signed
-> auto-updates are in place. Adding IMAP accounts comes with milestone 2: until then, the command
-> palette can load demo data. See [ROADMAP.md](ROADMAP.md).
+> **Status: milestone 2 (IMAP).** Add an IMAP account from its address and password; the app finds the server settings, then downloads your mail newest first and keeps it in sync (IDLE, CONDSTORE). Reading a message in full comes with milestone 3, writing with milestone 4. See [ROADMAP.md](ROADMAP.md).
 
 ---
 
@@ -34,23 +28,15 @@ Download the latest version from the [Releases](https://github.com/thoda-dev/mai
 | Linux | `.AppImage` | yes |
 | Linux | `.deb`, `.rpm` | no: through your package manager |
 
-The binaries are not signed by Apple or Microsoft yet:
+The macOS app is signed and notarized by Apple. The Windows installer is not signed yet: SmartScreen shows "Windows protected your PC", click *More info*, then *Run anyway*.
 
-- **macOS**: on first launch, macOS says the app can't be opened. Open *System Settings → Privacy &
-  Security* and click *Open Anyway*. Or, in a terminal:
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/Thoda Mail.app"
-  ```
-- **Windows**: SmartScreen shows "Windows protected your PC". Click *More info*, then *Run anyway*.
-- **Linux (AppImage)**: `chmod +x Thoda.Mail_*.AppImage`, then run the file.
+On Linux, make the AppImage executable (`chmod +x Thoda.Mail_*.AppImage`), then run it.
 
-Updates are checked at launch and every 6 hours, and install when you quit the app. The command
-palette also offers to check for updates now and to switch to the beta channel.
+Updates are checked at launch and every 6 hours, and install when you quit the app. The command palette also offers to check for updates now and to switch to the beta channel.
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the setup, the checks and the commit conventions. In
-short:
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the setup, the checks and the commit conventions. In short:
 
 ```sh
 pnpm install
@@ -66,10 +52,10 @@ src-tauri/               Tauri application: commands, events, updates
 crates/thoda-core/       Model, MailProvider trait, threading, demo provider
 crates/thoda-store/      SQLite cache (sqlx): schema, queries, FTS5 search
 crates/thoda-sync/       Sync engine: one task per account, events to the front end
+crates/thoda-imap/       IMAP provider and automatic configuration
 ```
 
-Sync runs in Rust and writes to SQLite. The front end never polls: it receives a `mailChanged`
-event and reads the cache again.
+Sync runs in Rust and writes to SQLite. The front end never polls: it receives a `mailChanged` event and reads the cache again.
 
 ## Releasing
 
@@ -83,16 +69,14 @@ Updates are signed: the app refuses an update whose signature doesn't match.
 pnpm tauri signer generate -w ~/.tauri/thoda-mail.key
 ```
 
-1. Copy the public key it prints (or the contents of `~/.tauri/thoda-mail.key.pub`) into
-   `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
-2. In the repository's GitHub secrets (*Settings → Secrets and variables → Actions*), create
-   `TAURI_SIGNING_PRIVATE_KEY` (the contents of `~/.tauri/thoda-mail.key`) and
-   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-3. Keep the private key out of the repository and back it up: if it is lost, installed copies can
-   no longer be updated.
+1. Copy the public key it prints (or the contents of `~/.tauri/thoda-mail.key.pub`) into `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+2. In the repository's GitHub secrets (*Settings → Secrets and variables → Actions*), create `TAURI_SIGNING_PRIVATE_KEY` (the contents of `~/.tauri/thoda-mail.key`) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+3. Keep the private key out of the repository and back it up: if it is lost, installed copies can no longer be updated.
+
+### macOS signing and notarization
+
+Same secrets as Pairwise, in this repository's GitHub secrets: `CSC_LINK` (the Developer ID Application certificate, `.p12` in base64), `CSC_KEY_PASSWORD`, `APPLE_API_KEY` (the content of the App Store Connect `.p8` key), `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. Without them, the release still builds, unsigned.
 
 ## License
 
-[GNU GPL version 3 or later](LICENSE), with an attribution term (section 7(b), see
-[NOTICE](NOTICE)): any modified or redistributed version must keep "Based on Thoda Mail", with the
-link to this repository, in its About window.
+[GNU GPL version 3 or later](LICENSE), with an attribution term (section 7(b), see [NOTICE](NOTICE)): any modified or redistributed version must keep "Based on Thoda Mail", with the link to this repository, in its About window.

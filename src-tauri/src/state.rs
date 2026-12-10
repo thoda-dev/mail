@@ -1,40 +1,134 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use specta::Type;
 
 use tauri::AppHandle;
 use tauri_specta::Event;
 use thoda_core::demo::DemoProvider;
 use thoda_core::{Account, AccountId, AccountKind, MailProvider, ThreadId};
+use thoda_imap::{ImapAccountConfig, ImapProvider};
 use thoda_store::Store;
 use thoda_sync::{EventSink, SyncEngine};
 
+use crate::credentials;
 use crate::events::{MailChanged, SyncStatus};
 
 pub struct AppState {
     pub store: Store,
-    pub engine: SyncEngine,
+    pub engine: Arc<SyncEngine>,
+    pub sink: Arc<TauriSink>,
+    pub account_locks: crate::accounts::AccountLocks,
 }
 
 impl AppState {
-    /// Lance la synchro d'un compte, si son type est déjà pris en charge.
+    /// Lance la synchro d'un compte, si son type est pris en charge. Une erreur de trousseau s'affiche comme une erreur de synchro.
     pub fn start_sync(&self, account: Account) {
-        if let Some(provider) = provider_for(&account) {
-            self.engine.start(account, provider);
+        match account.kind {
+            AccountKind::Demo => {
+                if let Some(p) = DemoProvider::for_email(&account.email) {
+                    self.engine.start(account, Arc::new(p));
+                }
+            }
+            AccountKind::Imap => {
+                let engine = self.engine.clone();
+                let sink = self.sink.clone();
+                let store = self.store.clone();
+                // Le trousseau peut attendre une autorisation : un retrait pendant ce temps annule le démarrage.
+                let ticket = engine.prepare(account.id);
+                tauri::async_runtime::spawn(async move {
+                    match imap_provider(&store, &account).await {
+                        Ok(p) => {
+                            engine.start_prepared(ticket, account, p);
+                        }
+                        Err(e) if engine.is_current(&ticket) => {
+                            log::warn!("compte {} : {e}", account.id);
+                            sink.sync_status(account.id, false, Some(e));
+                        }
+                        Err(_) => {}
+                    }
+                });
+            }
+            // Jalon 6.
+            AccountKind::Resend => {}
         }
     }
 }
 
-/// Fournisseur correspondant à un compte. IMAP arrive au jalon 2, Resend au jalon 6.
-fn provider_for(account: &Account) -> Option<Arc<dyn MailProvider>> {
-    match account.kind {
-        AccountKind::Demo => {
-            DemoProvider::for_email(&account.email).map(|p| Arc::new(p) as Arc<dyn MailProvider>)
-        }
-        AccountKind::Imap | AccountKind::Resend => None,
-    }
+async fn imap_provider(store: &Store, account: &Account) -> Result<Arc<dyn MailProvider>, String> {
+    let json = store
+        .account_config(account.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let config: ImapAccountConfig =
+        serde_json::from_str(&json).map_err(|e| format!("configuration du compte illisible : {e}"))?;
+    let password = credentials::load(AccountKind::Imap, &account.email).await?;
+    Ok(Arc::new(ImapProvider::new(config.imap, password)))
 }
 
 /// Relaie les changements du moteur de synchro en événements Tauri.
-pub struct TauriSink(pub AppHandle);
+pub struct TauriSink {
+    app: AppHandle,
+    /// État de chaque compte, relu par le front au démarrage : ce qui est arrivé avant ses écouteurs (synchro lancée, trousseau…) ne doit pas se perdre.
+    pub states: SyncStates,
+}
+
+impl TauriSink {
+    pub fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            states: SyncStates::default(),
+        }
+    }
+}
+
+/// État de synchro d'un compte, relu par le front au démarrage.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncState {
+    pub syncing: bool,
+    /// Erreur de la dernière passe terminée.
+    pub error: Option<String>,
+    /// Fin de la dernière passe réussie (ms depuis l'époque Unix).
+    pub last_synced: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct SyncStates(Mutex<HashMap<AccountId, SyncState>>);
+
+impl SyncStates {
+    /// Une passe qui démarre garde l'erreur et l'heure précédentes ; une passe terminée les remplace.
+    pub fn record(&self, account: AccountId, syncing: bool, error: Option<&str>) {
+        let mut states = self.0.lock().expect("verrou des états de synchro");
+        let state = states.entry(account).or_default();
+        state.syncing = syncing;
+        if syncing {
+            return;
+        }
+        state.error = error.map(str::to_owned);
+        if error.is_none() {
+            state.last_synced = Some(now_ms());
+        }
+    }
+
+    pub fn forget(&self, account: AccountId) {
+        self.0
+            .lock()
+            .expect("verrou des états de synchro")
+            .remove(&account);
+    }
+
+    pub fn snapshot(&self) -> HashMap<AccountId, SyncState> {
+        self.0.lock().expect("verrou des états de synchro").clone()
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
 
 impl EventSink for TauriSink {
     fn mail_changed(&self, account_id: AccountId, thread_ids: Vec<ThreadId>) {
@@ -42,18 +136,58 @@ impl EventSink for TauriSink {
             account_id,
             thread_ids,
         })
-        .emit(&self.0)
+        .emit(&self.app)
         {
             log::warn!("événement MailChanged non émis : {e}");
         }
     }
 
     fn sync_status(&self, account_id: AccountId, syncing: bool, error: Option<String>) {
+        self.states.record(account_id, syncing, error.as_deref());
         let _ = (SyncStatus {
             account_id,
             syncing,
             error,
         })
-        .emit(&self.0);
+        .emit(&self.app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SyncStates;
+
+    #[test]
+    fn keeps_the_state_of_each_account() {
+        let states = SyncStates::default();
+        states.record(1, true, None);
+        assert!(states.snapshot()[&1].syncing);
+        assert_eq!(states.snapshot()[&1].last_synced, None);
+
+        states.record(1, false, Some("trousseau verrouillé"));
+        states.record(1, true, None);
+        let state = &states.snapshot()[&1];
+        assert!(state.syncing);
+        assert_eq!(
+            state.error.as_deref(),
+            Some("trousseau verrouillé"),
+            "une passe qui démarre garde l'erreur précédente"
+        );
+
+        states.record(1, false, None);
+        let state = &states.snapshot()[&1];
+        assert!(!state.syncing);
+        assert_eq!(state.error, None);
+        let synced = state.last_synced.expect("heure de la passe réussie");
+
+        states.record(1, false, Some("hors ligne"));
+        assert_eq!(
+            states.snapshot()[&1].last_synced,
+            Some(synced),
+            "un échec garde l'heure de la dernière réussite"
+        );
+
+        states.forget(1);
+        assert!(states.snapshot().is_empty());
     }
 }

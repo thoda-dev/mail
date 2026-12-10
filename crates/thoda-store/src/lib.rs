@@ -1,21 +1,20 @@
-//! Cache local de Thoda Mail : SQLite (WAL) + FTS5.
-//!
-//! SQLite est la seule source de vérité de l'interface : la synchro y écrit,
-//! le front relit via les commandes Tauri après chaque événement.
+//! Cache local de Thoda Mail : SQLite (WAL) + FTS5, seule source de vérité de l'interface. La synchro y écrit, le front le relit après chaque événement.
 
 mod accounts;
 mod ingest;
 mod list;
 mod settings;
 
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
-pub use list::{ListMode, ListQuery, ListRow};
+pub use list::{ListFilter, ListMode, ListQuery, ListRow};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -37,18 +36,24 @@ pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// Un seul écrivain à la fois : les autres attendent leur tour ici, sans limite, plutôt que d'échouer en « database is locked » au bout de `busy_timeout`.
+    writer: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Store {
     /// Ouvre (ou crée) la base et applique les migrations.
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Duration::from_secs(5)).await
+    }
+
+    pub(crate) async fn open_with(path: &Path, busy_timeout: Duration) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(busy_timeout);
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(options)
@@ -69,14 +74,22 @@ impl Store {
 
     async fn init(pool: SqlitePool) -> Result<Self> {
         MIGRATOR.run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            writer: Arc::default(),
+        })
     }
 
-    /// Transaction d'écriture. `BEGIN IMMEDIATE` prend le verrou d'écriture dès le début :
-    /// une transaction qui lit puis écrit échouerait sinon (SQLITE_BUSY) quand plusieurs
-    /// comptes se synchronisent en parallèle, sans que `busy_timeout` puisse l'attendre.
-    pub(crate) async fn write_tx(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
-        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    /// Transaction d'écriture, après les écrivains précédents. `BEGIN IMMEDIATE` prend le verrou de SQLite dès le début : une transaction qui lit puis écrit échouerait sinon face à un autre processus.
+    pub(crate) async fn write_tx(&self) -> Result<WriteTx> {
+        let turn = self.writer.clone().lock_owned().await;
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Ok(WriteTx { tx, _turn: turn })
+    }
+
+    /// Tour d'écriture pour une requête seule, hors transaction.
+    pub(crate) async fn write_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.writer.lock().await
     }
 
     pub async fn close(&self) {
@@ -84,13 +97,35 @@ impl Store {
     }
 }
 
-/// Condition SQL « ce message est visible dans la liste » (hors Corbeille, Spam,
-/// « Tous les messages »), pour un message aliasé `m`. Macro plutôt que constante
-/// pour composer des requêtes littérales avec `concat!`.
+/// Transaction d'écriture qui garde le tour d'écriture jusqu'à sa fin.
+pub(crate) struct WriteTx {
+    tx: Transaction<'static, Sqlite>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl WriteTx {
+    pub(crate) async fn commit(self) -> Result<()> {
+        Ok(self.tx.commit().await?)
+    }
+}
+
+impl Deref for WriteTx {
+    type Target = Transaction<'static, Sqlite>;
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl DerefMut for WriteTx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
+}
+
+/// Condition SQL « ce message est visible dans la liste » pour un message aliasé `m` : hors Corbeille et Spam ; « Tous les messages » (Gmail) ne compte que pour ce qui n'est ni dans la Corbeille ni dans le Spam. Macro pour composer des requêtes littérales avec `concat!`.
 macro_rules! visible_message {
     () => {
-        "EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id \
-         WHERE l.message_id = m.id AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all')))"
+        "(EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all'))) OR (EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND f.role = 'all') AND NOT EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND f.role IN ('trash', 'junk'))))"
     };
 }
 pub(crate) use visible_message;

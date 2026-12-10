@@ -4,7 +4,6 @@ import type { ListRow_Serialize } from '~/bindings'
 const props = defineProps<{ row: ListRow_Serialize }>()
 
 const from = computed(() => props.row.senders.join(', '))
-// Dépend de l'heure courante, actualisée au changement de jour.
 const now = useNow()
 const time = computed(() => formatListDate(props.row.date, now.value))
 </script>

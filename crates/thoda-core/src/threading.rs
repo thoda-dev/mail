@@ -1,7 +1,4 @@
-//! Outils de regroupement en fils.
-//!
-//! Le rattachement principal se fait par `Message-ID`, `In-Reply-To` et
-//! `References` (dans le cache local). L'objet normalisé sert de repli.
+//! Regroupement en fils : par `Message-ID`, `In-Reply-To` et `References`, avec l'objet normalisé en repli.
 
 /// Préfixes de réponse et de transfert, dans plusieurs langues.
 const PREFIXES: &[&str] = &[
@@ -9,8 +6,7 @@ const PREFIXES: &[&str] = &[
     "odp", "ynt",
 ];
 
-/// Normalise un objet pour la comparaison : retire les préfixes
-/// (« Re: », « TR : », « Fwd[2]: »…), les espaces superflus et la casse.
+/// Normalise un objet pour la comparaison : sans préfixes (« Re: », « TR : », « Fwd[2]: »…), espaces superflus ni casse.
 pub fn normalize_subject(subject: &str) -> String {
     let mut s = subject.trim();
     while let Some(rest) = strip_prefix(s) {
@@ -19,8 +15,7 @@ pub fn normalize_subject(subject: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// L'objet commence par un préfixe de réponse ou de transfert (« Re: », « TR : »…).
-/// Une simple différence de casse ou d'espaces n'en est pas un.
+/// L'objet commence par un préfixe de réponse ou de transfert (« Re: », « TR : »…). Une simple différence de casse ou d'espaces n'en est pas un.
 pub fn has_reply_prefix(subject: &str) -> bool {
     strip_prefix(subject.trim()).is_some()
 }

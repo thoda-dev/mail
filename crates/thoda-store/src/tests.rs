@@ -1,9 +1,9 @@
 use thoda_core::{
-    Account, AccountKind, Address, FolderDelta, FolderId, FolderRole, IncomingMessage, NewAccount,
-    RemoteFolder, SyncCursor,
+    Account, AccountKind, Address, FlagUpdate, FolderDelta, FolderId, FolderRole, IncomingMessage,
+    NewAccount, RemoteFolder, SyncCursor,
 };
 
-use crate::{ListMode, ListQuery, Store};
+use crate::{ListFilter, ListMode, ListQuery, Store};
 
 const ME: &str = "moi@exemple.fr";
 
@@ -184,7 +184,7 @@ async fn unread_filter_keeps_open_thread() {
     let read_thread = all.iter().find(|r| r.subject == "Lu").unwrap().thread_id;
 
     let q = ListQuery {
-        unread_only: true,
+        filter: ListFilter::Unread,
         ..all_threads()
     };
     let rows = store.list_rows(&q).await.unwrap();
@@ -192,7 +192,7 @@ async fn unread_filter_keeps_open_thread() {
     assert!(rows[0].unread);
 
     let q = ListQuery {
-        unread_only: true,
+        filter: ListFilter::Unread,
         keep_thread: Some(read_thread),
         ..all_threads()
     };
@@ -283,8 +283,51 @@ async fn deleting_demo_accounts_keeps_other_groups() {
     assert_eq!(store.accounts().await.unwrap()[0].id, account.id);
 }
 
-/// Régression : plusieurs comptes qui synchronisent en même temps ne doivent pas
-/// échouer en « database is locked » (transactions lecture → écriture en WAL).
+/// Un lot long (gros import d'un compte) ne doit pas faire échouer en « database is locked » les écritures des autres comptes, même au-delà du délai d'attente de SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_wait_for_a_long_write_transaction() {
+    let path = std::env::temp_dir().join(format!("thoda-test-long-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = Store::open_with(&path, std::time::Duration::from_millis(50))
+        .await
+        .unwrap();
+    let account = {
+        let id = store
+            .create_account(&NewAccount {
+                kind: AccountKind::Imap,
+                label: "A".into(),
+                email: "a@exemple.fr".into(),
+                display_name: None,
+                color: "#000".into(),
+                config_json: "{}".into(),
+            })
+            .await
+            .unwrap();
+        store.account(id).await.unwrap()
+    };
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+
+    let long = store.write_tx().await.unwrap();
+    let writer = {
+        let store = store.clone();
+        let account = account.clone();
+        tokio::spawn(async move {
+            store.set_setting("cle", &1).await?;
+            store
+                .ingest(&account, inbox, &[msg("a", "Sujet", &[], 1)])
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    long.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+
+    store.close().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Régression : plusieurs comptes qui synchronisent en même temps ne doivent pas échouer en « database is locked ».
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_ingests_on_a_file_database() {
     let path = std::env::temp_dir().join(format!("thoda-test-{}.db", std::process::id()));
@@ -335,8 +378,7 @@ async fn concurrent_ingests_on_a_file_database() {
     }
 }
 
-/// Date réaliste (décembre 2026) : avec des dates proches de 1970, la fenêtre de
-/// 30 jours du repli par objet devient négative et masque les bugs.
+/// Date réaliste : près de 1970, la fenêtre du repli par objet devient négative et masque les bugs.
 const NOW: i64 = 1_796_900_000;
 
 #[tokio::test]
@@ -594,9 +636,7 @@ async fn replies_sharing_a_missing_parent_share_a_thread() {
     assert_eq!(rows[0].message_count, 2);
 }
 
-/// Un delta dont l'écriture échoue en cours de route (curseur refusé, verrou…) ne laisse rien
-/// derrière lui : la tentative suivante voit encore les suppressions et signale leurs fils.
-/// Sinon la suppression, déjà validée, ne renverrait plus rien et l'affichage resterait périmé.
+/// Un delta qui échoue en cours de route ne laisse rien : la tentative suivante signale encore les fils des suppressions.
 #[tokio::test]
 async fn failed_delta_is_rolled_back_whole() {
     let (store, account) = setup().await;
@@ -613,6 +653,7 @@ async fn failed_delta_is_rolled_back_whole() {
             token: Some("après".into()),
             ..Default::default()
         },
+        ..Default::default()
     };
 
     sqlx::query(
@@ -641,5 +682,343 @@ async fn failed_delta_is_rolled_back_whole() {
     assert_eq!(
         store.folder_cursor(inbox).await.unwrap().token.as_deref(),
         Some("après")
+    );
+}
+
+#[tokio::test]
+async fn delta_listing_prunes_what_the_server_no_longer_has() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let gone = store
+        .ingest(&account, inbox, &[msg("1", "Parti", &[], NOW)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("2", "Resté", &[], NOW + 60)])
+        .await
+        .unwrap();
+
+    let delta = FolderDelta {
+        present: Some(vec!["2".into()]),
+        ..Default::default()
+    };
+    let touched = store.apply_delta(&account, inbox, &delta).await.unwrap();
+    assert!(gone.is_subset(&touched), "le fil du message parti est signalé");
+
+    store.gc_orphans(&account).await.unwrap();
+    let rows = store.list_rows(&all_threads()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subject, "Resté");
+}
+
+/// UIDVALIDITY changée : un UID réutilisé ne désigne plus l'ancien message.
+#[tokio::test]
+async fn delta_reset_forgets_old_identifiers() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut ancien = msg("ancien", "Ancien", &[], NOW);
+    ancien.remote_id = "1".into();
+    let mut autre = msg("autre", "Autre ancien", &[], NOW + 30);
+    autre.remote_id = "2".into();
+    // Les UID 1 et 2 désignaient « ancien » et « autre »…
+    store.ingest(&account, inbox, &[ancien, autre]).await.unwrap();
+
+    // … l'UID 1 désigne maintenant « nouveau », et l'UID 2 ne doit pas garder « autre ».
+    let mut nouveau = msg("nouveau", "Nouveau", &[], NOW + 60);
+    nouveau.remote_id = "1".into();
+    let delta = FolderDelta {
+        reset: true,
+        upserts: vec![nouveau],
+        ..Default::default()
+    };
+    store.apply_delta(&account, inbox, &delta).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let rows = store.list_rows(&all_threads()).await.unwrap();
+    let subjects: Vec<_> = rows.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Nouveau"]);
+}
+
+#[tokio::test]
+async fn delta_flags_update_known_messages() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut unread = msg("1", "À lire", &[], NOW);
+    unread.is_unread = true;
+    let thread = store.ingest(&account, inbox, &[unread]).await.unwrap();
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 1);
+
+    let delta = FolderDelta {
+        flags: vec![
+            FlagUpdate {
+                remote_id: "1".into(),
+                is_unread: false,
+            },
+            FlagUpdate {
+                remote_id: "inconnu".into(),
+                is_unread: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let touched = store.apply_delta(&account, inbox, &delta).await.unwrap();
+    assert_eq!(touched, thread);
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 0);
+    assert!(!store.list_rows(&all_threads()).await.unwrap()[0].unread);
+}
+
+#[tokio::test]
+async fn deleting_one_account_removes_its_mail_only() {
+    let (store, kept) = setup().await;
+    let kept_inbox = folder(&store, &kept, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&kept, kept_inbox, &[msg("k", "Gardé", &[], NOW)])
+        .await
+        .unwrap();
+
+    let other_id = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "Perso".into(),
+            email: "perso@exemple.fr".into(),
+            display_name: None,
+            color: "#000".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let other = store.account(other_id).await.unwrap();
+    let other_inbox = folder(&store, &other, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&other, other_inbox, &[msg("p", "Supprimé", &[], NOW)])
+        .await
+        .unwrap();
+
+    store.delete_account(other_id).await.unwrap();
+
+    let subjects: Vec<_> = store
+        .list_rows(&all_threads())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.subject)
+        .collect();
+    assert_eq!(subjects, vec!["Gardé"]);
+    let indexed: i64 = sqlx::query_scalar("SELECT count(*) FROM messages_fts")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(indexed, 1, "l'index de recherche ne garde que le compte restant");
+    assert!(store.account(other_id).await.is_err());
+}
+
+/// Gmail : un message archivé n'existe plus que dans « Tous les messages », qui double aussi tous les autres dossiers.
+#[tokio::test]
+async fn all_mail_keeps_archived_messages_without_duplicating_badges() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let all = folder(&store, &account, "Tous les messages", Some(FolderRole::All)).await;
+    let trash = folder(&store, &account, "Corbeille", Some(FolderRole::Trash)).await;
+    store
+        .ingest(&account, inbox, &[msg("recu", "Reçu", &[], NOW)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, all, &[msg("recu", "Reçu", &[], NOW)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, all, &[msg("archive", "Archivé", &[], NOW - 60)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, all, &[msg("jete", "Jeté", &[], NOW - 120)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, trash, &[msg("jete", "Jeté", &[], NOW - 120)])
+        .await
+        .unwrap();
+
+    let rows = store.list_rows(&all_threads()).await.unwrap();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|r| (r.subject.as_str(), r.folders.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Reçu", vec!["INBOX".to_owned()]),
+            ("Archivé", vec!["Tous les messages".to_owned()])
+        ]
+    );
+}
+
+/// Après un changement d'UIDVALIDITY, un UID réattribué à un message sans Message-ID ne doit pas retrouver l'ancien.
+#[tokio::test]
+async fn delta_reset_forgets_synthetic_identifiers() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut old = msg("x", "Ancien sans identifiant", &[], NOW);
+    old.message_id = String::new();
+    old.remote_id = "1".into();
+    store.ingest(&account, inbox, &[old]).await.unwrap();
+
+    let mut new = msg("y", "Nouveau sans identifiant", &[], NOW + 60);
+    new.message_id = String::new();
+    new.remote_id = "1".into();
+    let delta = FolderDelta {
+        reset: true,
+        upserts: vec![new],
+        ..Default::default()
+    };
+    store.apply_delta(&account, inbox, &delta).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let subjects: Vec<_> = store
+        .list_rows(&all_threads())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.subject)
+        .collect();
+    assert_eq!(subjects, vec!["Nouveau sans identifiant"]);
+}
+
+/// « Envoyés » : les fils où j'ai écrit, et en mode Lignes mes seuls messages.
+#[tokio::test]
+async fn sent_filter_shows_what_i_wrote() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let sent = folder(&store, &account, "Envoyés", Some(FolderRole::Sent)).await;
+    let mut reply = msg("r", "Re: Question", &["q"], NOW + 60);
+    reply.from = Address::new("Moi", ME);
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[msg("q", "Question", &[], NOW), msg("x", "Autre", &[], NOW + 120)],
+        )
+        .await
+        .unwrap();
+    store.ingest(&account, sent, &[reply]).await.unwrap();
+
+    let threads = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Sent,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    let subjects: Vec<_> = threads.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Question"]);
+
+    let lines = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Sent,
+            mode: ListMode::Lines,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let subjects: Vec<_> = lines.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Re: Question"]);
+}
+
+#[tokio::test]
+async fn unread_counts_per_account() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut a = msg("a", "Un", &[], NOW);
+    a.is_unread = true;
+    let mut b = msg("b", "Deux", &[], NOW + 60);
+    b.is_unread = true;
+    store
+        .ingest(&account, inbox, &[a, b, msg("c", "Lu", &[], NOW + 120)])
+        .await
+        .unwrap();
+
+    let counts = store.unread_by_account().await.unwrap();
+    assert_eq!(counts.get(&account.id), Some(&2));
+    assert_eq!(counts.len(), 1, "un compte sans non lu n'apparaît pas");
+}
+
+const NEWSLETTER: &str = "<html><head><style>body { margin:0; } #outlook a { padding:0; }</style></head><body><style>@media only screen { td { width:100% } }</style><p>Nouvelles&nbsp;conditions&#8217;été</p><script>track()</script></body></html>";
+
+/// Aperçu d'un message HTML : ni CSS, ni script, ni adresse d'image, entités décodées.
+#[tokio::test]
+async fn previews_skip_markup_and_links() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut html = msg("html", "Lettre", &[], 1);
+    html.text_plain = None;
+    html.html = Some(NEWSLETTER.into());
+    let mut links = msg("liens", "Formation", &[], 2);
+    links.text_plain = Some("[https://assets.exemple.fr/image.png]\nFormation <https://exemple.fr/inscription> Data Science https://exemple.fr/x".into());
+    store.ingest(&account, inbox, &[html, links]).await.unwrap();
+
+    let rows = store.list_rows(&all_threads()).await.unwrap();
+    let snippet = |subject: &str| {
+        rows.iter()
+            .find(|r| r.subject == subject)
+            .unwrap()
+            .snippet
+            .clone()
+    };
+    assert_eq!(snippet("Lettre"), "Nouvelles conditions’été");
+    assert_eq!(snippet("Formation"), "Formation Data Science");
+}
+
+/// Les aperçus déjà en cache sont recalculés une fois avec la nouvelle conversion.
+#[tokio::test]
+async fn refreshes_previews_cached_before_the_fix() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut html = msg("html", "Lettre", &[], 1);
+    html.text_plain = None;
+    html.html = Some(NEWSLETTER.into());
+    store.ingest(&account, inbox, &[html]).await.unwrap();
+    sqlx::query("UPDATE messages SET snippet = 'body { margin:0; }'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE threads SET snippet = 'body { margin:0; }'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    assert!(store.refresh_previews().await.unwrap());
+    assert_eq!(
+        store.list_rows(&all_threads()).await.unwrap()[0].snippet,
+        "Nouvelles conditions’été"
+    );
+    let indexed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'margin'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(indexed, 0, "le CSS n'est plus indexé");
+    assert!(!store.refresh_previews().await.unwrap(), "une seule fois");
+}
+
+/// Le rattachement d'un message aux fils passe par l'index des références, pas par tous les messages du compte.
+#[tokio::test]
+async fn sibling_lookup_uses_the_references_index() {
+    let (store, _) = setup().await;
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::ingest::SIBLINGS
+    )))
+    .bind(1)
+    .bind("[\"a@b\"]")
+    .fetch_all(&store.pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+    .collect();
+    assert!(
+        plan.iter().any(|step| step.contains("message_refs_ref")),
+        "{plan:?}"
     );
 }

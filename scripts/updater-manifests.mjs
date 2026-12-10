@@ -2,15 +2,9 @@ import { appendFileSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 /**
- * Decides which release each update channel points at, for .github/workflows/updater-manifests.yml.
+ * Picks the release each update channel points at, for updater-manifests.yml.
  *
- * The manifests are rebuilt from every published release rather than copied from the one just
- * published: publishing a stable fix for an older line (0.1.1 after 0.2.0-beta.1, or 0.1.5 after
- * 0.2.0) must not take a channel backwards. Recomputing from scratch also makes runs idempotent, so
- * two publications racing each other, or a run GitHub dropped from the concurrency queue, still end
- * on the right answer once the last run finishes.
- *
- * No dependency, so the workflow only needs Node — not a `pnpm install`.
+ * Recomputed from every published release, so a fix for an older line never takes a channel backwards, and racing or dropped runs still converge. No dependency: the workflow only needs Node.
  */
 
 const TAG = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/
@@ -44,11 +38,7 @@ export function compareSemver(a, b) {
   return x.pre.length - y.pre.length
 }
 
-/**
- * `releases` is `gh release list --json tagName,isPrerelease,isDraft`. Beta gets the highest
- * published version, whatever it is — a stable release that supersedes a beta moves beta users onto
- * it. Stable gets the highest version that is neither suffixed nor marked as a prerelease.
- */
+/** Beta gets the highest published version, stable the highest one that isn't a prerelease. `releases` comes from `gh release list --json tagName,isPrerelease,isDraft`. */
 export function pickManifests(releases) {
   const versions = releases
     .filter(r => !r.isDraft)

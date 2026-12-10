@@ -1,5 +1,6 @@
-//! Commandes appelées par le front. Les types TypeScript correspondants sont
-//! générés dans `app/bindings.ts` (tauri-specta) à chaque lancement en dev.
+//! Commandes appelées par le front. Leurs types TypeScript sont générés dans `app/bindings.ts` (tauri-specta).
+
+use std::collections::HashMap;
 
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
@@ -11,7 +12,6 @@ use crate::events::AccountsChanged;
 use crate::prefs::Prefs;
 use crate::state::AppState;
 
-/// Les erreurs arrivent au front sous forme de message lisible.
 type CmdResult<T> = Result<T, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -31,6 +31,12 @@ pub async fn unread_count(state: State<'_, AppState>, accounts: Option<Vec<Accou
         .unread_thread_count(accounts.as_deref())
         .await
         .map_err(err)
+}
+
+/// Fils non lus de chaque compte, pour le filtre des comptes.
+#[tauri::command]
+pub async fn unread_by_account(state: State<'_, AppState>) -> CmdResult<HashMap<AccountId, i64>> {
+    state.store.unread_by_account().await.map_err(err)
 }
 
 #[tauri::command]

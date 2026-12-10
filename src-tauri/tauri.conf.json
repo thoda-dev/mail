@@ -65,7 +65,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "CLE_PUBLIQUE_A_GENERER_VOIR_README",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMzRjE1Q0JDNzc2MTU3NDAKUldSQVYyRjN2Rnp4TS9pV1oxOVBJMmRXK1pvZFNuRE0zV0dxV3dQc050d21OdHNOZExJQmdVbjIK",
       "windows": {
         "installMode": "passive"
       }

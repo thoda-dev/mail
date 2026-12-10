@@ -63,8 +63,7 @@ describe('resolveCommand', () => {
       .toEqual({ command: 'git', args: ['status'] })
   })
 
-  // A global npm install of pnpm only puts pnpm.cmd on the PATH, which spawnSync cannot run without
-  // a shell; the JS entry point behind it runs fine under Node.
+  // A global npm install only puts pnpm.cmd on the PATH, which spawnSync cannot run without a shell.
   it('runs pnpm through Node on Windows when pnpm is a JS entry point', () => {
     const env = { npm_execpath: 'C:\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs' }
     expect(resolveCommand('pnpm', ['install', '--frozen-lockfile'], { platform: 'win32', env, execPath: node }))

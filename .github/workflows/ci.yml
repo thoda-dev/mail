@@ -69,6 +69,21 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Dovecot 2.4.5 for the thoda-imap live tests; the extra config allows plaintext login.
+      - name: IMAP test server
+        run: |
+          docker run -d --rm --name dovecot -p 31143:31143 -e USER_PASSWORD=pass \
+            -v "$PWD/crates/thoda-imap/tests/dovecot-test.conf:/etc/dovecot/conf.d/thoda-test.conf:ro" \
+            dovecot/dovecot@sha256:6b9904b24238f93539a54e409a0b93afe19fe03775844102a17b45a79e2d4ff5
+          for _ in $(seq 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/31143) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs dovecot
+          exit 1
+
       # Also fails when app/bindings.ts was not regenerated after a change to a command or an event.
       - name: Test
+        env:
+          THODA_TEST_IMAP: 127.0.0.1:31143
         run: cargo test --workspace

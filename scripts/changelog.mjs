@@ -3,18 +3,11 @@ import { getGitDiff, parseCommits, generateMarkDown, loadChangelogConfig } from 
 
 const CHANGELOG = 'CHANGELOG.md'
 
-/**
- * Builds the release notes from the commits since `fromTag`, using changelogen — the same generator
- * the Nuxt ecosystem uses. It groups by Conventional Commit type, so a repository whose messages do
- * not follow the convention gets one flat list rather than a bad grouping.
- */
+/** Release notes for the commits since `fromTag`, grouped by Conventional Commit type by changelogen. */
 export async function generateNotes({ fromTag, version, cwd = process.cwd() }) {
   const config = await loadChangelogConfig(cwd, {
     newVersion: version,
-    // changelogen prefers a GitHub handle and falls back to the commit email when it cannot resolve
-    // one — which happens for anyone whose commit address is not attached to their GitHub account.
-    // Publishing a contributor's address because a lookup failed is not an acceptable default, so
-    // the fallback is turned off: unresolved authors appear by name alone.
+    // Without this, an author whose GitHub handle can't be resolved is listed by email address.
     hideAuthorEmail: true,
   })
   const commits = parseCommits(await getGitDiff(fromTag, 'HEAD', cwd), config)
@@ -23,10 +16,7 @@ export async function generateNotes({ fromTag, version, cwd = process.cwd() }) {
   const relevant = commits.filter(c => !(c.type === 'chore' && c.scope === 'release'))
   if (relevant.length > 0) return (await generateMarkDown(relevant, config)).trim()
 
-  // `parseCommits` drops anything that is not a Conventional Commit, so a repository that does not
-  // follow the convention gets an empty changelog rather than a bad one. Listing the raw subjects
-  // is a poor changelog, but it beats publishing a release with no notes at all — and this branch
-  // stops being reached on its own as commit messages improve.
+  // No Conventional Commit in range: raw subjects beat a release with no notes at all.
   const raw = await getGitDiff(fromTag, 'HEAD', cwd)
   const subjects = raw
     .map(c => c.message.split('\n')[0].trim())
@@ -42,12 +32,7 @@ export async function generateNotes({ fromTag, version, cwd = process.cwd() }) {
   ].join('\n')
 }
 
-/**
- * Inserts a release section at the top of CHANGELOG.md, under the file's preamble.
- *
- * Prepending rather than regenerating the whole file: entries already published were reviewed and
- * sometimes edited by hand, and a regeneration would silently discard those edits.
- */
+/** Inserts a release section under the CHANGELOG.md preamble, keeping hand edits to older entries. */
 export function prependToChangelog(notes, { marker = '## ' } = {}) {
   if (!notes) return false
 

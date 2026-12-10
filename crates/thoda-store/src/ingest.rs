@@ -1,26 +1,24 @@
-//! Rangement des messages synchronisés : déduplication, threading, index FTS
-//! et recalcul des agrégats de fils.
+//! Rangement des messages synchronisés : déduplication, threading, index FTS et agrégats des fils.
 
 use std::collections::BTreeSet;
 
 use sqlx::{Row, Sqlite, Transaction};
 use thoda_core::threading::{clean_message_id, has_reply_prefix, normalize_subject};
-use thoda_core::{Account, FolderDelta, FolderId, IncomingMessage, SyncCursor, ThreadId};
+use thoda_core::{Account, FlagUpdate, FolderDelta, FolderId, IncomingMessage, SyncCursor, ThreadId};
 
 use crate::{Result, Store, visible_message};
 
 /// Fenêtre du repli sur l'objet : au-delà, deux messages de même objet ne sont pas rattachés.
 const SUBJECT_FALLBACK_WINDOW: i64 = 30 * 24 * 3600;
 const SNIPPET_LEN: usize = 200;
+/// À incrémenter quand le calcul des aperçus change : ceux du cache sont alors recalculés au lancement.
+const PREVIEW_VERSION: u32 = 1;
+const PREVIEW_VERSION_KEY: &str = "preview_version";
 
 impl Store {
-    /// Applique le résultat d'une synchro de dossier : messages nouveaux ou modifiés,
-    /// emplacements disparus et nouveau curseur, dans une seule transaction. Renvoie les fils
-    /// touchés.
+    /// Applique le résultat d'une synchro de dossier et son curseur dans une seule transaction. Renvoie les fils touchés.
     ///
-    /// Tout ou rien : si une écriture échoue, rien n'est validé et la tentative suivante
-    /// rejoue le même delta, fils touchés compris. Validés séparément, une suppression passée
-    /// suivie d'un curseur refusé ne serait plus jamais signalée à l'affichage.
+    /// Tout ou rien : après un échec, la tentative suivante rejoue le même delta et signale encore ses fils.
     pub async fn apply_delta(
         &self,
         account: &Account,
@@ -29,14 +27,81 @@ impl Store {
     ) -> Result<BTreeSet<ThreadId>> {
         let mut tx = self.write_tx().await?;
         let mut touched = BTreeSet::new();
+        if delta.reset {
+            touched.extend(prune_in(&mut tx, folder, &[]).await?);
+            forget_synthetic_ids(&mut tx, account, folder).await?;
+        }
+        if let Some(present) = &delta.present {
+            touched.extend(prune_in(&mut tx, folder, present).await?);
+        }
+        touched.extend(remove_in(&mut tx, folder, &delta.removed).await?);
         for msg in &delta.upserts {
             touched.extend(ingest_one(&mut tx, account, folder, msg).await?);
         }
-        touched.extend(remove_in(&mut tx, folder, &delta.removed).await?);
+        for update in &delta.flags {
+            touched.extend(set_unread_in(&mut tx, folder, update).await?);
+        }
         refresh_threads(&mut tx, &touched).await?;
         write_cursor(&mut tx, folder, &delta.cursor).await?;
         tx.commit().await?;
         Ok(touched)
+    }
+
+    /// Recalcule une fois les aperçus et l'index des messages rangés avec une ancienne conversion du HTML. Renvoie `true` s'il y a eu quelque chose à faire.
+    pub async fn refresh_previews(&self) -> Result<bool> {
+        if self.setting::<u32>(PREVIEW_VERSION_KEY).await? == Some(PREVIEW_VERSION) {
+            return Ok(false);
+        }
+        let mut after = 0_i64;
+        loop {
+            // Par lots, pour ne pas bloquer la synchro pendant toute la reprise.
+            let mut tx = self.write_tx().await?;
+            let rows = sqlx::query(
+                "SELECT b.message_id, b.text_plain, b.html_raw, m.subject, m.from_name, m.from_addr, m.thread_id
+                 FROM message_bodies b JOIN messages m ON m.id = b.message_id
+                 WHERE b.message_id > ?1 ORDER BY b.message_id LIMIT 200",
+            )
+            .bind(after)
+            .fetch_all(&mut **tx)
+            .await?;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            after = last.get("message_id");
+            let mut touched = BTreeSet::new();
+            for r in &rows {
+                let id: i64 = r.get("message_id");
+                let body = r
+                    .get::<Option<String>, _>("text_plain")
+                    .or_else(|| {
+                        r.get::<Option<String>, _>("html_raw")
+                            .as_deref()
+                            .map(html_to_text)
+                    })
+                    .unwrap_or_default();
+                sqlx::query("UPDATE messages SET snippet = ?1 WHERE id = ?2")
+                    .bind(snippet_of(&body))
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+                sqlx::query("UPDATE message_bodies SET useful_text = ?1 WHERE message_id = ?2")
+                    .bind(&body)
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+                let sender = format!(
+                    "{} {}",
+                    r.get::<Option<String>, _>("from_name").unwrap_or_default(),
+                    r.get::<String, _>("from_addr")
+                );
+                index(&mut tx, id, r.get("subject"), sender.trim(), &body).await?;
+                touched.insert(r.get::<ThreadId, _>("thread_id"));
+            }
+            refresh_threads(&mut tx, &touched).await?;
+            tx.commit().await?;
+        }
+        self.set_setting(PREVIEW_VERSION_KEY, &PREVIEW_VERSION).await?;
+        Ok(true)
     }
 
     /// Range des messages d'un dossier. Renvoie les fils touchés.
@@ -59,8 +124,7 @@ impl Store {
         Ok(touched)
     }
 
-    /// Retire des emplacements disparus d'un dossier. Les messages qui n'ont plus
-    /// aucun emplacement sont nettoyés par [`Store::gc_orphans`].
+    /// Retire des emplacements disparus d'un dossier. Les messages orphelins partent ensuite avec [`Store::gc_orphans`].
     pub async fn remove_locations(
         &self,
         folder: FolderId,
@@ -76,8 +140,7 @@ impl Store {
         Ok(touched)
     }
 
-    /// Supprime les messages sans emplacement (à lancer en fin de passe de synchro,
-    /// pour qu'un déplacement entre deux dossiers ne perde pas le cache).
+    /// Supprime les messages sans emplacement. En fin de passe seulement, pour qu'un déplacement entre deux dossiers ne perde pas le cache.
     pub async fn gc_orphans(&self, account: &Account) -> Result<()> {
         let mut tx = self.write_tx().await?;
         sqlx::query(
@@ -85,21 +148,21 @@ impl Store {
              AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = m.id))",
         )
         .bind(account.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "DELETE FROM messages WHERE account_id = ?1
              AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = messages.id)",
         )
         .bind(account.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "DELETE FROM threads WHERE account_id = ?1
              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id)",
         )
         .bind(account.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         tx.commit().await?;
         Ok(())
@@ -132,6 +195,73 @@ async fn remove_in(
     Ok(threads.into_iter().collect())
 }
 
+/// Les identifiants synthétiques de ce dossier ne désignent plus rien : un UID réattribué ne doit pas retrouver l'ancien message, que [`Store::gc_orphans`] supprimera.
+async fn forget_synthetic_ids(
+    tx: &mut Transaction<'_, Sqlite>,
+    account: &Account,
+    folder: FolderId,
+) -> Result<()> {
+    let prefix = synthetic_id(account, folder, "");
+    sqlx::query(
+        "UPDATE messages SET message_id_hdr = 'thoda-gone-' || id WHERE account_id = ?1 AND substr(message_id_hdr, 1, length(?2)) = ?2",
+    )
+    .bind(account.id)
+    .bind(&prefix)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Identifiant d'un message sans Message-ID, dérivé de son emplacement.
+fn synthetic_id(account: &Account, folder: FolderId, remote_id: &str) -> String {
+    format!("thoda-{}-{}-{}", account.id, folder, remote_id)
+}
+
+/// Retire les emplacements du dossier absents de `keep` (tous, si `keep` est vide).
+async fn prune_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    folder: FolderId,
+    keep: &[String],
+) -> Result<BTreeSet<ThreadId>> {
+    let keep = serde_json::to_string(keep)?;
+    let threads: Vec<ThreadId> = sqlx::query_scalar(
+        "SELECT DISTINCT m.thread_id FROM message_locations l JOIN messages m ON m.id = l.message_id
+         WHERE l.folder_id = ?1 AND l.remote_id NOT IN (SELECT value FROM json_each(?2))",
+    )
+    .bind(folder)
+    .bind(&keep)
+    .fetch_all(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM message_locations
+         WHERE folder_id = ?1 AND remote_id NOT IN (SELECT value FROM json_each(?2))",
+    )
+    .bind(folder)
+    .bind(&keep)
+    .execute(&mut **tx)
+    .await?;
+    Ok(threads.into_iter().collect())
+}
+
+/// Met à jour l'état lu / non lu d'un message connu. Un identifiant inconnu est ignoré : le message arrivera dans un prochain lot.
+async fn set_unread_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    folder: FolderId,
+    update: &FlagUpdate,
+) -> Result<Option<ThreadId>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE messages SET is_unread = ?1
+         WHERE id = (SELECT message_id FROM message_locations WHERE folder_id = ?2 AND remote_id = ?3)
+           AND is_unread <> ?1
+         RETURNING thread_id",
+    )
+    .bind(update.is_unread)
+    .bind(folder)
+    .bind(&update.remote_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 async fn write_cursor(tx: &mut Transaction<'_, Sqlite>, folder: FolderId, cursor: &SyncCursor) -> Result<()> {
     sqlx::query(
         "UPDATE folders SET uidvalidity = ?1, uidnext = ?2, highestmodseq = ?3, sync_token = ?4,
@@ -156,7 +286,7 @@ async fn ingest_one(
     let mut message_id = clean_message_id(&msg.message_id);
     if message_id.is_empty() {
         // Message sans Message-ID : identifiant stable dérivé de son emplacement.
-        message_id = format!("thoda-{}-{}-{}", account.id, folder, msg.remote_id);
+        message_id = synthetic_id(account, folder, &msg.remote_id);
     }
 
     // Déjà connu (même message dans un autre dossier, ou flags modifiés) ?
@@ -246,7 +376,7 @@ async fn ingest_one(
 fn body_text(msg: &IncomingMessage) -> Option<String> {
     msg.text_plain
         .clone()
-        .or_else(|| msg.html.as_deref().map(strip_html))
+        .or_else(|| msg.html.as_deref().map(html_to_text))
 }
 
 /// Enregistre le corps d'un message et en déduit son aperçu.
@@ -284,23 +414,32 @@ async fn index_message(
     msg: &IncomingMessage,
     body: Option<&str>,
 ) -> Result<()> {
+    let sender = format!("{} {}", msg.from.name.as_deref().unwrap_or(""), msg.from.email);
+    index(tx, id, &msg.subject, sender.trim(), body.unwrap_or("")).await
+}
+
+async fn index(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: i64,
+    subject: &str,
+    sender: &str,
+    body: &str,
+) -> Result<()> {
     sqlx::query("DELETE FROM messages_fts WHERE rowid = ?1")
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    let sender = format!("{} {}", msg.from.name.as_deref().unwrap_or(""), msg.from.email);
     sqlx::query("INSERT INTO messages_fts (rowid, subject, sender, body) VALUES (?1, ?2, ?3, ?4)")
         .bind(id)
-        .bind(&msg.subject)
-        .bind(sender.trim())
-        .bind(body.unwrap_or(""))
+        .bind(subject)
+        .bind(sender)
+        .bind(body)
         .execute(&mut **tx)
         .await?;
     Ok(())
 }
 
-/// Range un message à un emplacement distant. Si cet emplacement désignait un autre
-/// message (UID réattribué…), renvoie le fil de l'ancien occupant, à recalculer.
+/// Range un message à un emplacement distant. Si l'emplacement désignait un autre message (UID réattribué…), renvoie le fil de l'ancien occupant.
 async fn insert_location(
     tx: &mut Transaction<'static, Sqlite>,
     message: i64,
@@ -329,6 +468,12 @@ async fn insert_location(
     Ok(previous)
 }
 
+/// Fils des messages qui citent l'un des identifiants donnés. Partir des identifiants (`CROSS JOIN`) : sinon SQLite parcourt tous les messages du compte, plusieurs secondes par message sur une grosse boîte.
+pub(crate) const SIBLINGS: &str = "SELECT DISTINCT m.thread_id FROM json_each(?2) j
+     CROSS JOIN message_refs r ON r.ref_msgid = j.value
+     JOIN messages m ON m.id = r.message_id
+     WHERE m.account_id = ?1";
+
 /// Trouve le fil d'un nouveau message :
 /// 1. un message connu qu'il cite (References / In-Reply-To) ;
 /// 2. des messages connus qui citent le même ancêtre, ou qui le citent lui (arrivés avant lui) ;
@@ -356,16 +501,12 @@ async fn find_or_create_thread(
         .await?;
         candidates.extend(found);
 
-        // Messages qui citent un même ancêtre, même absent du cache (supprimé, jamais reçu) :
-        // ils appartiennent à la même conversation.
-        let siblings: Vec<ThreadId> = sqlx::query_scalar(
-            "SELECT DISTINCT m.thread_id FROM message_refs r JOIN messages m ON m.id = r.message_id
-             WHERE m.account_id = ?1 AND r.ref_msgid IN (SELECT value FROM json_each(?2))",
-        )
-        .bind(account.id)
-        .bind(serde_json::to_string(refs)?)
-        .fetch_all(&mut **tx)
-        .await?;
+        // Messages qui citent un même ancêtre, même absent du cache : même conversation.
+        let siblings: Vec<ThreadId> = sqlx::query_scalar(SIBLINGS)
+            .bind(account.id)
+            .bind(serde_json::to_string(refs)?)
+            .fetch_all(&mut **tx)
+            .await?;
         candidates.extend(siblings);
     }
 
@@ -382,8 +523,7 @@ async fn find_or_create_thread(
     candidates.dedup();
 
     if candidates.is_empty() && is_reply(msg) && !subject_norm.is_empty() {
-        // Recherche dans les messages déjà rangés, lot en cours compris : les agrégats
-        // des fils (last_date) ne sont recalculés qu'en fin de lot.
+        // Dans les messages déjà rangés, lot en cours compris : les agrégats des fils ne sont recalculés qu'en fin de lot.
         let by_subject: Option<ThreadId> = sqlx::query_scalar(
             // Fenêtre dans les deux sens : l'import peut arriver dans le désordre.
             "SELECT thread_id FROM messages
@@ -487,8 +627,10 @@ pub(crate) fn sender_label(name: Option<String>, addr: String, is_from_me: bool)
     }
 }
 
+/// Aperçu : le début du texte, sans les adresses seules (images et liens des lettres d'information).
 fn snippet_of(text: &str) -> String {
     text.split_whitespace()
+        .filter(|word| !is_link(word))
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -496,26 +638,14 @@ fn snippet_of(text: &str) -> String {
         .collect()
 }
 
-/// Conversion HTML → texte grossière, suffisante pour l'aperçu et l'index.
-/// Le rendu propre (assainissement, mode texte) arrive au jalon 3.
-fn strip_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+fn is_link(word: &str) -> bool {
+    let bare = word.trim_matches(|c| matches!(c, '[' | ']' | '<' | '>' | '(' | ')'));
+    bare.starts_with("http://") || bare.starts_with("https://") || bare.starts_with("mailto:")
+}
+
+/// Texte d'un corps HTML : sans `<head>`, `<style>` ni `<script>`, entités décodées.
+fn html_to_text(html: &str) -> String {
+    mail_parser::decoders::html::html_to_text(html)
 }
 
 #[cfg(test)]
@@ -525,7 +655,7 @@ mod tests {
     #[test]
     fn strips_tags_for_snippets() {
         assert_eq!(
-            snippet_of(&strip_html("<p>Bonjour&nbsp;<b>Thomas</b></p>")),
+            snippet_of(&html_to_text("<p>Bonjour&nbsp;<b>Thomas</b></p>")),
             "Bonjour Thomas"
         );
     }

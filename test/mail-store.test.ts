@@ -9,8 +9,21 @@ const backend = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
   /** Appelé pendant la lecture initiale de la liste, après la prise de l'instantané. */
   duringFirstRead: null as null | (() => void),
+  /** Erreurs de synchro déjà connues du backend au lancement. */
+  syncStates: {} as Record<number, { syncing: boolean, error: string | null, lastSynced: number | null }>,
+  /** Appelé juste avant que le backend réponde à `syncStates()`. */
+  beforeSyncStates: null as null | (() => void),
+  /** Filtre de comptes des relectures de la liste, dans l'ordre. */
+  listedAccounts: [] as (number[] | null)[],
+  /** Filtre des relectures de la liste, dans l'ordre. */
+  listedFilters: [] as string[],
+  prefsAccounts: null as number[] | null,
+  /** Retient le retrait d'un compte (SQLite, trousseau) jusqu'à sa résolution. */
+  removalGate: null as Promise<void> | null,
+  /** Retient la lecture des préférences jusqu'à sa résolution. */
+  prefsGate: null as Promise<void> | null,
   /** Sauvegardes des préférences en cours : chacune attend qu'on la termine. */
-  saves: [] as { prefs: { unreadOnly: boolean, mode: string }, done: () => void }[],
+  saves: [] as { prefs: { filter: string, mode: string }, done: () => void }[],
 }))
 
 vi.mock('~/bindings', () => {
@@ -22,12 +35,34 @@ vi.mock('~/bindings', () => {
   })
   return {
     commands: {
-      getPrefs: async () => ({ accounts: null, unreadOnly: false, mode: 'threads', drawerWidth: 560, drawerPinned: false, updateChannel: 'stable' }),
-      setPrefs: (prefs: { unreadOnly: boolean, mode: string }) =>
-        new Promise<null>(resolve => backend.saves.push({ prefs: { ...prefs }, done: () => resolve(null) })),
+      getPrefs: async () => (await backend.prefsGate, { accounts: backend.prefsAccounts, filter: 'all', mode: 'threads', drawerWidth: 560, drawerPinned: false, updateChannel: 'stable' }),
+      setPrefs: (prefs: { filter: string, mode: string, accounts: number[] | null }) =>
+        new Promise<null>(resolve => backend.saves.push({
+          prefs: { ...prefs },
+          done: () => {
+            backend.prefsAccounts = prefs.accounts
+            resolve(null)
+          },
+        })),
       listAccounts: async () => [...backend.accounts],
+      listGroups: async () => [],
+      unreadByAccount: async () => ({}),
       unreadCount: async () => 0,
-      listRows: async () => {
+      syncStates: async () => {
+        backend.beforeSyncStates?.()
+        return { ...backend.syncStates }
+      },
+      removeAccount: async (id: number) => {
+        await backend.removalGate
+        // Le backend retire le compte de la sélection, et revient à « tous » s'il était le seul coché.
+        const selection = backend.prefsAccounts
+        const kept = selection?.filter(a => a !== id) ?? null
+        backend.prefsAccounts = kept && kept.length === 0 && selection!.length > 0 ? null : kept
+        return null
+      },
+      listRows: async (query: { accounts: number[] | null, filter: string }) => {
+        backend.listedAccounts.push(query.accounts)
+        backend.listedFilters.push(query.filter)
         const snapshot = [...backend.rows]
         const hook = backend.duringFirstRead
         backend.duringFirstRead = null
@@ -58,6 +93,13 @@ describe('useMailStore.init', () => {
     backend.listeners.clear()
     backend.duringFirstRead = null
     backend.saves = []
+    backend.syncStates = {}
+    backend.beforeSyncStates = null
+    backend.listedAccounts = []
+    backend.listedFilters = []
+    backend.prefsAccounts = null
+    backend.removalGate = null
+    backend.prefsGate = null
   })
 
   it('ne perd pas les messages synchronisés pendant la lecture initiale', async () => {
@@ -86,7 +128,7 @@ describe('useMailStore.init', () => {
     await mail.init()
 
     // Deux contrôles modifiés coup sur coup.
-    const first = mail.setUnreadOnly(true)
+    const first = mail.setFilter('sent')
     const second = mail.setMode('lines')
     await vi.waitFor(() => expect(backend.saves).toHaveLength(1))
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -94,8 +136,164 @@ describe('useMailStore.init', () => {
 
     backend.saves[0]!.done()
     await vi.waitFor(() => expect(backend.saves).toHaveLength(2))
-    expect(backend.saves[1]!.prefs).toEqual(expect.objectContaining({ unreadOnly: true, mode: 'lines' }))
+    expect(backend.saves[1]!.prefs).toEqual(expect.objectContaining({ filter: 'sent', mode: 'lines' }))
     backend.saves[1]!.done()
     await Promise.all([first, second])
+  })
+
+  it('relit la liste avec le nouveau filtre sans attendre l’enregistrement de la préférence', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    // L'enregistrement attend son tour derrière un lot de synchro.
+    const changing = mail.setFilter('unread')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(backend.listedFilters.at(-1)).toBe('unread')
+    backend.saves[0]!.done()
+    await changing
+  })
+
+  it('garde l’erreur de synchro d’un compte jusqu’à la prochaine passe réussie', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const status = (payload: { accountId: number, syncing: boolean, error: string | null }) =>
+      backend.listeners.get('syncStatus')?.({ payload })
+
+    status({ accountId: 1, syncing: true, error: null })
+    status({ accountId: 1, syncing: false, error: 'mot de passe refusé' })
+    expect(mail.syncErrors).toEqual({ 1: 'mot de passe refusé' })
+
+    // Pendant la passe suivante, l'erreur reste affichée ; elle part si la passe réussit.
+    status({ accountId: 1, syncing: true, error: null })
+    expect(mail.syncErrors).toEqual({ 1: 'mot de passe refusé' })
+    status({ accountId: 1, syncing: false, error: null })
+    expect(mail.syncErrors).toEqual({})
+  })
+
+  it('retient l’heure de la dernière passe réussie de chaque compte', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-10T18:00:00Z'))
+    const mail = useMailStore()
+    await mail.init()
+    const status = (payload: { accountId: number, syncing: boolean, error: string | null }) =>
+      backend.listeners.get('syncStatus')?.({ payload })
+
+    status({ accountId: 1, syncing: true, error: null })
+    expect(mail.lastSynced[1]).toBeUndefined()
+    status({ accountId: 1, syncing: false, error: null })
+    expect(mail.lastSynced[1]).toBe(Date.parse('2026-12-10T18:00:00Z'))
+
+    // Une passe en échec ne change pas l'heure de la dernière réussie.
+    vi.setSystemTime(new Date('2026-12-10T18:15:00Z'))
+    status({ accountId: 1, syncing: false, error: 'hors ligne' })
+    expect(mail.lastSynced[1]).toBe(Date.parse('2026-12-10T18:00:00Z'))
+    vi.useRealTimers()
+  })
+
+  it('affiche les erreurs de synchro survenues avant son lancement', async () => {
+    backend.syncStates = { 3: { syncing: false, error: 'mot de passe absent du trousseau', lastSynced: null } }
+    const mail = useMailStore()
+    await mail.init()
+    expect(mail.syncErrors).toEqual({ 3: 'mot de passe absent du trousseau' })
+  })
+
+  it('reprend les synchros lancées et terminées avant son lancement', async () => {
+    backend.syncStates = {
+      1: { syncing: true, error: null, lastSynced: null },
+      2: { syncing: false, error: null, lastSynced: 1765389600000 },
+    }
+    const mail = useMailStore()
+    await mail.init()
+    expect([...mail.syncing]).toEqual([1])
+    expect(mail.lastSynced).toEqual({ 2: 1765389600000 })
+  })
+
+  it('garde l’état relu quand une nouvelle passe démarre pendant le lancement', async () => {
+    backend.syncStates = { 3: { syncing: false, error: 'mot de passe absent du trousseau', lastSynced: 1765389600000 } }
+    backend.beforeSyncStates = () =>
+      backend.listeners.get('syncStatus')?.({ payload: { accountId: 3, syncing: true, error: null } })
+    const mail = useMailStore()
+    await mail.init()
+    expect(mail.syncErrors).toEqual({ 3: 'mot de passe absent du trousseau' })
+    expect(mail.lastSynced).toEqual({ 3: 1765389600000 })
+    expect([...mail.syncing]).toEqual([3], 'l’événement plus récent l’emporte')
+  })
+
+  it('ne restaure pas un état relu qu’une passe terminée pendant le lancement a remplacé', async () => {
+    backend.syncStates = { 3: { syncing: true, error: 'mot de passe absent du trousseau', lastSynced: null } }
+    backend.beforeSyncStates = () =>
+      backend.listeners.get('syncStatus')?.({ payload: { accountId: 3, syncing: false, error: null } })
+    const mail = useMailStore()
+    await mail.init()
+    expect(mail.syncErrors).toEqual({})
+    expect([...mail.syncing]).toEqual([])
+  })
+
+  it('relit la liste avec le filtre remis à « tous » après le retrait du seul compte coché', async () => {
+    backend.prefsAccounts = [2]
+    const mail = useMailStore()
+    await mail.init()
+    await mail.removeAccount(2)
+    expect(backend.listedAccounts.at(-1)).toBeNull()
+  })
+
+  it('n’écrase pas le nettoyage du retrait par une sauvegarde encore en cours', async () => {
+    backend.accounts = [{ id: 1 }, { id: 2 }]
+    const mail = useMailStore()
+    await mail.init()
+    const choosing = mail.setAccounts([2])
+    const removing = mail.removeAccount(2)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    backend.saves[0]!.done()
+    await Promise.all([choosing, removing])
+
+    expect(backend.prefsAccounts).toBeNull()
+    expect(mail.prefs.accounts).toBeNull()
+    expect(backend.listedAccounts.at(-1)).toBeNull()
+  })
+
+  it('garde la sélection choisie pendant un retrait, sans le compte retiré', async () => {
+    backend.accounts = [{ id: 1 }, { id: 2 }, { id: 3 }]
+    const mail = useMailStore()
+    await mail.init()
+    let release!: () => void
+    backend.removalGate = new Promise(resolve => (release = resolve))
+    const removing = mail.removeAccount(2)
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // Pendant que le retrait attend le trousseau, l'utilisateur coche 1 et 2.
+    const choosing = mail.setAccounts([1, 2])
+    release()
+    await removing
+    await new Promise(resolve => setTimeout(resolve, 0))
+    backend.saves[0]!.done()
+    await choosing
+
+    expect(mail.prefs.accounts).toEqual([1])
+    expect(backend.prefsAccounts).toEqual([1])
+  })
+
+  it('garde les choix faits pendant la relecture des préférences qui suit un retrait', async () => {
+    backend.accounts = [{ id: 1 }, { id: 2 }, { id: 3 }]
+    const mail = useMailStore()
+    await mail.init()
+    let release!: () => void
+    backend.prefsGate = new Promise(resolve => (release = resolve))
+    const removing = mail.removeAccount(2)
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // Le retrait est fait, la relecture des préférences attend : l'utilisateur change sa sélection et son filtre.
+    const choosing = mail.setAccounts([1, 3])
+    const filtering = mail.setFilter('unread')
+    release()
+    await removing
+    for (let i = 0; i < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      backend.saves[i]?.done()
+    }
+    await Promise.all([choosing, filtering])
+
+    expect(mail.prefs.accounts).toEqual([1, 3])
+    expect(mail.prefs.filter).toBe('unread')
+    expect(backend.saves.at(-1)?.prefs).toEqual(expect.objectContaining({ accounts: [1, 3], filter: 'unread' }))
   })
 })
