@@ -3,6 +3,7 @@ mod commands;
 mod credentials;
 mod events;
 mod prefs;
+mod reading;
 mod state;
 mod updater;
 
@@ -32,6 +33,11 @@ fn specta_builder() -> Builder<tauri::Wry> {
             accounts::remove_account,
             accounts::sync_states,
             accounts::sync_now,
+            reading::open_thread,
+            reading::message_thread,
+            reading::message_content,
+            reading::mark_thread_read,
+            reading::set_view_mode,
             updater::check_for_updates,
             updater::restart_to_update,
         ])

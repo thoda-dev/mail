@@ -108,6 +108,35 @@ async fn merges_threads_when_parent_arrives_late() {
     assert_eq!(rows[0].message_count, 2);
 }
 
+/// Le drawer suit un fil fusionné dans un autre en demandant le fil actuel d'un de ses messages.
+#[tokio::test]
+async fn a_message_tells_its_thread_after_a_merge() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&account, inbox, &[msg("p", "Premier", &[], 100)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("q", "Second", &[], 200)])
+        .await
+        .unwrap();
+    let first = thread_of(&store, "Premier").await;
+    let second = thread_of(&store, "Second").await;
+    let q = store.thread(second).await.unwrap().messages[0].id;
+    assert_eq!(store.message_thread(q).await.unwrap(), Some(second));
+
+    // Un message qui cite les deux réunit les fils.
+    store
+        .ingest(&account, inbox, &[msg("r", "Re: Premier", &["p", "q"], 300)])
+        .await
+        .unwrap();
+    let kept = store.message_thread(q).await.unwrap().unwrap();
+    assert!(kept == first || kept == second);
+    assert_eq!(store.thread(kept).await.unwrap().messages.len(), 3);
+    assert_eq!(store.message_thread(9999).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn subject_fallback_only_for_replies() {
     let (store, account) = setup().await;
@@ -1023,5 +1052,287 @@ async fn sibling_lookup_uses_the_references_index() {
     assert!(
         plan.iter().any(|step| step.contains("message_refs_ref")),
         "{plan:?}"
+    );
+}
+
+async fn thread_of(store: &Store, subject: &str) -> thoda_core::ThreadId {
+    store
+        .list_rows(&all_threads())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.subject == subject)
+        .unwrap()
+        .thread_id
+}
+
+/// La conversation s'affiche du plus ancien au plus récent, mes messages repérés, avec leurs dossiers.
+#[tokio::test]
+async fn thread_lists_its_messages_oldest_first() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let sent = folder(&store, &account, "Envoyés", Some(FolderRole::Sent)).await;
+    let mut reply = msg("r1", "Re: Planning", &["p1"], NOW);
+    reply.from = Address::new("Moi", ME);
+    store.ingest(&account, sent, &[reply]).await.unwrap();
+    store
+        .ingest(&account, inbox, &[msg("p1", "Planning", &[], NOW - 3600)])
+        .await
+        .unwrap();
+
+    let thread = store.thread(thread_of(&store, "Planning").await).await.unwrap();
+    assert_eq!(thread.account_id, account.id);
+    let summary: Vec<_> = thread
+        .messages
+        .iter()
+        .map(|m| (m.from.email.as_str(), m.from_me, m.folders.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("julien@exemple.fr", false, vec!["INBOX".to_owned()]),
+            (ME, true, vec!["Envoyés".to_owned()]),
+        ]
+    );
+    assert_eq!(thread.messages[0].to[0].email, ME);
+    assert_eq!(thread.messages[0].snippet, "Corps de p1");
+}
+
+fn pending_summary(pending: Vec<crate::PendingFlags>) -> Vec<(String, bool, Vec<String>)> {
+    let mut summary: Vec<_> = pending
+        .into_iter()
+        .map(|p| {
+            let mut ids = p.remote_ids;
+            ids.sort();
+            (p.folder.remote_name, p.seen, ids)
+        })
+        .collect();
+    summary.sort();
+    summary
+}
+
+/// Ouvrir un fil le marque lu, et laisse au serveur des marquages en attente, emplacement par emplacement.
+#[tokio::test]
+async fn marking_a_thread_read_queues_the_server_flags() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archives", Some(FolderRole::Archive)).await;
+    let mut first = msg("p1", "Planning", &[], NOW - 3600);
+    first.is_unread = true;
+    let mut second = msg("p2", "Re: Planning", &["p1"], NOW);
+    second.is_unread = true;
+    store
+        .ingest(&account, inbox, &[first.clone(), second])
+        .await
+        .unwrap();
+    first.remote_id = "77".into();
+    store.ingest(&account, archive, &[first]).await.unwrap();
+    let thread = thread_of(&store, "Planning").await;
+
+    assert!(store.mark_thread_read(thread).await.unwrap());
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 0);
+    assert!(
+        store
+            .thread(thread)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .all(|m| !m.unread)
+    );
+    assert!(
+        !store.mark_thread_read(thread).await.unwrap(),
+        "rien de plus à marquer"
+    );
+
+    let pending = store.pending_flags(account.id).await.unwrap();
+    let messages: Vec<_> = pending.iter().flat_map(|p| p.messages.clone()).collect();
+    assert_eq!(
+        pending_summary(pending),
+        vec![
+            ("Archives".to_owned(), true, vec!["77".to_owned()]),
+            ("INBOX".to_owned(), true, vec!["p1".to_owned(), "p2".to_owned()]),
+        ]
+    );
+    store.clear_pending_flags(&messages, true).await.unwrap();
+    assert!(store.pending_flags(account.id).await.unwrap().is_empty());
+}
+
+/// Tant que le serveur n'a pas reçu le marquage, la synchro ne remet pas le message en non lu.
+#[tokio::test]
+async fn sync_does_not_undo_a_flag_still_pending() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut unread = msg("p1", "Planning", &[], NOW);
+    unread.is_unread = true;
+    store.ingest(&account, inbox, &[unread.clone()]).await.unwrap();
+    let thread = thread_of(&store, "Planning").await;
+    store.mark_thread_read(thread).await.unwrap();
+
+    // Le serveur, pas encore au courant, dit toujours « non lu ».
+    let stale = FolderDelta {
+        flags: vec![FlagUpdate {
+            remote_id: "p1".into(),
+            is_unread: true,
+        }],
+        ..Default::default()
+    };
+    store.apply_delta(&account, inbox, &stale).await.unwrap();
+    store.ingest(&account, inbox, &[unread]).await.unwrap();
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 0);
+
+    // Une fois le marquage reçu par le serveur, ce qu'il dit fait foi.
+    let messages: Vec<_> = store
+        .pending_flags(account.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|p| p.messages)
+        .collect();
+    store.clear_pending_flags(&messages, true).await.unwrap();
+    store.apply_delta(&account, inbox, &stale).await.unwrap();
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 1);
+}
+
+/// Un message synchronisé sans son corps (gros message) le reçoit à l'ouverture : aperçu et recherche suivent.
+#[tokio::test]
+async fn a_body_fetched_on_open_completes_the_message() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut big = msg("g1", "Rapport annuel", &[], NOW);
+    big.text_plain = None;
+    big.remote_id = "42".into();
+    store.ingest(&account, inbox, &[big]).await.unwrap();
+    let thread = thread_of(&store, "Rapport annuel").await;
+    let id = store.thread(thread).await.unwrap().messages[0].id;
+
+    assert!(!store.message_body(id).await.unwrap().fetched);
+    let source = store.message_location(id).await.unwrap().unwrap();
+    assert_eq!(
+        (source.folder.remote_name.as_str(), source.remote_id.as_str()),
+        ("INBOX", "42")
+    );
+
+    store
+        .save_fetched_body(
+            id,
+            &source,
+            None,
+            Some("<p>Chiffres <b>clés</b></p>".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    let body = store.message_body(id).await.unwrap();
+    assert!(body.fetched);
+    assert_eq!(body.html.as_deref(), Some("<p>Chiffres <b>clés</b></p>"));
+    assert_eq!(
+        store.list_rows(&all_threads()).await.unwrap()[0].snippet,
+        "Chiffres clés"
+    );
+    let indexed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'chiffres'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(indexed, 1);
+}
+
+/// Un corps téléchargé pour un message supprimé entre-temps (compte retiré) ne va pas au message qui a repris son identifiant.
+#[tokio::test]
+async fn a_downloaded_body_is_not_saved_on_a_message_that_reused_the_id() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut big = msg("g1", "Rapport annuel", &[], NOW);
+    big.text_plain = None;
+    big.remote_id = "42".into();
+    store.ingest(&account, inbox, &[big]).await.unwrap();
+    let id = store
+        .thread(thread_of(&store, "Rapport annuel").await)
+        .await
+        .unwrap()
+        .messages[0]
+        .id;
+    let source = store.message_location(id).await.unwrap().unwrap();
+
+    // Pendant le téléchargement, le compte est retiré puis un autre arrive, avec un message au même emplacement.
+    store.delete_account(account.id).await.unwrap();
+    let other = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "Perso".into(),
+            email: "autre@exemple.fr".into(),
+            display_name: None,
+            color: "#16A34A".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let other = store.account(other).await.unwrap();
+    let inbox = folder(&store, &other, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut newcomer = msg("n1", "Nouveau", &[], NOW);
+    newcomer.remote_id = "42".into();
+    store.ingest(&other, inbox, &[newcomer]).await.unwrap();
+    let reused = store
+        .thread(thread_of(&store, "Nouveau").await)
+        .await
+        .unwrap()
+        .messages[0]
+        .id;
+    assert_eq!(reused, id, "l'identifiant est bien repris");
+
+    assert!(
+        store
+            .save_fetched_body(id, &source, None, Some("<p>Ancien</p>".into()), true)
+            .await
+            .is_err()
+    );
+    let body = store.message_body(reused).await.unwrap();
+    assert_eq!(body.text_plain.as_deref(), Some("Corps de n1"));
+    assert_eq!(body.html, None);
+}
+
+/// Les corps rangés avant l'intégration des images `cid:` redeviennent à télécharger, en gardant leur contenu en attendant.
+#[tokio::test]
+async fn bodies_with_embedded_image_references_are_fetched_again() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut logo = msg("c1", "Avec logo", &[], NOW);
+    logo.html = Some(r#"<p>Bonjour</p><img src="cid:logo@exemple">"#.into());
+    let plain = msg("c2", "Sans image", &[], NOW);
+    store.ingest(&account, inbox, &[logo, plain]).await.unwrap();
+    let logo = store
+        .thread(thread_of(&store, "Avec logo").await)
+        .await
+        .unwrap()
+        .messages[0]
+        .id;
+    let plain = store
+        .thread(thread_of(&store, "Sans image").await)
+        .await
+        .unwrap()
+        .messages[0]
+        .id;
+
+    sqlx::raw_sql(include_str!("../migrations/0004_refetch_embedded_images.sql"))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let body = store.message_body(logo).await.unwrap();
+    assert!(!body.fetched);
+    assert!(body.html.unwrap().contains("Bonjour"));
+    assert!(store.message_body(plain).await.unwrap().fetched);
+}
+
+#[tokio::test]
+async fn view_mode_is_set_per_account() {
+    let (store, account) = setup().await;
+    store
+        .set_view_mode(account.id, thoda_core::ViewMode::Text)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.account(account.id).await.unwrap().view_mode,
+        thoda_core::ViewMode::Text
     );
 }

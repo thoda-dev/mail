@@ -1,22 +1,52 @@
 <script setup lang="ts">
 import type { ListRow_Serialize } from '~/bindings'
 
-const props = defineProps<{ row: ListRow_Serialize }>()
+const props = defineProps<{ row: ListRow_Serialize, expanded: boolean }>()
+const emit = defineEmits<{ toggle: [] }>()
 
+const reader = useReaderStore()
 const from = computed(() => props.row.senders.join(', '))
 const now = useNow()
 const time = computed(() => formatListDate(props.row.date, now.value))
+const isOpen = computed(() => reader.thread?.id === props.row.threadId)
+const foldable = computed(() => props.row.messageId === null && props.row.messageCount > 1)
+
+const messages = useThreadMessages(() => props.row, () => props.expanded)
+
+function open(messageId: number | null = props.row.messageId) {
+  void reader.open(props.row.threadId, messageId)
+}
 </script>
 
 <template>
   <div
     class="border-b border-muted"
-    :class="row.unread ? 'bg-default' : 'bg-muted'"
+    :class="isOpen ? 'bg-elevated' : row.unread ? 'bg-default' : 'bg-muted'"
   >
     <div class="flex items-center gap-2 pr-5 pl-2">
-      <!-- Emplacement de la flèche d'accordéon (jalon 3). -->
-      <span class="w-8 shrink-0" />
-      <div class="flex min-w-0 flex-1 items-center gap-3 py-3.5">
+      <button
+        v-if="foldable"
+        type="button"
+        class="flex size-8 shrink-0 items-center justify-center rounded-md text-muted hover:text-default"
+        :aria-label="expanded ? 'Replier le fil' : 'Déplier le fil'"
+        :aria-expanded="expanded"
+        @click="emit('toggle')"
+      >
+        <UIcon
+          name="i-lucide-chevron-right"
+          class="size-4 transition-transform"
+          :class="expanded ? 'rotate-90' : ''"
+        />
+      </button>
+      <span
+        v-else
+        class="w-8 shrink-0"
+      />
+      <button
+        type="button"
+        class="flex min-w-0 flex-1 items-center gap-3 py-3.5 text-left"
+        @click="open()"
+      >
         <span
           class="size-1.5 shrink-0 rounded-full"
           :class="row.unread ? 'bg-primary' : 'bg-transparent'"
@@ -27,7 +57,7 @@ const time = computed(() => formatListDate(props.row.date, now.value))
           :title="row.accountLabel"
         />
         <span
-          class="w-[180px] shrink-0 truncate"
+          class="w-[30%] max-w-[180px] min-w-24 shrink-0 truncate"
           :class="row.unread ? 'font-semibold' : ''"
         >
           {{ from }}<span
@@ -50,7 +80,27 @@ const time = computed(() => formatListDate(props.row.date, now.value))
           >{{ folder }}</span>
         </span>
         <span class="w-[52px] shrink-0 text-right text-xs text-muted">{{ time }}</span>
-      </div>
+      </button>
+    </div>
+
+    <div
+      v-if="expanded && messages.length"
+      class="mr-5 mb-2.5 ml-[72px] flex flex-col border-l-2 border-default"
+    >
+      <button
+        v-for="message in messages"
+        :key="message.id"
+        type="button"
+        class="flex items-center gap-2.5 px-3 py-1.5 text-left text-xs text-muted hover:bg-elevated"
+        @click="open(message.id)"
+      >
+        <span
+          class="w-[120px] shrink-0 truncate font-semibold"
+          :class="message.fromMe ? 'text-primary' : 'text-toned'"
+        >{{ message.fromMe ? 'moi' : (message.from.name?.trim() || message.from.email) }}</span>
+        <span class="min-w-0 flex-1 truncate">{{ message.snippet }}</span>
+        <span class="shrink-0">{{ formatListDate(message.date, now) }}</span>
+      </button>
     </div>
   </div>
 </template>

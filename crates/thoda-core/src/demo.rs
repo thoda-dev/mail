@@ -380,11 +380,17 @@ impl MailProvider for DemoProvider {
         })
     }
 
-    async fn fetch_raw(&self, _: &RemoteFolder, _: &str) -> Result<Vec<u8>, ProviderError> {
+    async fn fetch_raw(&self, _: &RemoteFolder, _: &str, _: Option<i64>) -> Result<Vec<u8>, ProviderError> {
         Err(ProviderError::Unsupported)
     }
 
-    async fn set_flags(&self, _: &RemoteFolder, _: &[String], _: FlagChange) -> Result<(), ProviderError> {
+    async fn set_flags(
+        &self,
+        _: &RemoteFolder,
+        _: &[String],
+        _: FlagChange,
+        _: Option<i64>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 

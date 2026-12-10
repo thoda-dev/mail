@@ -35,15 +35,23 @@ pub trait MailProvider: Send + Sync {
         cursor: &SyncCursor,
     ) -> Result<FolderDelta, ProviderError>;
 
-    /// Source brute (RFC 822) d'un message.
-    async fn fetch_raw(&self, folder: &RemoteFolder, remote_id: &str) -> Result<Vec<u8>, ProviderError>;
+    /// Source brute (RFC 822) d'un message. `validity` comme pour [`MailProvider::set_flags`] : si le dossier en a changé, l'identifiant désignerait un autre message.
+    async fn fetch_raw(
+        &self,
+        folder: &RemoteFolder,
+        remote_id: &str,
+        validity: Option<i64>,
+    ) -> Result<Vec<u8>, ProviderError>;
 
     /// Ignoré par les fournisseurs sans flags distants (voir [`Capabilities::remote_flags`]).
+    ///
+    /// `validity` : génération des identifiants que l'appelant suppose (UIDVALIDITY pour IMAP). Si le dossier en a changé, rien n'est modifié et l'appel échoue : les identifiants désigneraient d'autres messages.
     async fn set_flags(
         &self,
         folder: &RemoteFolder,
         remote_ids: &[String],
         change: FlagChange,
+        validity: Option<i64>,
     ) -> Result<(), ProviderError>;
 
     async fn move_to(

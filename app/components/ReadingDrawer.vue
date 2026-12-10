@@ -1,0 +1,210 @@
+<script setup lang="ts">
+import type { ViewMode } from '~/bindings'
+
+const mail = useMailStore()
+const reader = useReaderStore()
+
+const root = ref<HTMLElement>()
+/** Largeur choisie, enregistrée ; celle affichée est bornée par la place disponible, qui change avec la fenêtre. */
+const preferred = ref(mail.prefs.drawerWidth || DRAWER_DEFAULT)
+watch(() => mail.prefs.drawerWidth, (w) => {
+  if (w) preferred.value = w
+})
+const available = ref(Number.POSITIVE_INFINITY)
+const container = computed(() => root.value?.parentElement)
+useResizeObserver(container, ([entry]) => {
+  if (entry) available.value = entry.contentRect.width
+})
+const pinned = computed(() => mail.prefs.drawerPinned)
+/** Épinglé et assez de place : en colonne à côté de la liste. Sinon en superposition, la préférence restant gardée. */
+const docked = computed(() => pinned.value && canDock(available.value))
+const listMin = computed(() => docked.value ? LIST_MIN_DOCKED : LIST_MIN)
+const width = computed(() => drawerWidth(preferred.value, available.value, listMin.value))
+const account = computed(() => mail.accounts.find(a => a.id === reader.thread?.accountId))
+const folders = computed(() => [...new Set(reader.thread?.messages.flatMap(m => m.folders) ?? [])])
+
+const modeOptions: { value: ViewMode, label: string }[] = [
+  { value: 'text', label: 'Texte seul' },
+  { value: 'clean', label: 'HTML assaini' },
+  { value: 'full', label: 'HTML complet' },
+]
+const mode = computed({
+  get: () => reader.viewMode,
+  set: (value: ViewMode) => { void reader.setViewMode(value) },
+})
+
+function resize(w: number) {
+  preferred.value = drawerWidth(w, available.value, listMin.value)
+}
+
+function save() {
+  void mail.savePrefs({ drawerWidth: preferred.value })
+}
+
+function startResize(event: PointerEvent) {
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture(event.pointerId)
+  const x0 = event.clientX
+  const w0 = width.value
+  const move = (e: PointerEvent) => {
+    resize(w0 + (x0 - e.clientX))
+  }
+  const stop = () => {
+    handle.removeEventListener('pointermove', move)
+    handle.removeEventListener('pointerup', stop)
+    handle.removeEventListener('pointercancel', stop)
+    save()
+  }
+  handle.addEventListener('pointermove', move)
+  handle.addEventListener('pointerup', stop)
+  handle.addEventListener('pointercancel', stop)
+}
+
+function resizeKey(event: KeyboardEvent) {
+  const step = event.key === 'ArrowLeft' ? 24 : event.key === 'ArrowRight' ? -24 : 0
+  if (!step) return
+  event.preventDefault()
+  resize(width.value + step)
+  save()
+}
+
+function resetWidth() {
+  resize(DRAWER_DEFAULT)
+  save()
+}
+
+function togglePin() {
+  void mail.savePrefs({ drawerPinned: !pinned.value })
+}
+
+// Le message ciblé est amené dans la vue, et y reste pendant que les messages se chargent et prennent leur hauteur, jusqu'à ce que l'utilisateur fasse défiler.
+const scroller = ref<HTMLElement>()
+const content = ref<HTMLElement>()
+let following = false
+/** Position donnée par le dernier défilement automatique : tout écart vient de l'utilisateur (molette au-dessus d'un message HTML comprise, qui ne remonte pas jusqu'ici). */
+let placedAt = 0
+
+function showFocused() {
+  const id = reader.focusId
+  if (id === null || !scroller.value) return
+  scroller.value.querySelector(`[data-message="${id}"]`)?.scrollIntoView({ block: 'start' })
+  placedAt = scroller.value.scrollTop
+}
+
+// À chaque demande, même pour le message déjà ciblé que l'utilisateur a fait sortir de la vue.
+watch(() => reader.focusRequests, async () => {
+  following = reader.focusId !== null
+  await nextTick()
+  showFocused()
+})
+useResizeObserver(content, () => {
+  if (following) showFocused()
+})
+
+function onScroll() {
+  if (scroller.value && Math.abs(scroller.value.scrollTop - placedAt) > 1) following = false
+}
+</script>
+
+<template>
+  <button
+    v-if="!docked"
+    type="button"
+    aria-label="Fermer la lecture"
+    class="absolute inset-0 z-10 bg-black/15"
+    @click="reader.close()"
+  />
+  <aside
+    ref="root"
+    class="z-20 flex min-w-0 flex-col border-l border-default bg-muted"
+    :class="docked ? 'relative shrink-0' : 'absolute inset-y-0 right-0 max-w-full shadow-2xl'"
+    :style="{ width: `${width}px` }"
+  >
+    <button
+      type="button"
+      class="group absolute inset-y-0 -left-[5px] z-10 flex w-2.5 cursor-col-resize items-center justify-center"
+      aria-label="Redimensionner le panneau (flèches gauche et droite, double-clic pour réinitialiser)"
+      title="Glisser pour redimensionner · double-clic : taille par défaut"
+      @pointerdown="startResize"
+      @keydown="resizeKey"
+      @dblclick="resetWidth"
+    >
+      <span class="h-8 w-0.5 rounded-full bg-accented group-hover:bg-primary group-focus-visible:bg-primary" />
+    </button>
+
+    <header class="flex items-start gap-3 border-b border-default bg-default px-5 pt-4 pb-3">
+      <div class="min-w-0 flex-1">
+        <h2 class="selectable mb-1.5 text-[17px] leading-snug font-semibold">
+          {{ reader.thread?.subject || '(sans objet)' }}
+        </h2>
+        <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+          <template v-if="account">
+            <span
+              class="size-2 rounded-[2px]"
+              :style="{ background: account.color }"
+            />
+            {{ account.label }}
+          </template>
+          <span
+            v-for="folder in folders"
+            :key="folder"
+            class="rounded-full border border-default bg-elevated px-[7px] py-px text-[11px]"
+          >{{ folder }}</span>
+        </div>
+      </div>
+      <UButton
+        :icon="pinned ? 'i-lucide-pin-off' : 'i-lucide-pin'"
+        color="neutral"
+        :variant="pinned ? 'solid' : 'outline'"
+        size="sm"
+        :aria-label="pinned ? 'Détacher la colonne' : 'Épingler en colonne'"
+        :aria-pressed="pinned"
+        :title="pinned && !docked ? 'Fenêtre trop étroite : le panneau passe par-dessus la liste' : undefined"
+        @click="togglePin"
+      />
+      <UButton
+        icon="i-lucide-x"
+        color="neutral"
+        variant="outline"
+        size="sm"
+        aria-label="Fermer"
+        @click="reader.close()"
+      />
+    </header>
+
+    <div class="flex items-center gap-2.5 border-b border-default bg-default px-5 py-2 text-xs text-muted">
+      <span>Affichage</span>
+      <SegmentedControl
+        v-model="mode"
+        label="Affichage des messages de ce compte"
+        :options="modeOptions"
+      />
+    </div>
+
+    <div
+      ref="scroller"
+      class="min-h-0 flex-1 overflow-y-auto px-5 py-4"
+      @scroll.passive="onScroll"
+    >
+      <div
+        ref="content"
+        class="flex flex-col gap-3"
+      >
+        <p
+          v-if="reader.error"
+          class="text-sm text-error"
+        >
+          {{ reader.error }}
+        </p>
+        <MessageCard
+          v-for="message in reader.thread?.messages"
+          :key="message.id"
+          :data-message="message.id"
+          :message="message"
+          :mode="reader.viewMode"
+          :focused="message.id === reader.focusId"
+        />
+      </div>
+    </div>
+  </aside>
+</template>

@@ -2,7 +2,10 @@
 defineEmits<{ addAccount: [] }>()
 
 const mail = useMailStore()
+const reader = useReaderStore()
 const loadingDemo = ref(false)
+/** Un seul fil déplié à la fois. */
+const expanded = ref<number | null>(null)
 
 const failures = computed(() =>
   Object.entries(mail.syncErrors).flatMap(([id, message]) => {
@@ -36,6 +39,17 @@ async function loadDemo() {
     </div>
 
     <div
+      v-if="reader.error && !reader.thread"
+      class="mx-5 mt-3 flex items-start gap-2 rounded-md bg-(--thoda-warn-bg) px-3 py-2 text-xs text-warning"
+    >
+      <UIcon
+        name="i-lucide-circle-alert"
+        class="mt-px size-3.5 shrink-0"
+      />
+      <span>{{ reader.error }}</span>
+    </div>
+
+    <div
       v-for="failure in failures"
       :key="failure.account.id"
       class="mx-5 mt-3 flex items-start gap-2 rounded-md bg-(--thoda-warn-bg) px-3 py-2 text-xs text-warning"
@@ -52,6 +66,8 @@ async function loadDemo() {
         v-for="row in mail.rows"
         :key="row.messageId ?? row.threadId"
         :row="row"
+        :expanded="row.messageId === null && expanded === row.threadId"
+        @toggle="expanded = expanded === row.threadId ? null : row.threadId"
       />
     </template>
 

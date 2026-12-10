@@ -88,6 +88,7 @@ macro_rules! folders_of {
         )
     };
 }
+pub(crate) use folders_of;
 
 impl Store {
     pub async fn list_rows(&self, q: &ListQuery) -> Result<Vec<ListRow>> {

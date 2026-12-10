@@ -4,9 +4,11 @@ use std::collections::BTreeSet;
 
 use sqlx::{Row, Sqlite, Transaction};
 use thoda_core::threading::{clean_message_id, has_reply_prefix, normalize_subject};
-use thoda_core::{Account, FlagUpdate, FolderDelta, FolderId, IncomingMessage, SyncCursor, ThreadId};
+use thoda_core::{
+    Account, FlagUpdate, FolderDelta, FolderId, IncomingMessage, MessageId, SyncCursor, ThreadId,
+};
 
-use crate::{Result, Store, visible_message};
+use crate::{MessageSource, Result, Store, StoreError, visible_message};
 
 /// Fenêtre du repli sur l'objet : au-delà, deux messages de même objet ne sont pas rattachés.
 const SUBJECT_FALLBACK_WINDOW: i64 = 30 * 24 * 3600;
@@ -102,6 +104,66 @@ impl Store {
         }
         self.set_setting(PREVIEW_VERSION_KEY, &PREVIEW_VERSION).await?;
         Ok(true)
+    }
+
+    /// Corps d'un message synchronisé sans lui (gros message), téléchargé à l'ouverture depuis `source`. Renvoie son fil. Rien n'est enregistré si le message n'est plus à cet emplacement.
+    pub async fn save_fetched_body(
+        &self,
+        id: MessageId,
+        source: &MessageSource,
+        text_plain: Option<String>,
+        html: Option<String>,
+        has_attachments: bool,
+    ) -> Result<ThreadId> {
+        let mut tx = self.write_tx().await?;
+        let row = sqlx::query(
+            "SELECT m.thread_id, m.subject, m.from_name, m.from_addr FROM messages m
+             WHERE m.id = ?1 AND m.message_id_hdr = ?2 AND EXISTS (
+                 SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id
+                 WHERE l.message_id = m.id AND f.remote_name = ?3 AND l.remote_id = ?4 AND f.uidvalidity IS ?5)",
+        )
+        .bind(id)
+        .bind(&source.message_id_hdr)
+        .bind(&source.folder.remote_name)
+        .bind(&source.remote_id)
+        .bind(source.validity)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StoreError::NotFound("message"))?;
+        let thread: ThreadId = row.get("thread_id");
+        let body = text_plain
+            .clone()
+            .or_else(|| html.as_deref().map(html_to_text))
+            .unwrap_or_default();
+        // Même vide, le corps est désormais connu : il ne sera plus redemandé.
+        sqlx::query(
+            "UPDATE messages SET snippet = ?1, fetch_state = 'full', has_attachments = ?2 WHERE id = ?3",
+        )
+        .bind(snippet_of(&body))
+        .bind(has_attachments)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO message_bodies (message_id, text_plain, html_raw, useful_text) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (message_id) DO UPDATE SET text_plain = excluded.text_plain,
+                 html_raw = excluded.html_raw, useful_text = excluded.useful_text",
+        )
+        .bind(id)
+        .bind(&text_plain)
+        .bind(&html)
+        .bind(&body)
+        .execute(&mut **tx)
+        .await?;
+        let sender = format!(
+            "{} {}",
+            row.get::<Option<String>, _>("from_name").unwrap_or_default(),
+            row.get::<String, _>("from_addr")
+        );
+        index(&mut tx, id, row.get("subject"), sender.trim(), &body).await?;
+        refresh_threads(&mut tx, &BTreeSet::from([thread])).await?;
+        tx.commit().await?;
+        Ok(thread)
     }
 
     /// Range des messages d'un dossier. Renvoie les fils touchés.
@@ -253,6 +315,7 @@ async fn set_unread_in(
         "UPDATE messages SET is_unread = ?1
          WHERE id = (SELECT message_id FROM message_locations WHERE folder_id = ?2 AND remote_id = ?3)
            AND is_unread <> ?1
+           AND NOT EXISTS (SELECT 1 FROM pending_flags p WHERE p.message_id = messages.id)
          RETURNING thread_id",
     )
     .bind(update.is_unread)
@@ -300,11 +363,15 @@ async fn ingest_one(
     {
         let id: i64 = row.get("id");
         let thread: ThreadId = row.get("thread_id");
-        sqlx::query("UPDATE messages SET is_unread = ?1 WHERE id = ?2")
-            .bind(msg.is_unread)
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
+        // Un marquage fait dans l'appli et pas encore reçu par le serveur l'emporte.
+        sqlx::query(
+            "UPDATE messages SET is_unread = ?1 WHERE id = ?2
+             AND NOT EXISTS (SELECT 1 FROM pending_flags p WHERE p.message_id = messages.id)",
+        )
+        .bind(msg.is_unread)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
         let mut touched = vec![thread];
         touched.extend(insert_location(tx, id, folder, &msg.remote_id).await?);
         // Connu par ses seuls en-têtes et le corps arrive maintenant : on le complète.

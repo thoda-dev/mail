@@ -3,8 +3,10 @@
 mod accounts;
 mod ingest;
 mod list;
+mod read;
 mod settings;
 
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::str::FromStr;
@@ -13,8 +15,10 @@ use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
+use thoda_core::AccountId;
 
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
+pub use read::{MessageSource, MessageSummary, PendingFlags, StoredBody, ThreadView};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -38,6 +42,8 @@ pub struct Store {
     pool: SqlitePool,
     /// Un seul écrivain à la fois : les autres attendent leur tour ici, sans limite, plutôt que d'échouer en « database is locked » au bout de `busy_timeout`.
     writer: Arc<tokio::sync::Mutex<()>>,
+    /// Un verrou par compte, entre les marquages envoyés au serveur et les deltas de la synchro : voir [`Store::flags_turn`].
+    flag_turns: Arc<std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl Store {
@@ -77,7 +83,20 @@ impl Store {
         Ok(Self {
             pool,
             writer: Arc::default(),
+            flag_turns: Arc::default(),
         })
+    }
+
+    /// Tour d'un compte pour envoyer ses marquages au serveur, ou pour lire puis ranger un delta. Sans lui, un marquage acquitté entre la lecture d'un delta et son rangement serait défait par l'état d'avant.
+    pub async fn flags_turn(&self, account: AccountId) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self
+            .flag_turns
+            .lock()
+            .expect("verrou des marquages")
+            .entry(account)
+            .or_default()
+            .clone();
+        turn.lock_owned().await
     }
 
     /// Transaction d'écriture, après les écrivains précédents. `BEGIN IMMEDIATE` prend le verrou de SQLite dès le début : une transaction qui lit puis écrit échouerait sinon face à un autre processus.

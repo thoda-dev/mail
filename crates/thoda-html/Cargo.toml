@@ -1,0 +1,13 @@
+[package]
+name = "thoda-html"
+description = "HTML des messages de Thoda Mail : assainissement et document affiché"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ammonia = "4"
+mail-parser = "1"

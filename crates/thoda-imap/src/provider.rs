@@ -453,12 +453,19 @@ impl MailProvider for ImapProvider {
             .await
     }
 
-    async fn fetch_raw(&self, folder: &RemoteFolder, remote_id: &str) -> Result<Vec<u8>, ProviderError> {
+    async fn fetch_raw(
+        &self,
+        folder: &RemoteFolder,
+        remote_id: &str,
+        validity: Option<i64>,
+    ) -> Result<Vec<u8>, ProviderError> {
         self.with_conn(async |conn| {
-            conn.session
+            let mailbox = conn
+                .session
                 .examine(&folder.remote_name)
                 .await
                 .map_err(command_error)?;
+            check_validity(&mailbox, validity, folder)?;
             let fetched: Vec<Fetch> = conn
                 .session
                 .uid_fetch(remote_id, "(UID BODY.PEEK[])")
@@ -480,6 +487,7 @@ impl MailProvider for ImapProvider {
         folder: &RemoteFolder,
         remote_ids: &[String],
         change: FlagChange,
+        validity: Option<i64>,
     ) -> Result<(), ProviderError> {
         let uids: Vec<u32> = remote_ids.iter().filter_map(|r| r.parse().ok()).collect();
         if uids.is_empty() {
@@ -487,10 +495,12 @@ impl MailProvider for ImapProvider {
         }
         let set = uid_set(&uids);
         self.with_conn(async |conn| {
-            conn.session
+            let mailbox = conn
+                .session
                 .select(&folder.remote_name)
                 .await
                 .map_err(command_error)?;
+            check_validity(&mailbox, validity, folder)?;
             for (value, flag) in [(change.seen, "\\Seen"), (change.flagged, "\\Flagged")] {
                 let Some(value) = value else { continue };
                 let op = if value { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
@@ -524,6 +534,21 @@ impl MailProvider for ImapProvider {
         Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|hint| (hint, rx))
         }))
+    }
+}
+
+/// Les UID connus de l'appelant valent-ils encore dans ce dossier ? Sinon, ils désigneraient d'autres messages.
+fn check_validity(
+    mailbox: &async_imap::types::Mailbox,
+    expected: Option<i64>,
+    folder: &RemoteFolder,
+) -> Result<(), ProviderError> {
+    match expected {
+        Some(v) if mailbox.uid_validity.map(i64::from) != Some(v) => Err(ProviderError::Other(format!(
+            "les identifiants de {} ont changé : réessaie après la prochaine synchro",
+            folder.display_name
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -862,6 +887,76 @@ mod tests {
         );
         let listed = provider.list_folders().await;
         assert!(matches!(listed, Err(ProviderError::Network(_))), "{listed:?}");
+    }
+
+    /// Des UID relevés avant un changement d'UIDVALIDITY désignent d'autres messages : rien n'est marqué ni téléchargé.
+    #[tokio::test]
+    async fn nothing_is_read_or_flagged_when_uidvalidity_changed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stored = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = stored.clone();
+        tokio::spawn(async move {
+            // Le refus referme la connexion : le second appel en ouvre une autre.
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"* OK ready\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (tag, command) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                    let reply = match command.split(' ').next().unwrap_or_default() {
+                        "LOGIN" | "NOOP" => format!("{tag} OK done\r\n"),
+                        "CAPABILITY" => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n"),
+                        "SELECT" | "EXAMINE" => {
+                            format!("* 3 EXISTS\r\n* OK [UIDVALIDITY 2] ok\r\n{tag} OK done\r\n")
+                        }
+                        "UID" => {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            format!("{tag} OK done\r\n")
+                        }
+                        _ => format!("{tag} BAD unknown\r\n"),
+                    };
+                    write.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let provider = ImapProvider::new(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port,
+                security: Security::None,
+                username: "moi".into(),
+            },
+            "secret".into(),
+        );
+        let inbox = thoda_core::RemoteFolder {
+            remote_name: "INBOX".into(),
+            display_name: "Inbox".into(),
+            role: None,
+        };
+        let seen = thoda_core::FlagChange {
+            seen: Some(true),
+            flagged: None,
+        };
+
+        let stale = provider.set_flags(&inbox, &["7".into()], seen, Some(1)).await;
+        assert!(stale.is_err(), "{stale:?}");
+        assert_eq!(
+            stored.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "aucun STORE envoyé"
+        );
+
+        provider
+            .set_flags(&inbox, &["7".into()], seen, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(stored.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Même règle pour télécharger un message : aucun FETCH avec un UID périmé.
+        assert!(provider.fetch_raw(&inbox, "7", Some(1)).await.is_err());
+        assert_eq!(stored.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
