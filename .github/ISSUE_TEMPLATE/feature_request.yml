@@ -7,8 +7,7 @@ body:
     attributes:
       label: Roadmap
       description: >
-        ROADMAP.md lists what is planned and, at the bottom, what was evaluated and rejected.
-        Reopening something from that second list needs a new argument, not a reminder.
+        ROADMAP.md lists what is planned and, at the bottom, what was evaluated and rejected. Reopening something from that second list needs a new argument, not a reminder.
       options:
         - label: I read ROADMAP.md, including the "Deliberately out of scope" section
           required: true

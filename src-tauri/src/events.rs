@@ -1,5 +1,4 @@
-//! Événements envoyés au front. Ils ne transportent que des identifiants :
-//! le front relit le cache via les commandes.
+//! Événements envoyés au front. Ils ne transportent que des identifiants : le front relit le cache via les commandes.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;

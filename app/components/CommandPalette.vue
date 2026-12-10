@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
+import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
-const emit = defineEmits<{ about: [] }>()
+const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize] }>()
 
 const mail = useMailStore()
 const colorMode = useColorMode()
@@ -17,6 +18,22 @@ function run(action: () => unknown) {
 
 // La recherche de mails (FTS5, opérateurs de:, dans:, compte:) arrive au jalon 5.
 const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
+  {
+    id: 'accounts',
+    label: 'Comptes',
+    items: [
+      ...(mail.hasAccounts ? [{ label: 'Synchroniser maintenant', icon: 'i-lucide-refresh-cw', onSelect: run(() => mail.syncNow()) }] : []),
+      { label: 'Ajouter un compte', icon: 'i-lucide-user-plus', onSelect: run(() => emit('addAccount')) },
+      ...mail.accounts
+        .filter(account => account.kind !== 'demo')
+        .map(account => ({
+          label: `Retirer le compte ${account.label}`,
+          suffix: account.email,
+          icon: 'i-lucide-user-minus',
+          onSelect: run(() => emit('removeAccount', account)),
+        })),
+    ],
+  },
   {
     id: 'theme',
     label: 'Thème',

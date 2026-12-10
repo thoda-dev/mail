@@ -6,11 +6,7 @@ import { generateNotes, prependToChangelog } from './changelog.mjs'
 import { resolveCommand } from './command.mjs'
 
 /**
- * Cutting a release by hand: replays the CI checks, bumps the version, writes the changelog, then
- * commits, tags and pushes. The tag is what starts the build: .github/workflows/release.yml builds
- * the app for macOS, Windows and Linux, signs the updates and opens a draft GitHub release with the
- * notes written here. Publishing that draft stays a human click — and it is also what hands the new
- * version to the auto-updater (.github/workflows/updater-manifests.yml).
+ * Cuts a release: replays the CI checks, bumps the version, writes the changelog, then commits, tags and pushes. The tag starts release.yml, which builds a draft release; publishing it by hand hands the version to the auto-updater.
  *
  * Usage: pnpm release <patch|minor|major|x.y.z|x.y.z-beta.n> [options]
  *   --dry-run       runs nothing irreversible, prints the commands instead
@@ -104,8 +100,7 @@ const tag = `v${version}`
 // A prerelease only reaches users on the beta update channel.
 const isPrerelease = version.includes('-')
 
-// The app version is read from package.json (tauri.conf.json points at it); the Rust crates carry
-// the same number so that a crash report or `cargo metadata` never disagrees with the About window.
+// The app reads its version from package.json; the Rust crates carry the same number.
 const cargoVersionLine = /^version = "[^"]*"$/m
 if (!cargoVersionLine.test(cargoRaw)) {
   consola.error('Ligne `version = "…"` introuvable dans [workspace.package] de Cargo.toml')
@@ -222,7 +217,7 @@ if (!dryRun) {
   writeFileSync(pkgPath, pkgRaw.replace(`"version": "${current}"`, `"version": "${version}"`))
   writeFileSync(cargoPath, cargoRaw.replace(cargoVersionLine, `version = "${version}"`))
 }
-// Rewrites the workspace crates' entries in Cargo.lock for the new version, nothing else.
+// Updates only the workspace crates' versions in Cargo.lock.
 run('cargo', ['update', '--workspace', '--offline'])
 run('git', ['add', 'package.json', 'Cargo.toml', 'Cargo.lock', 'CHANGELOG.md'])
 run('git', ['commit', '-m', `chore(release): ${tag}`])

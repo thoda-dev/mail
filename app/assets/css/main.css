@@ -7,8 +7,7 @@
 }
 
 /*
- * Jetons de la maquette, traduits en variables Nuxt UI.
- *   maquette   → classe Nuxt UI
+ * Jetons de la maquette → classes Nuxt UI :
  *   --bg       → bg-muted        --surface → bg-default
  *   --subtle   → bg-elevated     --border  → border-default
  *   --strong   → border-accented --ink     → text-highlighted

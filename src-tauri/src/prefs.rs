@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use thoda_core::AccountId;
-use thoda_store::{ListMode, Store};
+use thoda_store::{ListFilter, ListMode, Store};
 
 const KEY: &str = "ui";
 pub const DEFAULT_DRAWER_WIDTH: u32 = 560;
@@ -21,7 +21,7 @@ pub enum UpdateChannel {
 pub struct Prefs {
     /// Comptes cochés dans le filtre (None : tous).
     pub accounts: Option<Vec<AccountId>>,
-    pub unread_only: bool,
+    pub filter: ListFilter,
     pub mode: ListMode,
     pub drawer_width: u32,
     pub drawer_pinned: bool,
@@ -32,7 +32,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             accounts: None,
-            unread_only: false,
+            filter: ListFilter::All,
             mode: ListMode::Threads,
             drawer_width: DEFAULT_DRAWER_WIDTH,
             drawer_pinned: false,
@@ -43,10 +43,55 @@ impl Default for Prefs {
 
 impl Prefs {
     pub async fn load(store: &Store) -> Prefs {
-        store.setting(KEY).await.ok().flatten().unwrap_or_default()
+        store
+            .setting::<serde_json::Value>(KEY)
+            .await
+            .ok()
+            .flatten()
+            .map(Prefs::from_stored)
+            .unwrap_or_default()
+    }
+
+    /// Préférences enregistrées, y compris par une version antérieure : `unreadOnly` est devenu `filter`.
+    fn from_stored(mut stored: serde_json::Value) -> Prefs {
+        if let Some(fields) = stored.as_object_mut()
+            && let Some(unread_only) = fields.remove("unreadOnly")
+            && !fields.contains_key("filter")
+            && unread_only == serde_json::Value::Bool(true)
+        {
+            fields.insert("filter".into(), "unread".into());
+        }
+        serde_json::from_value(stored).unwrap_or_default()
     }
 
     pub async fn save(&self, store: &Store) -> thoda_store::Result<()> {
         store.set_setting(KEY, self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn migrates_the_former_unread_only_switch() {
+        assert_eq!(
+            Prefs::from_stored(json!({ "unreadOnly": true })).filter,
+            ListFilter::Unread
+        );
+        assert_eq!(
+            Prefs::from_stored(json!({ "unreadOnly": false })).filter,
+            ListFilter::All
+        );
+        assert_eq!(
+            Prefs::from_stored(json!({ "unreadOnly": true, "filter": "sent" })).filter,
+            ListFilter::Sent,
+            "le nouveau champ l'emporte"
+        );
+        let kept = Prefs::from_stored(json!({ "unreadOnly": true, "mode": "lines", "accounts": [2] }));
+        assert_eq!(kept.mode, ListMode::Lines);
+        assert_eq!(kept.accounts, Some(vec![2]));
+        assert_eq!(Prefs::from_stored(json!("illisible")).filter, ListFilter::All);
     }
 }

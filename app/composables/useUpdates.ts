@@ -1,24 +1,18 @@
 import { commands, events } from '~/bindings'
 import type { UpdateStatus } from '~/bindings'
 
-/**
- * Mises à jour automatiques : Rust vérifie et télécharge en tâche de fond,
- * on affiche seulement une notification discrète quand la mise à jour est prête.
- */
+/** Notifications des mises à jour, vérifiées et téléchargées par Rust en tâche de fond. */
 export const useUpdates = createSharedComposable(() => {
   const toast = useToast()
   const status = ref<UpdateStatus | null>(null)
-  // Les messages « à jour » et les erreurs ne s'affichent que pour une vérification demandée.
+  // « À jour » et les erreurs ne s'affichent que pour une vérification demandée.
   let manual = false
-
-  // Version annoncée par la notification « prête », encore affichée.
   let announced: string | null = null
 
   function onStatus(next: UpdateStatus) {
     status.value = next
 
-    // La mise à jour annoncée n'est plus d'actualité (canal changé, nouvelle vérification) :
-    // on retire sa notification pour ne pas proposer un redémarrage qui n'installerait rien.
+    // Mise à jour annoncée devenue caduque (canal changé…) : un redémarrage n'installerait rien.
     if (announced && !(next.state === 'ready' && next.version === announced)) {
       toast.remove('update-ready')
       announced = null

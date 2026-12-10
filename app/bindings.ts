@@ -9,6 +9,8 @@ export const commands = {
 	listRows: (query: ListQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListRow_Serialize[]>("list_rows", { query }, options),
 	/** Nombre de fils non lus dans les comptes donnés (None : tous). */
 	unreadCount: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("unread_count", { accounts }, options),
+	/** Fils non lus de chaque compte, pour le filtre des comptes. */
+	unreadByAccount: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in number]: number }>("unread_by_account", undefined, options),
 	listAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<Account_Serialize[]>("list_accounts", undefined, options),
 	listGroups: (options?: InvokeOptions) => __TAURI_INVOKE<AccountGroup_Serialize[]>("list_groups", undefined, options),
 	getPrefs: (options?: InvokeOptions) => __TAURI_INVOKE<Prefs_Serialize>("get_prefs", undefined, options),
@@ -17,6 +19,16 @@ export const commands = {
 	loadDemo: (options?: InvokeOptions) => __TAURI_INVOKE<null>("load_demo", undefined, options),
 	/** Retire les comptes de démonstration et tout leur cache. */
 	clearDemo: (options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_demo", undefined, options),
+	/** Cherche la configuration des serveurs d'une adresse (autoconfig, ISPDB, DNS, essais). */
+	discoverAccount: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<Discovery_Serialize>("discover_account", { email }, options),
+	/** Vérifie l'identification, enregistre le compte (mot de passe dans le trousseau) et lance sa synchro. */
+	addImapAccount: (account: NewImapAccount_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<number>("add_imap_account", { account }, options),
+	/** Retire un compte, son cache local et son mot de passe. Rien n'est touché sur le serveur. */
+	removeAccount: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_account", { id }, options),
+	/** État de synchro de chaque compte depuis le lancement. */
+	syncStates: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in number]: SyncState_Serialize }>("sync_states", undefined, options),
+	/** Synchronise tout de suite les comptes donnés (tous si `None`). Un compte dont la synchro n'a pas pu démarrer (trousseau…) est relancé. */
+	syncNow: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("sync_now", { accounts }, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
@@ -120,6 +132,42 @@ export type Account_Serialize = {
 /**  La liste des comptes ou des groupes a changé. */
 export type AccountsChanged = null;
 
+/**  Résultat de la recherche. */
+export type Discovery = Discovery_Serialize | Discovery_Deserialize;
+
+/**  Résultat de la recherche. */
+export type Discovery_Deserialize = { kind: "found"; config: ImapAccountConfig_Deserialize; source: Source } | 
+/**  Le fournisseur n'accepte que OAuth (Outlook, Hotmail…), pas encore pris en charge. */
+{ kind: "oauthOnly"; providerName: string } | 
+/**  Rien trouvé : formulaire manuel. */
+{ kind: "notFound" };
+
+/**  Résultat de la recherche. */
+export type Discovery_Serialize = { kind: "found"; config: ImapAccountConfig_Serialize; source: Source } | 
+/**  Le fournisseur n'accepte que OAuth (Outlook, Hotmail…), pas encore pris en charge. */
+{ kind: "oauthOnly"; providerName: string } | 
+/**  Rien trouvé : formulaire manuel. */
+{ kind: "notFound" };
+
+/**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
+export type ImapAccountConfig = ImapAccountConfig_Serialize | ImapAccountConfig_Deserialize;
+
+/**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
+export type ImapAccountConfig_Deserialize = {
+	imap: ServerConfig,
+	smtp?: ServerConfig | null,
+};
+
+/**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
+export type ImapAccountConfig_Serialize = {
+	imap: ServerConfig,
+	smtp: ServerConfig | null,
+};
+
+export type ListFilter = "all" | "unread" | 
+/**  Ce que j'ai écrit : les fils où j'ai répondu, ou mes seuls messages en mode Lignes. */
+"sent";
+
 export type ListMode = 
 /**  Une ligne par fil. */
 "threads" | 
@@ -131,7 +179,7 @@ export type ListQuery = ListQuery_Serialize | ListQuery_Deserialize;
 export type ListQuery_Deserialize = {
 	/**  Comptes à afficher (None : tous). */
 	accounts?: number[] | null,
-	unreadOnly: boolean,
+	filter: ListFilter,
 	mode: ListMode,
 	/**  Fil ouvert : reste visible en mode Non lus tant qu'il a le focus. */
 	keepThread?: number | null,
@@ -141,7 +189,7 @@ export type ListQuery_Deserialize = {
 export type ListQuery_Serialize = {
 	/**  Comptes à afficher (None : tous). */
 	accounts: number[] | null,
-	unreadOnly: boolean,
+	filter: ListFilter,
 	mode: ListMode,
 	/**  Fil ouvert : reste visible en mode Non lus tant qu'il a le focus. */
 	keepThread: number | null,
@@ -194,12 +242,28 @@ export type MailChanged = {
 	threadIds: number[],
 };
 
+export type NewImapAccount = NewImapAccount_Serialize | NewImapAccount_Deserialize;
+
+export type NewImapAccount_Deserialize = {
+	email: string,
+	password: string,
+	displayName?: string | null,
+	config: ImapAccountConfig_Deserialize,
+};
+
+export type NewImapAccount_Serialize = {
+	email: string,
+	password: string,
+	displayName: string | null,
+	config: ImapAccountConfig_Serialize,
+};
+
 export type Prefs = Prefs_Serialize | Prefs_Deserialize;
 
 export type Prefs_Deserialize = {
 	/**  Comptes cochés dans le filtre (None : tous). */
 	accounts?: number[] | null,
-	unreadOnly?: boolean,
+	filter?: ListFilter,
 	mode?: ListMode,
 	drawerWidth?: number,
 	drawerPinned?: boolean,
@@ -209,11 +273,51 @@ export type Prefs_Deserialize = {
 export type Prefs_Serialize = {
 	/**  Comptes cochés dans le filtre (None : tous). */
 	accounts: number[] | null,
-	unreadOnly: boolean,
+	filter: ListFilter,
 	mode: ListMode,
 	drawerWidth: number,
 	drawerPinned: boolean,
 	updateChannel: UpdateChannel,
+};
+
+/**  Chiffrement de la connexion. */
+export type Security = 
+/**  TLS dès la connexion (IMAP 993, SMTP 465). */
+"tls" | 
+/**  Connexion en clair puis STARTTLS (IMAP 143, SMTP 587). */
+"starttls" | 
+/**  Aucun chiffrement : seulement pour un serveur local (Proton Bridge, tests). */
+"none";
+
+export type ServerConfig = {
+	host: string,
+	port: number,
+	security: Security,
+	username: string,
+};
+
+/**  Origine de la configuration trouvée, affichée à l'ajout du compte. */
+export type Source = "autoconfig" | "ispdb" | "dns" | "guess";
+
+/**  État de synchro d'un compte, relu par le front au démarrage. */
+export type SyncState = SyncState_Serialize | SyncState_Deserialize;
+
+/**  État de synchro d'un compte, relu par le front au démarrage. */
+export type SyncState_Deserialize = {
+	syncing: boolean,
+	/**  Erreur de la dernière passe terminée. */
+	error?: string | null,
+	/**  Fin de la dernière passe réussie (ms depuis l'époque Unix). */
+	lastSynced?: number | null,
+};
+
+/**  État de synchro d'un compte, relu par le front au démarrage. */
+export type SyncState_Serialize = {
+	syncing: boolean,
+	/**  Erreur de la dernière passe terminée. */
+	error: string | null,
+	/**  Fin de la dernière passe réussie (ms depuis l'époque Unix). */
+	lastSynced: number | null,
 };
 
 /**  État de la synchro d'un compte. */

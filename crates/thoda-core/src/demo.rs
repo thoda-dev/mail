@@ -1,7 +1,4 @@
-//! Fournisseur de démonstration : les fils de la maquette, sans serveur.
-//!
-//! Sert au développement (valider le circuit synchro → SQLite → événement → UI)
-//! et aux captures d'écran.
+//! Fournisseur de démonstration : les fils de la maquette, sans serveur (développement, captures d'écran).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -375,11 +372,11 @@ impl MailProvider for DemoProvider {
         }
         Ok(FolderDelta {
             upserts: self.messages_in(&folder.remote_name),
-            removed: vec![],
             cursor: SyncCursor {
                 token: Some("done".into()),
                 ..Default::default()
             },
+            ..Default::default()
         })
     }
 

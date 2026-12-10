@@ -1,25 +1,17 @@
 name: Updater manifests
 
-# Installed copies of the app read releases/download/updater/{stable,beta}.json. Those files only
-# move when a release is *published* — not when it is built — so nothing reaches users before a
-# human has read the draft and checked every platform built.
-#
-# Each run rebuilds both manifests from every published release (scripts/updater-manifests.mjs):
-# beta points at the highest version, stable at the highest version without a suffix. Copying the
-# release just published instead would take a channel backwards whenever a fix for an older line
-# comes out after a newer version.
+# Installed apps read releases/download/updater/{stable,beta}.json, which only move when a release is published. Both are rebuilt from every published release (scripts/updater-manifests.mjs), so a channel never goes backwards.
 
 on:
   release:
     types: [published]
-  # Rebuilds the manifests by hand — after unpublishing or deleting a release, for instance.
+  # By hand, after unpublishing or deleting a release.
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# One run at a time, never cancelled midway. GitHub keeps a single pending run and drops older
-# pending ones, which is harmless here: whichever run comes last sees every published release.
+# One run at a time; a dropped pending run is harmless, the last one sees every release.
 concurrency:
   group: updater-manifests
   cancel-in-progress: false
@@ -33,7 +25,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      # The default branch, not the tag: the selection logic in use is always the current one.
+      # The default branch, not the tag: always the current selection logic.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -60,14 +52,11 @@ jobs:
           mkdir -p manifests
           retired=""
 
-          # Everything is downloaded before the release is touched: a channel is never left half
-          # updated because the other one's release was published too early.
+          # Download everything before touching the release, so a failure leaves both channels as they were.
           fetch() {
             channel="$1"; tag="$2"
             if [ -z "$tag" ]; then
-              # No admissible version any more (the last one was unpublished): the old manifest
-              # would keep offering it, so it goes. A missing manifest is what installed copies
-              # already see before the first release — a failed check, silent unless run by hand.
+              # No admissible version left: drop the manifest rather than keep offering an unpublished one.
               retired="$retired $channel.json"
               echo "$channel: no published release, manifest removed"
               return 0

@@ -1,9 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
-/**
- * Aligne la barre de titre native sur le thème choisi.
- * En mode « système », Tauri suit lui-même la préférence de l'OS, en direct.
- */
+/** Aligne la barre de titre native sur le thème choisi (en mode « système », Tauri suit l'OS lui-même). */
 export function useNativeTheme() {
   const colorMode = useColorMode()
 

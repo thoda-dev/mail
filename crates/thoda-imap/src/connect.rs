@@ -1,0 +1,180 @@
+//! Connexion et identification : TLS, STARTTLS ou (en local seulement) en clair.
+
+use std::fmt::Debug;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use thoda_core::ProviderError;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
+
+use crate::config::{Security, ServerConfig};
+
+pub trait ImapIo: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> ImapIo for T {}
+
+pub type Stream = Box<dyn ImapIo>;
+pub type Session = async_imap::Session<Stream>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Vérifie les certificats avec le magasin de l'OS, comme le navigateur (certificats d'entreprise compris).
+fn tls_config() -> Result<Arc<ClientConfig>, ProviderError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(c) = CONFIG.get() {
+        return Ok(c.clone());
+    }
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .and_then(|b| b.with_platform_verifier())
+        .map_err(|e| ProviderError::Other(format!("configuration TLS : {e}")))?
+        .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
+
+async fn tls_wrap(tcp: TcpStream, host: &str) -> Result<Stream, ProviderError> {
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|_| ProviderError::Other(format!("nom de serveur invalide : {host}")))?;
+    let tls = TlsConnector::from(tls_config()?)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| ProviderError::Network(tls_message(&e)))?;
+    Ok(Box::new(tls))
+}
+
+fn tls_message(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    if text.contains("certificate") || text.contains("Certificate") {
+        format!("certificat du serveur refusé ({text})")
+    } else {
+        format!("échec de la connexion sécurisée ({text})")
+    }
+}
+
+/// Ouvre une session identifiée.
+pub async fn connect(server: &ServerConfig, password: &str) -> Result<Session, ProviderError> {
+    tokio::time::timeout(LOGIN_TIMEOUT, connect_inner(server, password))
+        .await
+        .map_err(|_| ProviderError::Network(format!("{} ne répond pas", server.host)))?
+}
+
+async fn connect_inner(server: &ServerConfig, password: &str) -> Result<Session, ProviderError> {
+    let client = open(server).await?;
+    login(client, server, password).await
+}
+
+/// Connexion jusqu'au message d'accueil (et STARTTLS), sans s'identifier.
+async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, ProviderError> {
+    let tcp = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((server.host.as_str(), server.port)),
+    )
+    .await
+    .map_err(|_| ProviderError::Network(format!("{}:{} ne répond pas", server.host, server.port)))?
+    .map_err(|e| ProviderError::Network(format!("{}:{} injoignable ({e})", server.host, server.port)))?;
+    let _ = tcp.set_nodelay(true);
+    // L'adresse réellement jointe, pas le nom : un nom local qui pointerait ailleurs ne passe pas.
+    if server.security == Security::None && !tcp.peer_addr().is_ok_and(|peer| plaintext_allowed(peer.ip())) {
+        // Le message est préfixé par l'hôte à l'ajout du compte.
+        return Err(ProviderError::Other(
+            "connexion sans chiffrement refusée hors de cet ordinateur, choisis TLS ou STARTTLS".into(),
+        ));
+    }
+
+    let mut client = match server.security {
+        Security::Tls => async_imap::Client::new(tls_wrap(tcp, &server.host).await?),
+        Security::None => async_imap::Client::new(Box::new(tcp) as Stream),
+        Security::Starttls => {
+            let mut plain = async_imap::Client::new(tcp);
+            read_greeting(&mut plain).await?;
+            plain
+                .run_command_and_check_ok("STARTTLS", None)
+                .await
+                .map_err(|e| ProviderError::Network(format!("STARTTLS refusé ({e})")))?;
+            let stream = tls_wrap(plain.into_inner(), &server.host).await?;
+            // Pas de nouveau message d'accueil après STARTTLS.
+            return Ok(async_imap::Client::new(stream));
+        }
+    };
+    read_greeting(&mut client).await?;
+    Ok(client)
+}
+
+/// Sans chiffrement, l'identifiant et le mot de passe circulent en clair : seulement vers cet ordinateur (Proton Bridge, tests).
+fn plaintext_allowed(peer: std::net::IpAddr) -> bool {
+    peer.is_loopback() || peer.to_canonical().is_loopback()
+}
+
+/// Un serveur IMAP répond-il là, avec un certificat valide ? Pour deviner une configuration.
+pub async fn probe(server: &ServerConfig) -> bool {
+    tokio::time::timeout(Duration::from_secs(8), open(server))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
+async fn read_greeting<T: ImapIo>(client: &mut async_imap::Client<T>) -> Result<(), ProviderError> {
+    match client.read_response().await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(ProviderError::Network("connexion fermée par le serveur".into())),
+        Err(e) => Err(ProviderError::Network(e.to_string())),
+    }
+}
+
+async fn login(
+    client: async_imap::Client<Stream>,
+    server: &ServerConfig,
+    password: &str,
+) -> Result<Session, ProviderError> {
+    client
+        .login(&server.username, password)
+        .await
+        .map_err(|(e, _)| match e {
+            async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => ProviderError::Auth,
+            other => ProviderError::Network(other.to_string()),
+        })
+}
+
+pub fn command_error(e: async_imap::error::Error) -> ProviderError {
+    use async_imap::error::Error;
+    match e {
+        // Message de rustls peu parlant (« peer closed connection without sending TLS close_notify »).
+        Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            ProviderError::Network("connexion coupée par le serveur".into())
+        }
+        Error::Io(e) => ProviderError::Network(e.to_string()),
+        Error::ConnectionLost => ProviderError::Network("connexion perdue".into()),
+        other => ProviderError::Other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explains_a_connection_closed_by_the_server() {
+        let eof = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify",
+        );
+        assert!(matches!(
+            command_error(async_imap::error::Error::Io(eof)),
+            ProviderError::Network(m) if m == "connexion coupée par le serveur"
+        ));
+    }
+
+    #[test]
+    fn plaintext_only_to_this_machine() {
+        assert!(plaintext_allowed("127.0.0.1".parse().unwrap()));
+        assert!(plaintext_allowed("::1".parse().unwrap()));
+        assert!(!plaintext_allowed("192.168.1.20".parse().unwrap()));
+        assert!(!plaintext_allowed("93.184.216.34".parse().unwrap()));
+        assert!(!plaintext_allowed("2001:db8::1".parse().unwrap()));
+    }
+}

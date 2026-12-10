@@ -1,10 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
-/**
- * Sur macOS, la barre de titre native est masquée (titleBarStyle « Overlay ») :
- * les boutons de fenêtre se superposent à l'en-tête, qui leur réserve de la place.
- * En plein écran, macOS les cache : la place réservée disparaît aussi.
- */
+/** Sur macOS, les boutons de fenêtre se superposent à l'en-tête (barre de titre « Overlay ») ; il leur réserve de la place, sauf en plein écran. */
 export const useWindowChrome = createSharedComposable(() => {
   const isMac = inTauri && navigator.userAgent.includes('Mac')
   const fullscreen = ref(false)

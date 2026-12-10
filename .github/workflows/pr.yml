@@ -4,8 +4,7 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
 
-# `linked-issue` reads the pull request's closing references over GraphQL: with only `contents`,
-# GitHub answers "Resource not accessible by integration" even when an issue is linked.
+# `linked-issue` reads closing references over GraphQL, which needs more than `contents`.
 permissions:
   contents: read
   pull-requests: read
@@ -16,9 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The pull request title, not the individual commits: with squash merging — the default here — the
-  # title is what becomes the commit on main, and therefore what changelogen reads. Individual
-  # commits are covered locally by .githooks/commit-msg.
+  # With squash merging, the title becomes the commit on main that changelogen reads; individual commits are checked by .githooks/commit-msg.
   title-format:
     name: Conventional Commit title
     runs-on: ubuntu-latest
@@ -45,9 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # `closingIssuesReferences` is what GitHub itself resolves, so it counts both a "Closes #12"
-      # keyword in the description and an issue linked by hand from the Development sidebar.
-      # Grepping the body would only catch the first.
+      # Counts both a "Closes #12" keyword and an issue linked from the Development sidebar.
       - name: Check the pull request closes an issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

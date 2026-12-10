@@ -6,12 +6,7 @@ function msUntilNextDay(now: Date): number {
   return next.getTime() - now.getTime() + 1000
 }
 
-/**
- * Heure courante réactive, actualisée au changement de jour : les dates relatives
- * de la liste (« 09:14 », « Hier », « Lun. ») restent justes si l'appli reste ouverte.
- * Une minuterie peut prendre du retard pendant une mise en veille : on vérifie aussi
- * au retour au premier plan.
- */
+/** Heure courante, actualisée au changement de jour (et au retour de veille) pour que les dates relatives de la liste restent justes. */
 export const useNow = createSharedComposable(() => {
   const now = ref(new Date())
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -28,8 +23,7 @@ export const useNow = createSharedComposable(() => {
   }
 
   tick()
-  // Plus aucune ligne affichée (filtre sans résultat…) : la minuterie s'arrête.
-  // createSharedComposable recrée une instance quand les lignes reviennent.
+  // Plus aucune ligne affichée : la minuterie s'arrête, createSharedComposable en recrée une au besoin.
   tryOnScopeDispose(() => clearTimeout(timer))
   if (typeof document !== 'undefined') {
     useEventListener(document, 'visibilitychange', checkDay)

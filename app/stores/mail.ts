@@ -3,27 +3,30 @@ import { defineStore } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { commands, events } from '~/bindings'
-import type { Account_Serialize, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
+import type { AccountGroup_Serialize, Account_Serialize, ListFilter, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
 
-/**
- * État de l'écran principal. Le cache SQLite (côté Rust) est la seule source de vérité :
- * on relit la liste à chaque événement `mailChanged`, jamais par polling.
- */
+/** État de l'écran principal. Le cache SQLite côté Rust fait foi : la liste est relue à chaque `mailChanged`, jamais par polling. */
 export const useMailStore = defineStore('mail', () => {
   const ready = ref(false)
   const error = ref<string | null>(null)
   const prefs = ref<Prefs_Serialize>({
     accounts: null,
-    unreadOnly: false,
+    filter: 'all',
     mode: 'threads',
     drawerWidth: 560,
     drawerPinned: false,
     updateChannel: 'stable',
   })
   const accounts = ref<Account_Serialize[]>([])
+  const groups = ref<AccountGroup_Serialize[]>([])
+  const unreadByAccount = ref<Record<number, number>>({})
   const rows = ref<ListRow_Serialize[]>([])
   const unreadCount = ref(0)
   const syncing = ref(new Set<number>())
+  /** Dernière erreur de synchro par compte : affichée jusqu'à la prochaine passe réussie. */
+  const syncErrors = ref<Record<number, string>>({})
+  /** Fin de la dernière passe réussie de chaque compte (ms), depuis le lancement. */
+  const lastSynced = ref<Record<number, number>>({})
 
   const hasAccounts = computed(() => accounts.value.length > 0)
   const hasDemo = computed(() => accounts.value.some(a => a.kind === 'demo'))
@@ -32,27 +35,28 @@ export const useMailStore = defineStore('mail', () => {
     return ids ? accounts.value.filter(a => ids.includes(a.id)) : accounts.value
   })
 
-  // Numéro de la dernière relecture lancée : une relecture plus ancienne qui répond
-  // en retard ne doit pas écraser un résultat plus récent.
+  // Une relecture plus ancienne qui répond en retard ne doit pas écraser un résultat plus récent.
   let lastRefresh = 0
 
   async function refresh() {
     const current = ++lastRefresh
     try {
       const accountIds = prefs.value.accounts
-      const [list, unread] = await Promise.all([
+      const [list, unread, perAccount] = await Promise.all([
         commands.listRows({
           accounts: accountIds,
-          unreadOnly: prefs.value.unreadOnly,
+          filter: prefs.value.filter,
           mode: prefs.value.mode,
           keepThread: null,
           limit: 500,
         }),
         commands.unreadCount(accountIds),
+        commands.unreadByAccount(),
       ])
       if (current !== lastRefresh) return
       rows.value = list
       unreadCount.value = unread
+      unreadByAccount.value = perAccount
       error.value = null
     }
     catch (e) {
@@ -60,45 +64,93 @@ export const useMailStore = defineStore('mail', () => {
     }
   }
 
-  // Une synchro émet un événement par dossier : on regroupe les relectures.
+  // Un événement par dossier synchronisé : on regroupe les relectures.
   const refreshSoon = useDebounceFn(refresh, 80)
 
   async function refreshAccounts() {
-    accounts.value = await commands.listAccounts()
+    const [list, groupList] = await Promise.all([commands.listAccounts(), commands.listGroups()])
+    accounts.value = list
+    groups.value = groupList
   }
 
-  // Les sauvegardes passent l'une après l'autre : envoyées en parallèle, une ancienne
-  // pourrait terminer après la nouvelle (plusieurs connexions SQLite côté Rust) et
-  // rétablir un choix déjà remplacé au prochain lancement.
+  // Sauvegardes en série : en parallèle, une ancienne pourrait finir après la nouvelle et l'écraser.
   let saving: Promise<unknown> = Promise.resolve()
 
-  function savePrefs(patch: Partial<Prefs_Serialize>): Promise<void> {
-    prefs.value = { ...prefs.value, ...patch }
+  function queued<T>(task: () => Promise<T>): Promise<T> {
     const next = saving
       .catch(() => {}) // un échec précédent ne bloque pas la file
-      .then(() => commands.setPrefs({ ...prefs.value }))
-      .then(() => {})
+      .then(task)
     saving = next
     return next
   }
 
-  async function setUnreadOnly(unreadOnly: boolean) {
-    await savePrefs({ unreadOnly })
+  /** Augmente à chaque changement de la sélection des comptes. */
+  let selectionVersion = 0
+
+  function savePrefs(patch: Partial<Prefs_Serialize>): Promise<void> {
+    if ('accounts' in patch) selectionVersion++
+    prefs.value = { ...prefs.value, ...patch }
+    return queued(() => commands.setPrefs({ ...prefs.value })).then(() => {})
+  }
+
+  /** Retrait côté backend, qui nettoie aussi la sélection des comptes enregistrée. Dans la file des sauvegardes, pour qu'une sauvegarde plus ancienne ne la réécrive pas. */
+  async function afterRemoval(removed: number[], remove: () => Promise<unknown>) {
+    const version = selectionVersion
+    await queued(async () => {
+      await remove()
+      const stored = await commands.getPrefs()
+      // Vérifié après la relecture : l'utilisateur a pu changer sa sélection pendant les deux attentes.
+      if (version === selectionVersion) {
+        prefs.value = { ...prefs.value, accounts: stored.accounts }
+        return
+      }
+      // Sélection choisie pendant le retrait : on la garde, sans les comptes retirés. Sa sauvegarde, en attente derrière, l'enregistrera.
+      const selection = prefs.value.accounts
+      const kept = selection?.filter(id => !removed.includes(id)) ?? null
+      prefs.value = { ...prefs.value, accounts: kept?.length === 0 && selection?.length ? null : kept }
+    })
     await refresh()
   }
 
+  /** Relit la liste tout de suite : l'enregistrement peut attendre la fin d'un lot de synchro. */
+  async function applyPrefs(patch: Partial<Prefs_Serialize>) {
+    const saved = savePrefs(patch)
+    await Promise.all([refresh(), saved])
+  }
+
+  async function setFilter(filter: ListFilter) {
+    await applyPrefs({ filter })
+  }
+
+  async function setAccounts(selection: number[] | null) {
+    await applyPrefs({ accounts: selection })
+  }
+
   async function setMode(mode: ListMode) {
-    await savePrefs({ mode })
-    await refresh()
+    await applyPrefs({ mode })
+  }
+
+  /** Synchronise tout de suite les comptes donnés, tous par défaut. */
+  async function syncNow(ids: number[] | null = null) {
+    await commands.syncNow(ids)
   }
 
   async function loadDemo() {
     await commands.loadDemo()
   }
 
+  async function removeAccount(id: number) {
+    // La relecture déclenchée par accountsChanged a pu partir avec l'ancienne sélection : afterRemoval relit après.
+    await afterRemoval([id], () => commands.removeAccount(id))
+    const { [id]: _removed, ...others } = syncErrors.value
+    syncErrors.value = others
+    const { [id]: _synced, ...stillSynced } = lastSynced.value
+    lastSynced.value = stillSynced
+  }
+
   async function clearDemo() {
-    await commands.clearDemo()
-    prefs.value = await commands.getPrefs()
+    const demo = accounts.value.filter(a => a.kind === 'demo').map(a => a.id)
+    await afterRemoval(demo, () => commands.clearDemo())
   }
 
   const unlisteners: UnlistenFn[] = []
@@ -106,12 +158,13 @@ export const useMailStore = defineStore('mail', () => {
   async function init() {
     if (ready.value) return
 
-    // Les écouteurs passent avant la lecture initiale : la synchro tourne déjà
-    // (THODA_DEMO, comptes existants) et ses événements ne doivent pas se perdre.
-    // Pendant la lecture, on note seulement qu'il faudra relire.
+    // Écouteurs posés avant la lecture initiale, la synchro tourne déjà : pendant la lecture, on note seulement qu'il faudra relire.
     let loaded = false
     let missedMail = false
     let missedAccounts = false
+    // Comptes dont un événement est plus récent que l'état relu au backend : un début de passe ne remplace que `syncing`, une fin de passe remplace tout.
+    const startSeen = new Set<number>()
+    const endSeen = new Set<number>()
 
     unlisteners.push(
       await events.mailChanged.listen(() => {
@@ -131,10 +184,27 @@ export const useMailStore = defineStore('mail', () => {
         if (payload.syncing) next.add(payload.accountId)
         else next.delete(payload.accountId)
         syncing.value = next
+        // Une passe qui démarre ne dit rien de l'erreur de la précédente.
+        if (payload.syncing) {
+          startSeen.add(payload.accountId)
+          return
+        }
+        endSeen.add(payload.accountId)
+        if (!payload.error) lastSynced.value = { ...lastSynced.value, [payload.accountId]: Date.now() }
+        const { [payload.accountId]: _previous, ...others } = syncErrors.value
+        syncErrors.value = payload.error ? { ...others, [payload.accountId]: payload.error } : others
       }),
     )
 
     prefs.value = await commands.getPrefs()
+    // Ce qui est arrivé avant ces écouteurs (passes lancées au démarrage, trousseau…) n'est connu que du backend.
+    for (const [key, state] of Object.entries(await commands.syncStates())) {
+      const id = Number(key)
+      if (endSeen.has(id)) continue
+      if (state.syncing && !startSeen.has(id)) syncing.value = new Set([...syncing.value, id])
+      if (state.error) syncErrors.value = { ...syncErrors.value, [id]: state.error }
+      if (state.lastSynced !== null) lastSynced.value = { ...lastSynced.value, [id]: state.lastSynced }
+    }
     await refreshAccounts()
     await refresh()
     loaded = true
@@ -150,8 +220,8 @@ export const useMailStore = defineStore('mail', () => {
   }
 
   return {
-    ready, error, prefs, accounts, rows, unreadCount, syncing,
+    ready, error, prefs, accounts, groups, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced,
     hasAccounts, hasDemo, selectedAccounts,
-    init, dispose, refresh, setUnreadOnly, setMode, loadDemo, clearDemo, savePrefs,
+    init, dispose, refresh, setFilter, setAccounts, setMode, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
   }
 })

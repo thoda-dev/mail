@@ -12,6 +12,7 @@ use crate::{Result, Store, StoreError};
 impl Store {
     /// Crée le compte, ou renvoie celui qui existe déjà avec le même type et la même adresse.
     pub async fn create_account(&self, new: &NewAccount) -> Result<AccountId> {
+        let _turn = self.write_turn().await;
         let id = sqlx::query_scalar(
             "INSERT INTO accounts (kind, label, email, display_name, color, config_json, position)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(position) + 1, 0) FROM accounts))
@@ -68,18 +69,18 @@ impl Store {
             "SELECT DISTINCT group_id FROM accounts WHERE kind = ?1 AND group_id IS NOT NULL",
         )
         .bind(kind.as_str())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         sqlx::query(
             "DELETE FROM messages_fts WHERE rowid IN
              (SELECT m.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE a.kind = ?1)",
         )
         .bind(kind.as_str())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         let done = sqlx::query("DELETE FROM accounts WHERE kind = ?1")
             .bind(kind.as_str())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Les groupes que cette suppression a vidés disparaissent aussi.
         for group in groups {
@@ -88,14 +89,41 @@ impl Store {
                  AND NOT EXISTS (SELECT 1 FROM accounts WHERE group_id = ?1)",
             )
             .bind(group)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
         tx.commit().await?;
         Ok(done.rows_affected())
     }
 
+    /// Configuration propre au fournisseur (serveurs…), en JSON. Hors de [`Account`] : le front n'en a pas besoin.
+    pub async fn account_config(&self, id: AccountId) -> Result<String> {
+        sqlx::query_scalar("SELECT config_json FROM accounts WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound("compte"))
+    }
+
+    /// Supprime un compte, ses dossiers, ses messages et leur index de recherche. Ses groupes restent : ils appartiennent à l'utilisateur.
+    pub async fn delete_account(&self, id: AccountId) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        sqlx::query(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE account_id = ?1)",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("DELETE FROM accounts WHERE id = ?1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn create_group(&self, label: &str, hotkey: Option<u8>) -> Result<GroupId> {
+        let _turn = self.write_turn().await;
         let id = sqlx::query_scalar(
             "INSERT INTO account_groups (label, hotkey, position)
              VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM account_groups))
@@ -125,6 +153,7 @@ impl Store {
     }
 
     pub async fn set_account_group(&self, account: AccountId, group: Option<GroupId>) -> Result<()> {
+        let _turn = self.write_turn().await;
         sqlx::query("UPDATE accounts SET group_id = ?1 WHERE id = ?2")
             .bind(group)
             .bind(account)
@@ -133,9 +162,7 @@ impl Store {
         Ok(())
     }
 
-    /// Crée ou met à jour un dossier. Si un dossier connu change de rôle (il devient la
-    /// corbeille…) ou de nom, les fils qui ont des messages dedans sont recalculés et
-    /// renvoyés, pour que le front relise ce qu'il affiche.
+    /// Crée ou met à jour un dossier. S'il change de rôle (devient la corbeille…) ou de nom, renvoie ses fils, recalculés.
     pub async fn upsert_folder(
         &self,
         account: AccountId,
@@ -147,7 +174,7 @@ impl Store {
             sqlx::query("SELECT display_name, role FROM folders WHERE account_id = ?1 AND remote_name = ?2")
                 .bind(account)
                 .bind(&folder.remote_name)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await?;
         let id: FolderId = sqlx::query_scalar(
             "INSERT INTO folders (account_id, remote_name, display_name, role) VALUES (?1, ?2, ?3, ?4)
@@ -159,7 +186,7 @@ impl Store {
         .bind(&folder.remote_name)
         .bind(&folder.display_name)
         .bind(role)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
         let changed = before.is_some_and(|r| {
@@ -173,7 +200,7 @@ impl Store {
                  WHERE l.folder_id = ?1",
             )
             .bind(id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await?;
             touched.extend(threads);
             refresh_threads(&mut tx, &touched).await?;
@@ -182,9 +209,7 @@ impl Store {
         Ok((id, touched))
     }
 
-    /// Supprime les dossiers du compte que le fournisseur ne liste plus (supprimés côté
-    /// serveur) et leurs emplacements. Renvoie les fils recalculés ; les messages qui
-    /// n'ont plus aucun emplacement sont ensuite nettoyés par [`Store::gc_orphans`].
+    /// Supprime les dossiers que le fournisseur ne liste plus, et leurs emplacements. Renvoie les fils recalculés ; les messages orphelins partent ensuite avec [`Store::gc_orphans`].
     pub async fn remove_missing_folders(
         &self,
         account: AccountId,
@@ -200,12 +225,12 @@ impl Store {
         )
         .bind(account)
         .bind(&present)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         sqlx::query("DELETE FROM folders WHERE account_id = ?1 AND remote_name NOT IN (SELECT value FROM json_each(?2))")
             .bind(account)
             .bind(&present)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let touched: BTreeSet<ThreadId> = threads.into_iter().collect();
         refresh_threads(&mut tx, &touched).await?;

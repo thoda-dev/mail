@@ -18,6 +18,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 thoda-core = { workspace = true, features = ["demo"] }
 thoda-store.workspace = true
+thoda-imap.workspace = true
 thoda-sync.workspace = true
 
 serde.workspace = true
@@ -35,3 +36,4 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 log = "0.4"
 tauri-plugin-opener = "2"
+keyring = "4"

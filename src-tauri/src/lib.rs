@@ -1,4 +1,6 @@
+mod accounts;
 mod commands;
+mod credentials;
 mod events;
 mod prefs;
 mod state;
@@ -18,12 +20,18 @@ fn specta_builder() -> Builder<tauri::Wry> {
         .commands(collect_commands![
             commands::list_rows,
             commands::unread_count,
+            commands::unread_by_account,
             commands::list_accounts,
             commands::list_groups,
             commands::get_prefs,
             commands::set_prefs,
             commands::load_demo,
             commands::clear_demo,
+            accounts::discover_account,
+            accounts::add_imap_account,
+            accounts::remove_account,
+            accounts::sync_states,
+            accounts::sync_now,
             updater::check_for_updates,
             updater::restart_to_update,
         ])
@@ -71,7 +79,6 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // Liens externes (dépôt, plus tard liens des mails) : navigateur système.
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
@@ -82,17 +89,34 @@ pub fn run() {
             let store = tauri::async_runtime::block_on(Store::open(&data_dir.join("thoda.db")))?;
             log::info!("cache : {}", data_dir.join("thoda.db").display());
 
-            let engine = SyncEngine::new(
+            let sink = Arc::new(TauriSink::new(app.handle().clone()));
+            let engine = Arc::new(SyncEngine::new(
                 store.clone(),
-                Arc::new(TauriSink(app.handle().clone())),
+                sink.clone(),
                 tauri::async_runtime::handle().inner().clone(),
-            );
-            let state = AppState { store, engine };
+            ));
+            let state = AppState {
+                store,
+                engine,
+                sink,
+                account_locks: Default::default(),
+            };
             for account in tauri::async_runtime::block_on(state.store.accounts())? {
                 state.start_sync(account);
             }
             app.manage(state);
             app.manage(updater::PendingUpdate::default());
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match handle.state::<AppState>().store.refresh_previews().await {
+                    // Toute la liste a pu changer : le front la relit.
+                    Ok(true) => {
+                        let _ = tauri_specta::Event::emit(&events::AccountsChanged, &handle);
+                    }
+                    Ok(false) => {}
+                    Err(e) => log::error!("recalcul des aperçus : {e}"),
+                }
+            });
             if std::env::var_os("THODA_DEMO").is_some() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

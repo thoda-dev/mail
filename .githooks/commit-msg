@@ -1,10 +1,6 @@
 #!/bin/sh
 #
-# Rejects a commit message that is not a Conventional Commit.
-#
-# Enabled by `pnpm install`, which points core.hooksPath here — no husky, no dependency. Bypass a
-# single commit with `git commit --no-verify` when you have a good reason; the CI check on pull
-# request titles is the one that actually gates what lands.
+# Rejects a commit message that is not a Conventional Commit. Enabled by `pnpm install` (core.hooksPath); `git commit --no-verify` skips it, the CI check on pull request titles is what gates.
 
 set -eu
 
