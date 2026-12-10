@@ -114,6 +114,8 @@ pub async fn clear_demo(app: AppHandle, state: State<'_, AppState>) -> CmdResult
     for account in state.store.accounts().await.map_err(err)? {
         if account.kind == AccountKind::Demo {
             state.engine.stop(account.id);
+            // SQLite peut réattribuer cet identifiant à un prochain compte.
+            state.sink.states.forget(account.id);
         }
     }
     state

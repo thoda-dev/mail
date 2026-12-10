@@ -70,7 +70,10 @@ pub async fn add_imap_account(
     let id = match created {
         Ok(id) => id,
         Err(e) => {
-            let _ = credentials::forget(AccountKind::Imap, &email).await;
+            // Un nouvel essai d'ajout de la même adresse remplacera ce mot de passe orphelin.
+            if let Err(cleanup) = credentials::forget(AccountKind::Imap, &email).await {
+                log::warn!("ajout de compte annulé, mot de passe resté dans le trousseau : {cleanup}");
+            }
             return Err(e.to_string());
         }
     };
@@ -85,14 +88,13 @@ pub async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: Acco
     let account = state.store.account(id).await.map_err(|e| e.to_string())?;
     // Jusqu'à l'oubli du mot de passe : un nouvel ajout de cette adresse ne doit pas voir son secret effacé.
     let _locked = state.account_locks.lock(&account.email).await;
+    // Le mot de passe d'abord : s'il ne peut pas être effacé, le compte reste là et le retrait peut être retenté.
+    if account.kind != AccountKind::Demo {
+        credentials::forget(account.kind, &account.email).await?;
+    }
     state.engine.stop(id);
     state.sink.states.forget(id);
     state.store.delete_account(id).await.map_err(|e| e.to_string())?;
-    if account.kind != AccountKind::Demo
-        && let Err(e) = credentials::forget(account.kind, &account.email).await
-    {
-        log::warn!("compte {id} supprimé, mais pas son mot de passe : {e}");
-    }
 
     let mut prefs = Prefs::load(&state.store).await;
     let selection = selection_without(prefs.accounts.clone(), id);

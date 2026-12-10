@@ -52,6 +52,7 @@ vi.mock('~/bindings', () => {
         backend.beforeSyncStates?.()
         return { ...backend.syncStates }
       },
+      clearDemo: async () => null,
       removeAccount: async (id: number) => {
         await backend.removalGate
         // Le backend retire le compte de la sélection, et revient à « tous » s'il était le seul coché.
@@ -295,5 +296,27 @@ describe('useMailStore.init', () => {
     expect(mail.prefs.accounts).toEqual([1, 3])
     expect(mail.prefs.filter).toBe('unread')
     expect(backend.saves.at(-1)?.prefs).toEqual(expect.objectContaining({ accounts: [1, 3], filter: 'unread' }))
+  })
+
+  it('oublie l’état de synchro des comptes retirés', async () => {
+    backend.accounts = [{ id: 1, kind: 'demo' }, { id: 2, kind: 'imap' }] as { id: number }[]
+    const mail = useMailStore()
+    await mail.init()
+    const status = (payload: { accountId: number, syncing: boolean, error: string | null }) =>
+      backend.listeners.get('syncStatus')?.({ payload })
+    status({ accountId: 1, syncing: false, error: 'hors ligne' })
+    status({ accountId: 1, syncing: true, error: null })
+    status({ accountId: 2, syncing: false, error: null })
+    status({ accountId: 2, syncing: true, error: null })
+
+    // Un identifiant libéré peut être réattribué à un prochain compte : rien ne doit lui rester.
+    await mail.clearDemo()
+    expect(mail.syncing.has(1)).toBe(false)
+    expect(mail.syncErrors[1]).toBeUndefined()
+    expect(mail.lastSynced[1]).toBeUndefined()
+
+    await mail.removeAccount(2)
+    expect(mail.syncing.has(2)).toBe(false)
+    expect(mail.lastSynced[2]).toBeUndefined()
   })
 })

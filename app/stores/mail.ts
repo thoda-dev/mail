@@ -139,18 +139,25 @@ export const useMailStore = defineStore('mail', () => {
     await commands.loadDemo()
   }
 
+  /** SQLite peut réattribuer l'identifiant d'un compte retiré : rien de son état de synchro ne doit rester. */
+  function forgetSyncState(ids: number[]) {
+    const keep = <T>(record: Record<number, T>) =>
+      Object.fromEntries(Object.entries(record).filter(([id]) => !ids.includes(Number(id)))) as Record<number, T>
+    syncErrors.value = keep(syncErrors.value)
+    lastSynced.value = keep(lastSynced.value)
+    syncing.value = new Set([...syncing.value].filter(id => !ids.includes(id)))
+  }
+
   async function removeAccount(id: number) {
     // La relecture déclenchée par accountsChanged a pu partir avec l'ancienne sélection : afterRemoval relit après.
     await afterRemoval([id], () => commands.removeAccount(id))
-    const { [id]: _removed, ...others } = syncErrors.value
-    syncErrors.value = others
-    const { [id]: _synced, ...stillSynced } = lastSynced.value
-    lastSynced.value = stillSynced
+    forgetSyncState([id])
   }
 
   async function clearDemo() {
     const demo = accounts.value.filter(a => a.kind === 'demo').map(a => a.id)
     await afterRemoval(demo, () => commands.clearDemo())
+    forgetSyncState(demo)
   }
 
   const unlisteners: UnlistenFn[] = []
