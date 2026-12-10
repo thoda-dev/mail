@@ -1,0 +1,37 @@
+[package]
+name = "thoda-mail"
+description = "Thoda Mail — client mail de bureau épuré, pensé pour le clavier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "thoda_mail_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+thoda-core = { workspace = true, features = ["demo"] }
+thoda-store.workspace = true
+thoda-sync.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+specta.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing = { workspace = true, features = ["log"] }
+
+tauri = { version = "2", features = [] }
+tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
+specta-typescript = "=0.0.16"
+tauri-plugin-log = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+log = "0.4"
+tauri-plugin-opener = "2"

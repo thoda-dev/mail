@@ -1,0 +1,33 @@
+# Roadmap
+
+Anything not listed here is either done or deliberately out of scope (see the bottom of this file).
+
+## Milestones
+
+1. ~~**Foundation**~~ — Tauri 2 and Nuxt 4, the SQLite schema, the `MailProvider` abstraction, the
+   light / dark / system theme, CI and signed auto-updates.
+2. **IMAP** — adding an account from an address and a password, with automatic configuration
+   (autoconfig, Thunderbird's ISPDB, DNS SRV records, then `imap.` / `mail.` guesses, then a manual
+   form); initial and incremental sync (IDLE, CONDSTORE); the unified list and threading.
+3. **Reading** — the drawer (overlay, pinning, resizing), the conversation view, the three display
+   modes (plain text, sanitized HTML, full HTML), and detection of quoted history so that what is
+   already in the thread folds away.
+4. **Writing** — Markdown to HTML and plain text, per-account HTML signatures, SMTP, replying in
+   the thread with correct `In-Reply-To` and `References`.
+5. **Filters and navigation** — the account filter with groups and its management window, All /
+   Unread, Threads / Lines, the command palette with full-text search (`de:`, `dans:`, `compte:`
+   operators), keyboard shortcuts.
+6. **Resend** — a Resend account: receiving by polling the inbound API, reading, sending.
+
+## Later
+
+- **Proton**, through Proton Bridge's local IMAP/SMTP first; a direct integration after that.
+- **Gmail and Microsoft over OAuth**, then **JMAP**.
+- **A webhook mode for Resend**, through a small self-hosted relay, instead of polling.
+- **Signed binaries**: Apple notarization and a Windows code-signing certificate, so neither system
+  warns on first launch.
+
+## Deliberately out of scope
+
+Nothing yet. Requests that get evaluated and rejected will be listed here, with the reason, so that
+the same discussion doesn't have to happen twice.

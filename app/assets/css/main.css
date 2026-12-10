@@ -1,0 +1,68 @@
+@import "tailwindcss";
+@import "@nuxt/ui";
+
+@theme {
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+/*
+ * Jetons de la maquette, traduits en variables Nuxt UI.
+ *   maquette   → classe Nuxt UI
+ *   --bg       → bg-muted        --surface → bg-default
+ *   --subtle   → bg-elevated     --border  → border-default
+ *   --strong   → border-accented --ink     → text-highlighted
+ *   --text2    → text-default    --muted   → text-toned
+ *   --faint    → text-muted      --link    → text-primary
+ */
+:root {
+  --ui-primary: var(--ui-color-primary-700);
+  --ui-warning: var(--ui-color-warning-800);
+  --ui-error: var(--ui-color-error-700);
+  --ui-border-muted: var(--ui-color-neutral-100);
+  --ui-radius: 0.25rem;
+
+  --thoda-selected: var(--color-indigo-50);
+  --thoda-warn-bg: var(--color-orange-50);
+  --thoda-mark: var(--color-yellow-200);
+}
+
+.dark {
+  --ui-bg: #17171B;
+  --ui-bg-muted: #0B0B0E;
+  --ui-bg-elevated: #232328;
+  --ui-bg-accented: #2E2E34;
+  --ui-border: #2E2E34;
+  --ui-border-muted: #232328;
+  --ui-border-accented: #45454D;
+  --ui-text: var(--ui-color-neutral-300);
+  --ui-text-toned: var(--ui-color-neutral-400);
+  --ui-text-muted: var(--ui-color-neutral-400);
+  --ui-text-highlighted: var(--ui-color-neutral-50);
+  --ui-primary: var(--ui-color-primary-300);
+  --ui-warning: var(--ui-color-warning-300);
+  --ui-error: var(--ui-color-error-400);
+
+  --thoda-selected: var(--color-indigo-950);
+  --thoda-warn-bg: #3B1406;
+  --thoda-mark: var(--color-yellow-800);
+}
+
+html,
+body,
+#__nuxt {
+  height: 100%;
+}
+
+body {
+  @apply bg-muted text-sm text-highlighted;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Le texte des mails reste sélectionnable. */
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}

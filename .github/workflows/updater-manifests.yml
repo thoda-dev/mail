@@ -1,0 +1,107 @@
+name: Updater manifests
+
+# Installed copies of the app read releases/download/updater/{stable,beta}.json. Those files only
+# move when a release is *published* — not when it is built — so nothing reaches users before a
+# human has read the draft and checked every platform built.
+#
+# Each run rebuilds both manifests from every published release (scripts/updater-manifests.mjs):
+# beta points at the highest version, stable at the highest version without a suffix. Copying the
+# release just published instead would take a channel backwards whenever a fix for an older line
+# comes out after a newer version.
+
+on:
+  release:
+    types: [published]
+  # Rebuilds the manifests by hand — after unpublishing or deleting a release, for instance.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One run at a time, never cancelled midway. GitHub keeps a single pending run and drops older
+# pending ones, which is harmless here: whichever run comes last sees every published release.
+concurrency:
+  group: updater-manifests
+  cancel-in-progress: false
+
+jobs:
+  manifests:
+    name: Publish stable.json and beta.json
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # The default branch, not the tag: the selection logic in use is always the current one.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: scripts/updater-manifests.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Pick the release for each channel
+        id: pick
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts \
+            --json tagName,isPrerelease,isDraft \
+            | node scripts/updater-manifests.mjs
+
+      - name: Publish the manifests
+        env:
+          STABLE: ${{ steps.pick.outputs.stable }}
+          BETA: ${{ steps.pick.outputs.beta }}
+        run: |
+          mkdir -p manifests
+          retired=""
+
+          # Everything is downloaded before the release is touched: a channel is never left half
+          # updated because the other one's release was published too early.
+          fetch() {
+            channel="$1"; tag="$2"
+            if [ -z "$tag" ]; then
+              # No admissible version any more (the last one was unpublished): the old manifest
+              # would keep offering it, so it goes. A missing manifest is what installed copies
+              # already see before the first release — a failed check, silent unless run by hand.
+              retired="$retired $channel.json"
+              echo "$channel: no published release, manifest removed"
+              return 0
+            fi
+            mkdir -p "dl/$tag"
+            if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern latest.json \
+                --dir "dl/$tag" --clobber; then
+              echo "::error::$tag has no latest.json: publish it only once every build has finished, then re-run this workflow."
+              exit 1
+            fi
+            cp "dl/$tag/latest.json" "manifests/$channel.json"
+            echo "$channel → $tag"
+          }
+          fetch stable "$STABLE"
+          fetch beta "$BETA"
+
+          if ! gh release view updater --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name' > assets.txt 2> /dev/null; then
+            if ! ls manifests/*.json > /dev/null 2>&1; then
+              echo "No manifests release and nothing to publish."
+              exit 0
+            fi
+            gh release create updater --repo "$GITHUB_REPOSITORY" --latest=false \
+              --title "Update manifests" \
+              --notes "Technical release: the manifests read by the auto-updater. Do not delete."
+            : > assets.txt
+          fi
+
+          if ls manifests/*.json > /dev/null 2>&1; then
+            gh release upload updater manifests/*.json --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
+          for asset in $retired; do
+            if grep -qxF "$asset" assets.txt; then
+              gh release delete-asset updater "$asset" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+          done

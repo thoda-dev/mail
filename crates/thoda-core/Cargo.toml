@@ -1,0 +1,21 @@
+[package]
+name = "thoda-core"
+description = "Domaine de Thoda Mail : modèle, trait MailProvider, threading"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Fournisseur de démonstration (données de la maquette), utilisé en dev et pour les captures.
+demo = []
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+specta.workspace = true
+thiserror.workspace = true

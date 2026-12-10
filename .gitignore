@@ -1,0 +1,28 @@
+# Node / Nuxt
+node_modules
+.nuxt
+.output
+.data
+.nitro
+.cache
+dist
+coverage
+
+# Rust / Tauri
+/target
+src-tauri/gen/schemas
+
+# Logs
+*.log
+
+# OS / éditeurs
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key

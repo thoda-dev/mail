@@ -1,0 +1,21 @@
+[package]
+name = "thoda-sync"
+description = "Moteur de synchronisation de Thoda Mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thoda-core.workspace = true
+thoda-store.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+thoda-core = { workspace = true, features = ["demo"] }
+async-trait.workspace = true

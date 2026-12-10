@@ -1,0 +1,58 @@
+{
+  "name": "thoda-mail",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thoda-dev/mail.git"
+  },
+  "bugs": {
+    "url": "https://github.com/thoda-dev/mail/issues"
+  },
+  "homepage": "https://github.com/thoda-dev/mail#readme",
+  "packageManager": "pnpm@12.28.0",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "postinstall": "nuxt prepare",
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "tauri": "tauri",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "typecheck": "nuxt typecheck",
+    "test": "vitest run",
+    "release": "node scripts/release.mjs"
+  },
+  "dependencies": {
+    "@iconify-json/lucide": "^1.2.165",
+    "@nuxt/ui": "^4.13.1",
+    "@pinia/nuxt": "^1.0.3",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "@vueuse/core": "^15.1.0",
+    "@vueuse/nuxt": "^15.1.0",
+    "nuxt": "^4.7.1",
+    "pinia": "^4.1.0",
+    "tailwindcss": "^4.3.5",
+    "vue": "^3.5.47",
+    "vue-router": "^5.6.1"
+  },
+  "devDependencies": {
+    "@nuxt/eslint": "^1.17.0",
+    "@nuxt/test-utils": "^4.4.0",
+    "@tauri-apps/cli": "^2.13.0",
+    "@vue/test-utils": "^2.6.0",
+    "changelogen": "^0.6.2",
+    "consola": "^3.4.2",
+    "eslint": "^10.16.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.1"
+  }
+}

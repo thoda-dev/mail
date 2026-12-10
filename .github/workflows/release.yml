@@ -1,0 +1,137 @@
+name: Release
+
+# Pushed by `pnpm release` (scripts/release.mjs): vX.Y.Z for a stable version, vX.Y.Z-beta.N for a
+# beta. Builds the app for macOS, Windows and Linux into a *draft* release. Publishing the draft is a
+# human click, after reading the notes and checking every build landed — and it is that click, not
+# this workflow, that hands the version to the auto-updater (updater-manifests.yml).
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release-id: ${{ steps.create.outputs.release-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches package.json
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match package.json ($version)."
+            exit 1
+          fi
+
+      # The notes pnpm release wrote into CHANGELOG.md for this version: the section from its
+      # "## vX.Y.Z" heading down to the next one.
+      - name: Create the draft
+        id: create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v heading="## $TAG" '$0 == heading { found = 1; next } /^## / { if (found) exit } found' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Release $TAG." > notes.md
+
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft $prerelease \
+            --title "Thoda Mail $TAG" --notes-file notes.md
+          echo "release-id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (universal)
+            platform: macos-latest
+            args: --target universal-apple-darwin
+          - name: Linux
+            platform: ubuntu-22.04
+            args: ''
+          - name: Windows
+            platform: windows-latest
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    env:
+      PRERELEASE: ${{ contains(github.ref_name, '-') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install -g "$(node -p "require('./package.json').packageManager")"
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - name: macOS targets (Apple Silicon + Intel)
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # MSI (Windows) and RPM (Linux) reject a "-beta.N" version, so betas ship NSIS, AppImage and
+      # deb only. Auto-update relies on NSIS, AppImage and the .app anyway.
+      - name: Bundles to build
+        id: bundles
+        shell: bash
+        run: |
+          if [ "$PRERELEASE" = "true" ] && [ "$RUNNER_OS" = "Windows" ]; then
+            echo "args=--bundles nsis" >> "$GITHUB_OUTPUT"
+          elif [ "$PRERELEASE" = "true" ] && [ "$RUNNER_OS" = "Linux" ]; then
+            echo "args=--bundles appimage,deb" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Update signing (required): see the README, "Update signing keys".
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Apple signing and notarization (later, needs a paid developer account):
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Windows code signing (later, needs a certificate): bundle.windows in tauri.conf.json
+          # (certificateThumbprint or signCommand).
+        with:
+          releaseId: ${{ needs.draft.outputs.release-id }}
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json ${{ steps.bundles.outputs.args }}

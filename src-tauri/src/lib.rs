@@ -1,0 +1,132 @@
+mod commands;
+mod events;
+mod prefs;
+mod state;
+mod updater;
+
+use std::sync::Arc;
+
+use tauri::{Manager, RunEvent};
+use tauri_specta::{Builder, collect_commands, collect_events};
+use thoda_store::Store;
+use thoda_sync::SyncEngine;
+
+use crate::state::{AppState, TauriSink};
+
+fn specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new()
+        .commands(collect_commands![
+            commands::list_rows,
+            commands::unread_count,
+            commands::list_accounts,
+            commands::list_groups,
+            commands::get_prefs,
+            commands::set_prefs,
+            commands::load_demo,
+            commands::clear_demo,
+            updater::check_for_updates,
+            updater::restart_to_update,
+        ])
+        .events(collect_events![
+            events::MailChanged,
+            events::AccountsChanged,
+            events::SyncStatus,
+            events::UpdateStatus,
+        ])
+        // Identifiants SQLite et dates Unix : très loin de 2^53, sans perte en JS.
+        .dangerously_cast_bigints_to_number()
+}
+
+/// Régénère `app/bindings.ts` (lancé en dev, et par `cargo test` en CI pour vérifier qu'il est à jour).
+pub fn export_bindings() {
+    specta_builder()
+        .export(
+            specta_typescript::Typescript::default(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../app/bindings.ts"),
+        )
+        .expect("export des types TypeScript");
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = specta_builder();
+    #[cfg(debug_assertions)]
+    export_bindings();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(
+            tauri_plugin_log::Builder::default()
+                .level(if cfg!(debug_assertions) {
+                    log::LevelFilter::Debug
+                } else {
+                    log::LevelFilter::Info
+                })
+                .level_for("sqlx", log::LevelFilter::Warn)
+                .build(),
+        )
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        // Liens externes (dépôt, plus tard liens des mails) : navigateur système.
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(builder.invoke_handler())
+        .setup(move |app| {
+            builder.mount_events(app)?;
+
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let store = tauri::async_runtime::block_on(Store::open(&data_dir.join("thoda.db")))?;
+            log::info!("cache : {}", data_dir.join("thoda.db").display());
+
+            let engine = SyncEngine::new(
+                store.clone(),
+                Arc::new(TauriSink(app.handle().clone())),
+                tauri::async_runtime::handle().inner().clone(),
+            );
+            let state = AppState { store, engine };
+            for account in tauri::async_runtime::block_on(state.store.accounts())? {
+                state.start_sync(account);
+            }
+            app.manage(state);
+            app.manage(updater::PendingUpdate::default());
+            if std::env::var_os("THODA_DEMO").is_some() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = commands::install_demo(&handle, &handle.state::<AppState>()).await {
+                        log::error!("données de démonstration : {e}");
+                    }
+                });
+            }
+            updater::spawn_periodic_checks(app.handle().clone());
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("démarrage de l'application");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            handle.state::<AppState>().engine.stop_all();
+            updater::install_pending(handle);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Échoue si les types Rust ont changé sans que `app/bindings.ts` soit régénéré.
+    #[test]
+    fn bindings_are_up_to_date() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../app/bindings.ts");
+        let before = std::fs::read_to_string(path).unwrap_or_default();
+        super::export_bindings();
+        let after = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            before, after,
+            "app/bindings.ts n'était pas à jour : il vient d'être régénéré, à commiter"
+        );
+    }
+}

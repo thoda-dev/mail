@@ -1,0 +1,63 @@
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+
+use crate::model::{
+    Capabilities, FlagChange, FolderDelta, FolderRole, OutgoingMessage, RemoteFolder, SyncCursor, WatchHint,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("authentification refusée")]
+    Auth,
+    #[error("réseau : {0}")]
+    Network(String),
+    #[error("le dossier « {0} » n'existe plus")]
+    FolderGone(String),
+    #[error("opération non prise en charge par ce type de compte")]
+    Unsupported,
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Abstraction d'un type de compte (IMAP/SMTP, Resend, plus tard Proton, JMAP…).
+///
+/// Le moteur de synchro ne parle qu'à ce trait. Un fournisseur ne touche jamais
+/// au cache local : il renvoie des deltas, que le moteur range dans SQLite.
+#[async_trait]
+pub trait MailProvider: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
+
+    async fn list_folders(&self) -> Result<Vec<RemoteFolder>, ProviderError>;
+
+    /// Renvoie ce qui a changé dans `folder` depuis `cursor`
+    /// (curseur par défaut : synchro initiale).
+    async fn sync_folder(
+        &self,
+        folder: &RemoteFolder,
+        cursor: &SyncCursor,
+    ) -> Result<FolderDelta, ProviderError>;
+
+    /// Source brute (RFC 822) d'un message.
+    async fn fetch_raw(&self, folder: &RemoteFolder, remote_id: &str) -> Result<Vec<u8>, ProviderError>;
+
+    /// Ignoré par les fournisseurs sans flags distants (voir [`Capabilities::remote_flags`]).
+    async fn set_flags(
+        &self,
+        folder: &RemoteFolder,
+        remote_ids: &[String],
+        change: FlagChange,
+    ) -> Result<(), ProviderError>;
+
+    async fn move_to(
+        &self,
+        folder: &RemoteFolder,
+        remote_ids: &[String],
+        target: FolderRole,
+    ) -> Result<(), ProviderError>;
+
+    async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError>;
+
+    /// Flux d'indices de changement (IDLE pour IMAP). Un flux qui ne produit
+    /// jamais rien est valide : le moteur synchronise aussi à intervalle régulier.
+    fn watch(&self) -> BoxStream<'static, WatchHint>;
+}

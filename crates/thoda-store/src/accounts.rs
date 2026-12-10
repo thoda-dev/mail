@@ -1,0 +1,229 @@
+use std::collections::BTreeSet;
+
+use sqlx::Row;
+use thoda_core::{
+    Account, AccountGroup, AccountId, AccountKind, FolderId, GroupId, NewAccount, RemoteFolder, SyncCursor,
+    ThreadId, ViewMode,
+};
+
+use crate::ingest::refresh_threads;
+use crate::{Result, Store, StoreError};
+
+impl Store {
+    /// Crée le compte, ou renvoie celui qui existe déjà avec le même type et la même adresse.
+    pub async fn create_account(&self, new: &NewAccount) -> Result<AccountId> {
+        let id = sqlx::query_scalar(
+            "INSERT INTO accounts (kind, label, email, display_name, color, config_json, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(position) + 1, 0) FROM accounts))
+             ON CONFLICT (kind, email) DO UPDATE SET label = excluded.label
+             RETURNING id",
+        )
+        .bind(new.kind.as_str())
+        .bind(&new.label)
+        .bind(&new.email)
+        .bind(&new.display_name)
+        .bind(&new.color)
+        .bind(&new.config_json)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn accounts(&self) -> Result<Vec<Account>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, label, email, display_name, color, group_id, position, view_mode
+             FROM accounts ORDER BY position, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Account {
+                    id: r.get("id"),
+                    kind: AccountKind::parse(r.get("kind")).ok_or(StoreError::NotFound("type de compte"))?,
+                    label: r.get("label"),
+                    email: r.get("email"),
+                    display_name: r.get("display_name"),
+                    color: r.get("color"),
+                    group_id: r.get("group_id"),
+                    position: r.get("position"),
+                    view_mode: ViewMode::parse(r.get("view_mode")),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn account(&self, id: AccountId) -> Result<Account> {
+        self.accounts()
+            .await?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or(StoreError::NotFound("compte"))
+    }
+
+    /// Supprime tous les comptes d'un type (et, en cascade, leurs dossiers et messages).
+    pub async fn delete_accounts_of_kind(&self, kind: AccountKind) -> Result<u64> {
+        let mut tx = self.write_tx().await?;
+        let groups: Vec<GroupId> = sqlx::query_scalar(
+            "SELECT DISTINCT group_id FROM accounts WHERE kind = ?1 AND group_id IS NOT NULL",
+        )
+        .bind(kind.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM messages_fts WHERE rowid IN
+             (SELECT m.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE a.kind = ?1)",
+        )
+        .bind(kind.as_str())
+        .execute(&mut *tx)
+        .await?;
+        let done = sqlx::query("DELETE FROM accounts WHERE kind = ?1")
+            .bind(kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+        // Les groupes que cette suppression a vidés disparaissent aussi.
+        for group in groups {
+            sqlx::query(
+                "DELETE FROM account_groups WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM accounts WHERE group_id = ?1)",
+            )
+            .bind(group)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(done.rows_affected())
+    }
+
+    pub async fn create_group(&self, label: &str, hotkey: Option<u8>) -> Result<GroupId> {
+        let id = sqlx::query_scalar(
+            "INSERT INTO account_groups (label, hotkey, position)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM account_groups))
+             RETURNING id",
+        )
+        .bind(label)
+        .bind(hotkey)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn groups(&self) -> Result<Vec<AccountGroup>> {
+        let rows =
+            sqlx::query("SELECT id, label, position, hotkey FROM account_groups ORDER BY position, id")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AccountGroup {
+                id: r.get("id"),
+                label: r.get("label"),
+                position: r.get("position"),
+                hotkey: r.get("hotkey"),
+            })
+            .collect())
+    }
+
+    pub async fn set_account_group(&self, account: AccountId, group: Option<GroupId>) -> Result<()> {
+        sqlx::query("UPDATE accounts SET group_id = ?1 WHERE id = ?2")
+            .bind(group)
+            .bind(account)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Crée ou met à jour un dossier. Si un dossier connu change de rôle (il devient la
+    /// corbeille…) ou de nom, les fils qui ont des messages dedans sont recalculés et
+    /// renvoyés, pour que le front relise ce qu'il affiche.
+    pub async fn upsert_folder(
+        &self,
+        account: AccountId,
+        folder: &RemoteFolder,
+    ) -> Result<(FolderId, BTreeSet<ThreadId>)> {
+        let role = folder.role.map(|r| r.as_str());
+        let mut tx = self.write_tx().await?;
+        let before =
+            sqlx::query("SELECT display_name, role FROM folders WHERE account_id = ?1 AND remote_name = ?2")
+                .bind(account)
+                .bind(&folder.remote_name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let id: FolderId = sqlx::query_scalar(
+            "INSERT INTO folders (account_id, remote_name, display_name, role) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, remote_name)
+             DO UPDATE SET display_name = excluded.display_name, role = excluded.role
+             RETURNING id",
+        )
+        .bind(account)
+        .bind(&folder.remote_name)
+        .bind(&folder.display_name)
+        .bind(role)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let changed = before.is_some_and(|r| {
+            r.get::<String, _>("display_name") != folder.display_name
+                || r.get::<Option<String>, _>("role").as_deref() != role
+        });
+        let mut touched = BTreeSet::new();
+        if changed {
+            let threads: Vec<ThreadId> = sqlx::query_scalar(
+                "SELECT DISTINCT m.thread_id FROM message_locations l JOIN messages m ON m.id = l.message_id
+                 WHERE l.folder_id = ?1",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+            touched.extend(threads);
+            refresh_threads(&mut tx, &touched).await?;
+        }
+        tx.commit().await?;
+        Ok((id, touched))
+    }
+
+    /// Supprime les dossiers du compte que le fournisseur ne liste plus (supprimés côté
+    /// serveur) et leurs emplacements. Renvoie les fils recalculés ; les messages qui
+    /// n'ont plus aucun emplacement sont ensuite nettoyés par [`Store::gc_orphans`].
+    pub async fn remove_missing_folders(
+        &self,
+        account: AccountId,
+        present: &[String],
+    ) -> Result<BTreeSet<ThreadId>> {
+        let present = serde_json::to_string(present)?;
+        let mut tx = self.write_tx().await?;
+        let threads: Vec<ThreadId> = sqlx::query_scalar(
+            "SELECT DISTINCT m.thread_id FROM folders f
+             JOIN message_locations l ON l.folder_id = f.id
+             JOIN messages m ON m.id = l.message_id
+             WHERE f.account_id = ?1 AND f.remote_name NOT IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(account)
+        .bind(&present)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM folders WHERE account_id = ?1 AND remote_name NOT IN (SELECT value FROM json_each(?2))")
+            .bind(account)
+            .bind(&present)
+            .execute(&mut *tx)
+            .await?;
+        let touched: BTreeSet<ThreadId> = threads.into_iter().collect();
+        refresh_threads(&mut tx, &touched).await?;
+        tx.commit().await?;
+        Ok(touched)
+    }
+
+    pub async fn folder_cursor(&self, folder: FolderId) -> Result<SyncCursor> {
+        let r =
+            sqlx::query("SELECT uidvalidity, uidnext, highestmodseq, sync_token FROM folders WHERE id = ?1")
+                .bind(folder)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(SyncCursor {
+            uidvalidity: r.get("uidvalidity"),
+            uidnext: r.get("uidnext"),
+            highestmodseq: r.get("highestmodseq"),
+            token: r.get("sync_token"),
+        })
+    }
+}
