@@ -82,4 +82,22 @@ describe('useMessageContent', () => {
     expect(content.value?.text).toBe('Corps 5')
     expect(content.value?.incomplete).toBeNull()
   })
+
+  it('recharge un message dont la synchro vient de découvrir la citation', async () => {
+    const props = reactive({ message: { id: 5, quoteInThread: null as number | null }, mode: 'clean' as const })
+    effectScope().run(() => useMessageContent(() => props.message, () => props.mode, ref(false)))
+    await flush()
+
+    // L'original arrive : la réponse est redécoupée, son résumé porte désormais une citation.
+    props.message = { id: 5, quoteInThread: 1 }
+    await flush()
+    expect(backend.calls).toHaveLength(2)
+
+    // Le compte change encore, le découpage non : rien à recharger.
+    props.message = { id: 5, quoteInThread: 0 }
+    await flush()
+    props.message = { id: 6, quoteInThread: null }
+    await flush()
+    expect(backend.calls).toEqual([[5, 'clean', false], [5, 'clean', false], [6, 'clean', false]])
+  })
 })

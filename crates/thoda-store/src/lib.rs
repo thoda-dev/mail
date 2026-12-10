@@ -18,7 +18,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use thoda_core::AccountId;
 
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
-pub use read::{MessageSource, MessageSummary, PendingFlags, StoredBody, ThreadView};
+pub use read::{MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadView};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

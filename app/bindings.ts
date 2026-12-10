@@ -39,6 +39,8 @@ export const commands = {
 	markThreadRead: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_thread_read", { id }, options),
 	/** Mode d'affichage par défaut des messages d'un compte. */
 	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
+	/** Charge l'image demandée par un clic sur son emplacement dans un message. */
+	remoteImage: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("remote_image", { url }, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
@@ -171,6 +173,11 @@ export type Discovery_Serialize = { kind: "found"; config: ImapAccountConfig_Ser
 /**  Rien trouvé : formulaire manuel. */
 { kind: "notFound" };
 
+export type ForwardHeader = {
+	name: string,
+	value: string,
+};
+
 /**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
 export type ImapAccountConfig = ImapAccountConfig_Serialize | ImapAccountConfig_Deserialize;
 
@@ -264,27 +271,31 @@ export type MailChanged = {
 	threadIds: number[],
 };
 
-/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. */
+/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
 export type MessageContent = MessageContent_Serialize | MessageContent_Deserialize;
 
-/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. */
+/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
 export type MessageContent_Deserialize = {
 	text?: string | null,
 	html?: string | null,
-	/**  Images distantes retirées : le drawer propose de les charger. */
+	/**  Images distantes retirées, citation et signature comprises : le drawer propose de les charger. */
 	blockedImages: number,
 	/**  Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer. */
 	incomplete?: string | null,
+	quote?: QuoteContent_Deserialize | null,
+	signature?: Part_Deserialize | null,
 };
 
-/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. */
+/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
 export type MessageContent_Serialize = {
 	text: string | null,
 	html: string | null,
-	/**  Images distantes retirées : le drawer propose de les charger. */
+	/**  Images distantes retirées, citation et signature comprises : le drawer propose de les charger. */
 	blockedImages: number,
 	/**  Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer. */
 	incomplete: string | null,
+	quote: QuoteContent_Serialize | null,
+	signature: Part_Serialize | null,
 };
 
 export type MessageSummary = MessageSummary_Serialize | MessageSummary_Deserialize;
@@ -302,6 +313,8 @@ export type MessageSummary_Deserialize = {
 	snippet: string,
 	/**  Badges de dossier. */
 	folders: string[],
+	/**  Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux. */
+	quoteInThread?: number | null,
 };
 
 export type MessageSummary_Serialize = {
@@ -317,6 +330,8 @@ export type MessageSummary_Serialize = {
 	snippet: string,
 	/**  Badges de dossier. */
 	folders: string[],
+	/**  Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux. */
+	quoteInThread: number | null,
 };
 
 export type NewImapAccount = NewImapAccount_Serialize | NewImapAccount_Deserialize;
@@ -333,6 +348,21 @@ export type NewImapAccount_Serialize = {
 	password: string,
 	displayName: string | null,
 	config: ImapAccountConfig_Serialize,
+};
+
+/**  Une partie repliable : en texte, ou en document HTML. */
+export type Part = Part_Serialize | Part_Deserialize;
+
+/**  Une partie repliable : en texte, ou en document HTML. */
+export type Part_Deserialize = {
+	text?: string | null,
+	html?: string | null,
+};
+
+/**  Une partie repliable : en texte, ou en document HTML. */
+export type Part_Serialize = {
+	text: string | null,
+	html: string | null,
 };
 
 export type Prefs = Prefs_Serialize | Prefs_Deserialize;
@@ -356,6 +386,34 @@ export type Prefs_Serialize = {
 	drawerPinned: boolean,
 	updateChannel: UpdateChannel,
 };
+
+/**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */
+export type QuoteContent = QuoteContent_Serialize | QuoteContent_Deserialize;
+
+/**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */
+export type QuoteContent_Deserialize = {
+	kind: QuoteKind,
+	/**  Messages du fil qu'elle reprend. */
+	inThread: number,
+	text?: string | null,
+	html?: string | null,
+	/**  En-têtes d'un message transféré affiché en texte, à montrer en carte. */
+	headers: ForwardHeader[],
+};
+
+/**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */
+export type QuoteContent_Serialize = {
+	kind: QuoteKind,
+	/**  Messages du fil qu'elle reprend. */
+	inThread: number,
+	text: string | null,
+	html: string | null,
+	/**  En-têtes d'un message transféré affiché en texte, à montrer en carte. */
+	headers: ForwardHeader[],
+};
+
+/**  Nature d'une citation. */
+export type QuoteKind = "reply" | "forward";
 
 /**  Chiffrement de la connexion. */
 export type Security = 

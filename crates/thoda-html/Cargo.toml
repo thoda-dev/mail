@@ -11,3 +11,7 @@ authors.workspace = true
 [dependencies]
 ammonia = "4"
 mail-parser = "1"
+lol_html = "3"
+html5ever = "0.40"
+markup5ever_rcdom = "=0.40.1"
+regex = "1"

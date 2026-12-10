@@ -4,6 +4,7 @@ mod credentials;
 mod events;
 mod prefs;
 mod reading;
+mod remote_image;
 mod state;
 mod updater;
 
@@ -38,6 +39,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             reading::message_content,
             reading::mark_thread_read,
             reading::set_view_mode,
+            remote_image::remote_image,
             updater::check_for_updates,
             updater::restart_to_update,
         ])

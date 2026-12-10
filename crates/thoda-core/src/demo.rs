@@ -113,12 +113,12 @@ const THREADS: &[Thread] = &[
             Msg {
                 from: None,
                 minutes_ago: 4 * H,
-                body: "Jeudi 14h ça me va. Je prépare le message aux clients et la checklist de rollback.",
+                body: "Jeudi 14h ça me va. Je prépare le message aux clients et la checklist de rollback.\n\n-- \nThomas\nStudio",
             },
             Msg {
                 from: Some(("Julien Marchand", "julien.marchand@exemple.fr")),
                 minutes_ago: 50,
-                body: "Parfait. Je bloque le créneau et je te transfère la liste des établissements concernés.",
+                body: "Parfait. Je bloque le créneau et je te transfère la liste des établissements concernés.\n\nLe mer. 10 déc. à 10:02, Thomas a écrit :\n> Jeudi 14h ça me va. Je prépare le message aux clients et la checklist de rollback.\n>\n> Le mer. 10 déc. à 09:14, Julien Marchand a écrit :\n>> Salut Thomas,\n>> On peut caler la mise en prod jeudi 14h ? Il faudrait prévenir les clients la veille.",
             },
         ],
     },
@@ -161,7 +161,7 @@ const THREADS: &[Thread] = &[
             Msg {
                 from: Some(("Mme Lefèvre", "direction@residence-exemple.fr")),
                 minutes_ago: 4 * H,
-                body: "Merci, le mardi matin serait idéal pour nous.",
+                body: "Merci, le mardi matin serait idéal pour nous.\n\n________________________________\nDe : Thomas\nEnvoyé : mardi 9 décembre 16:40\nObjet : RE: Formation des équipes en janvier\n\nBonjour, oui, je transmets à l'équipe formation pour fixer les dates.",
             },
             Msg {
                 from: None,
@@ -215,7 +215,7 @@ const THREADS: &[Thread] = &[
         msgs: &[Msg {
             from: Some(("Équipe formation", "formation@exemple.fr")),
             minutes_ago: 6 * H,
-            body: "Voici le planning prévisionnel des sessions de janvier à mars, à valider avant vendredi.",
+            body: "Voici le planning prévisionnel des sessions de janvier à mars, à valider avant vendredi.\n\n---------- Message transféré ----------\nDe : Direction pédagogique\nDate : lun. 8 déc. 17:12\nObjet : Sessions T1\n\nMerci de prévoir deux sessions par établissement, la seconde en février au plus tard.",
         }],
     },
     Thread {

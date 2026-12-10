@@ -6,6 +6,7 @@ use serde::Serialize;
 use specta::Type;
 use sqlx::Row;
 use thoda_core::{AccountId, Address, FolderRole, MessageId, RemoteFolder, ThreadId, ViewMode};
+pub use thoda_html::quote::QuoteKind;
 
 use crate::ingest::refresh_threads;
 use crate::list::folders_of;
@@ -37,6 +38,8 @@ pub struct MessageSummary {
     pub snippet: String,
     /// Badges de dossier.
     pub folders: Vec<String>,
+    /// Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux.
+    pub quote_in_thread: Option<u32>,
 }
 
 /// Marquage à envoyer au serveur pour des emplacements d'un même dossier.
@@ -68,6 +71,19 @@ pub struct StoredBody {
     pub fetched: bool,
     pub text_plain: Option<String>,
     pub html: Option<String>,
+    /// Ce que le message apporte, en texte, sans citation ni signature.
+    pub useful_text: Option<String>,
+    pub quote: Option<StoredQuote>,
+    pub signature_text: Option<String>,
+}
+
+/// Partie citée d'un message, en texte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredQuote {
+    pub kind: QuoteKind,
+    pub text: String,
+    /// Messages du fil qu'elle reprend : repliée s'il y en a.
+    pub in_thread: u32,
 }
 
 impl Store {
@@ -79,9 +95,11 @@ impl Store {
             .ok_or(StoreError::NotFound("fil"))?;
         let rows = sqlx::query(concat!(
             "SELECT m.id, m.from_name, m.from_addr, m.to_json, m.cc_json, m.date, m.is_unread, m.is_from_me,
-                 m.has_attachments, m.snippet, ",
+                 m.has_attachments, m.snippet,
+                 CASE WHEN b.quoted_text IS NULL THEN NULL ELSE COALESCE(b.quote_in_thread, 0) END AS quote_in_thread, ",
             folders_of!("fm.id = m.id"),
-            " AS folders_json FROM messages m WHERE m.thread_id = ?1 AND ",
+            " AS folders_json FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE m.thread_id = ?1 AND ",
             visible_message!(),
             " ORDER BY m.date, m.id"
         ))
@@ -109,6 +127,7 @@ impl Store {
                         .map(|f| serde_json::from_str(&f))
                         .transpose()?
                         .unwrap_or_default(),
+                    quote_in_thread: r.get::<Option<i64>, _>("quote_in_thread").map(|n| n as u32),
                 })
             })
             .collect::<Result<_>>()?;
@@ -122,7 +141,8 @@ impl Store {
 
     pub async fn message_body(&self, id: MessageId) -> Result<StoredBody> {
         let row = sqlx::query(
-            "SELECT m.account_id, m.fetch_state, b.text_plain, b.html_raw
+            "SELECT m.account_id, m.fetch_state, b.text_plain, b.html_raw, b.useful_text, b.quoted_text, b.quote_kind,
+                 b.quote_in_thread, b.signature_text
              FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id WHERE m.id = ?1",
         )
         .bind(id)
@@ -134,6 +154,18 @@ impl Store {
             fetched: row.get::<String, _>("fetch_state") == "full",
             text_plain: row.get("text_plain"),
             html: row.get("html_raw"),
+            useful_text: row.get("useful_text"),
+            quote: row
+                .get::<Option<String>, _>("quoted_text")
+                .map(|text| StoredQuote {
+                    kind: match row.get::<Option<String>, _>("quote_kind").as_deref() {
+                        Some("forward") => QuoteKind::Forward,
+                        _ => QuoteKind::Reply,
+                    },
+                    text,
+                    in_thread: row.get::<Option<i64>, _>("quote_in_thread").unwrap_or_default() as u32,
+                }),
+            signature_text: row.get("signature_text"),
         })
     }
 

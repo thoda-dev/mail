@@ -10,39 +10,151 @@ use crate::state::AppState;
 
 type CmdResult<T> = Result<T, String>;
 
-/// Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée.
+/// Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageContent {
     pub text: Option<String>,
     pub html: Option<String>,
-    /// Images distantes retirées : le drawer propose de les charger.
+    /// Images distantes retirées, citation et signature comprises : le drawer propose de les charger.
     pub blocked_images: u32,
     /// Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer.
     pub incomplete: Option<String>,
+    pub quote: Option<QuoteContent>,
+    pub signature: Option<Part>,
+}
+
+/// Nature d'une citation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum QuoteKind {
+    Reply,
+    Forward,
+}
+
+impl From<thoda_store::QuoteKind> for QuoteKind {
+    fn from(kind: thoda_store::QuoteKind) -> Self {
+        match kind {
+            thoda_store::QuoteKind::Reply => Self::Reply,
+            thoda_store::QuoteKind::Forward => Self::Forward,
+        }
+    }
+}
+
+/// Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct QuoteContent {
+    pub kind: QuoteKind,
+    /// Messages du fil qu'elle reprend.
+    pub in_thread: u32,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    /// En-têtes d'un message transféré affiché en texte, à montrer en carte.
+    pub headers: Vec<ForwardHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct ForwardHeader {
+    pub name: String,
+    pub value: String,
+}
+
+/// Une partie repliable : en texte, ou en document HTML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct Part {
+    pub text: Option<String>,
+    pub html: Option<String>,
 }
 
 /// Contenu affiché d'un message. Le mode HTML complet charge le contenu distant, mais aucun script, pas plus que l'assaini.
 fn render(body: &StoredBody, mode: ViewMode, remote_images: bool) -> MessageContent {
-    let as_text = || MessageContent {
-        text: body
-            .text_plain
+    let Some(html) = body.html.as_deref().filter(|_| mode != ViewMode::Text) else {
+        return as_text(body);
+    };
+    let remote = remote_images || mode == ViewMode::Full;
+    let mut split = thoda_html::quote::split_html(html);
+    // Citation sans marqueur, trouvée par comparaison avec le fil : coupée là où son texte commence.
+    if split.quote.is_none()
+        && let Some(quote) = &body.quote
+        && let Some(at) = thoda_html::quote::split_html_at(&split.useful, &quote.text)
+    {
+        split.useful = at.useful;
+        split.quote = at.quote.map(|(_, html)| (quote.kind, html));
+    }
+    let mut blocked = 0;
+    let mut document = |html: &str| {
+        let clean = thoda_html::sanitize(html, remote);
+        blocked += clean.blocked_images as u32;
+        thoda_html::document(&clean.html, remote)
+    };
+    // Un transfert sans commentaire : rien à afficher au-dessus de sa carte.
+    let empty = split.quote.is_some()
+        && thoda_html::to_text(&split.useful).trim().is_empty()
+        && !split.useful.contains("<img");
+    let main = (!empty).then(|| document(&split.useful));
+    let quote = split.quote.map(|(kind, html)| QuoteContent {
+        kind: kind.into(),
+        in_thread: body.quote.as_ref().map_or(0, |q| q.in_thread),
+        text: None,
+        html: Some(document(&html)),
+        headers: Vec::new(),
+    });
+    let signature = split.signature.map(|html| Part {
+        text: None,
+        html: Some(document(&html)),
+    });
+    MessageContent {
+        text: None,
+        html: main,
+        blocked_images: blocked,
+        incomplete: None,
+        quote,
+        signature,
+    }
+}
+
+/// Message en texte, découpé comme la synchro l'a rangé. Un corps rangé avant la détection des citations s'affiche entier.
+fn as_text(body: &StoredBody) -> MessageContent {
+    let whole = || {
+        body.text_plain
             .clone()
-            .or_else(|| body.html.as_deref().map(thoda_html::to_text)),
+            .or_else(|| body.html.as_deref().map(thoda_html::to_text))
+    };
+    let text = match &body.useful_text {
+        Some(useful) => Some(useful.clone()).filter(|t| !t.trim().is_empty()),
+        None => whole(),
+    };
+    let quote = body.quote.as_ref().map(|quote| {
+        let (headers, text) = match quote.kind {
+            thoda_store::QuoteKind::Forward => {
+                let (headers, text) = thoda_html::quote::forward_headers(&quote.text);
+                let headers = headers
+                    .into_iter()
+                    .map(|(name, value)| ForwardHeader { name, value })
+                    .collect();
+                (headers, text)
+            }
+            thoda_store::QuoteKind::Reply => (Vec::new(), quote.text.clone()),
+        };
+        QuoteContent {
+            kind: quote.kind.into(),
+            in_thread: quote.in_thread,
+            text: Some(text),
+            html: None,
+            headers,
+        }
+    });
+    MessageContent {
+        text,
         html: None,
         blocked_images: 0,
         incomplete: None,
-    };
-    let Some(html) = body.html.as_deref().filter(|_| mode != ViewMode::Text) else {
-        return as_text();
-    };
-    let remote = remote_images || mode == ViewMode::Full;
-    let clean = thoda_html::sanitize(html, remote);
-    MessageContent {
-        text: None,
-        html: Some(thoda_html::document(&clean.html, remote)),
-        blocked_images: clean.blocked_images as u32,
-        incomplete: None,
+        quote,
+        signature: body.signature_text.clone().map(|text| Part {
+            text: Some(text),
+            html: None,
+        }),
     }
 }
 
@@ -185,7 +297,117 @@ mod tests {
             fetched: true,
             text_plain: text.map(str::to_owned),
             html: html.map(str::to_owned),
+            ..StoredBody::default()
         }
+    }
+
+    /// Corps tel que la synchro le range : découpé, sa citation reprenant `in_thread` messages du fil.
+    fn split_body(text: &str, in_thread: u32) -> StoredBody {
+        let split = thoda_html::quote::split_text(text);
+        StoredBody {
+            useful_text: Some(split.useful),
+            quote: split.quote.map(|(kind, text)| thoda_store::StoredQuote {
+                kind,
+                text,
+                in_thread,
+            }),
+            signature_text: split.signature,
+            ..body(Some(text), None)
+        }
+    }
+
+    #[test]
+    fn text_mode_sets_the_quote_and_the_signature_apart() {
+        let content = render(
+            &split_body(
+                "Parfait.\n\n-- \nJulien\n\nLe mer. 10 déc., Thomas a écrit :\n> Jeudi 14h ?\n",
+                1,
+            ),
+            ViewMode::Text,
+            false,
+        );
+        assert_eq!(content.text.as_deref(), Some("Parfait."));
+        assert_eq!(content.signature.unwrap().text.as_deref(), Some("Julien"));
+        let quote = content.quote.unwrap();
+        assert_eq!(quote.kind, QuoteKind::Reply);
+        assert_eq!(quote.in_thread, 1);
+        assert!(quote.text.unwrap().contains("> Jeudi 14h ?"));
+        assert!(quote.headers.is_empty());
+    }
+
+    #[test]
+    fn html_mode_folds_a_quote_found_only_through_the_thread() {
+        let html = "<p>C'est confirmé pour le 14.</p><p>Bonjour, pouvez-vous me confirmer la date de la formation ?</p>";
+        let mut stored = body(None, Some(html));
+        stored.quote = Some(thoda_store::StoredQuote {
+            kind: thoda_store::QuoteKind::Reply,
+            text: "Bonjour, pouvez-vous me confirmer la date de la formation ?".into(),
+            in_thread: 1,
+        });
+        let content = render(&stored, ViewMode::Clean, false);
+        assert!(!content.html.unwrap().contains("pouvez-vous"));
+        let quote = content.quote.unwrap();
+        assert_eq!(quote.in_thread, 1);
+        assert!(quote.html.unwrap().contains("pouvez-vous"));
+    }
+
+    #[test]
+    fn a_bare_forward_shows_no_empty_html_above_it() {
+        let html =
+            r#"<div class="moz-forward-container">-------- Forwarded Message --------<br>Voici.</div>"#;
+        let content = render(&body(None, Some(html)), ViewMode::Clean, false);
+        assert_eq!(content.html, None);
+        assert_eq!(content.quote.unwrap().kind, QuoteKind::Forward);
+    }
+
+    #[test]
+    fn a_forward_shows_its_headers_apart() {
+        let content = render(
+            &split_body(
+                "Pour info.\n\n---------- Forwarded message ---------\nDe : Direction\nObjet : Sessions T1\n\nDeux sessions.\n",
+                0,
+            ),
+            ViewMode::Text,
+            false,
+        );
+        let quote = content.quote.unwrap();
+        assert_eq!(quote.kind, QuoteKind::Forward);
+        assert_eq!(quote.text.as_deref(), Some("Deux sessions."));
+        assert_eq!(
+            quote.headers,
+            vec![
+                ForwardHeader {
+                    name: "De".into(),
+                    value: "Direction".into()
+                },
+                ForwardHeader {
+                    name: "Objet".into(),
+                    value: "Sessions T1".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn html_mode_folds_the_quoted_html_and_counts_all_its_images() {
+        let html = r#"<div>Merci.<img src="https://a.fr/1.png"></div><div class="gmail_quote"><div class="gmail_attr">Le 10 déc., Julien a écrit :</div><blockquote class="gmail_quote">Salut <img src="https://b.fr/2.png"></blockquote></div>"#;
+        let mut stored = body(None, Some(html));
+        stored.quote = Some(thoda_store::StoredQuote {
+            kind: thoda_store::QuoteKind::Reply,
+            text: "Salut".into(),
+            in_thread: 2,
+        });
+        let content = render(&stored, ViewMode::Clean, false);
+        let main = content.html.unwrap();
+        assert!(main.contains("Merci.") && !main.contains("Salut"), "{main}");
+        let quote = content.quote.unwrap();
+        assert_eq!(quote.in_thread, 2);
+        let quoted = quote.html.unwrap();
+        assert!(
+            quoted.contains("Salut") && quoted.contains("Content-Security-Policy"),
+            "{quoted}"
+        );
+        assert_eq!(content.blocked_images, 2);
     }
 
     const NEWSLETTER: &str = r#"<p>Bonjour</p><img src="https://pixel.fr/t.gif"><script>x()</script>"#;
@@ -207,7 +429,8 @@ mod tests {
     fn clean_mode_blocks_remote_images_until_asked() {
         let blocked = render(&body(Some("texte"), Some(NEWSLETTER)), ViewMode::Clean, false);
         let html = blocked.html.unwrap();
-        assert!(!html.contains("pixel.fr") && !html.contains("<script"));
+        assert!(!html.contains(r#" src="https://pixel.fr"#) && !html.contains("<script"));
+        assert!(html.contains(r#"data-thoda-src="https://pixel.fr/t.gif""#));
         assert_eq!(blocked.blocked_images, 1);
         let loaded = render(&body(None, Some(NEWSLETTER)), ViewMode::Clean, true);
         assert!(loaded.html.unwrap().contains("https://pixel.fr/t.gif"));

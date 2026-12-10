@@ -1,9 +1,9 @@
 use thoda_core::{
-    Account, AccountKind, Address, FlagUpdate, FolderDelta, FolderId, FolderRole, IncomingMessage,
+    Account, AccountKind, Address, FlagUpdate, FolderDelta, FolderId, FolderRole, IncomingMessage, MessageId,
     NewAccount, RemoteFolder, SyncCursor,
 };
 
-use crate::{ListFilter, ListMode, ListQuery, Store};
+use crate::{ListFilter, ListMode, ListQuery, QuoteKind, Store, ThreadView};
 
 const ME: &str = "moi@exemple.fr";
 
@@ -1335,4 +1335,145 @@ async fn view_mode_is_set_per_account() {
         store.account(account.id).await.unwrap().view_mode,
         thoda_core::ViewMode::Text
     );
+}
+
+fn matches(store: &Store, word: &str) -> impl std::future::Future<Output = i64> {
+    let query = format!("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH '{word}'");
+    let pool = store.pool.clone();
+    async move {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    }
+}
+
+async fn message_of(store: &Store, subject: &str) -> MessageId {
+    let thread = thread_of(store, subject).await;
+    store
+        .thread(thread)
+        .await
+        .unwrap()
+        .messages
+        .into_iter()
+        .last()
+        .unwrap()
+        .id
+}
+
+/// La recherche et les aperçus ignorent les citations et les signatures.
+#[tokio::test]
+async fn quotes_stay_out_of_search_and_previews() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut reply = msg("r", "Re: Bascule", &[], NOW);
+    reply.text_plain = Some(
+        "Parfait, je bloque le créneau.\n\n-- \nJulien Zigomar\n\nLe mer. 10 déc., Thomas a écrit :\n> Phrase citée avec zorglub.\n".into(),
+    );
+    store.ingest(&account, inbox, &[reply]).await.unwrap();
+
+    assert_eq!(
+        store.list_rows(&all_threads()).await.unwrap()[0].snippet,
+        "Parfait, je bloque le créneau."
+    );
+    assert_eq!(
+        matches(&store, "zorglub").await,
+        0,
+        "citation hors de la recherche"
+    );
+    assert_eq!(
+        matches(&store, "zigomar").await,
+        0,
+        "signature hors de la recherche"
+    );
+    assert_eq!(matches(&store, "créneau").await, 1);
+
+    let body = store
+        .message_body(message_of(&store, "Re: Bascule").await)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.useful_text.as_deref(),
+        Some("Parfait, je bloque le créneau.")
+    );
+    assert_eq!(body.signature_text.as_deref(), Some("Julien Zigomar"));
+    let quote = body.quote.unwrap();
+    assert_eq!(quote.kind, QuoteKind::Reply);
+    assert!(quote.text.contains("zorglub"));
+}
+
+/// Une citation reconnue dans les messages précédents du fil est marquée comme telle, même quand ils arrivent après elle (synchro de l'historique).
+#[tokio::test]
+async fn quotes_already_in_the_thread_are_recognized_in_any_order() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut question = msg("q", "Bascule", &[], NOW);
+    question.text_plain = Some("Salut Thomas, on peut caler la bascule jeudi ?".into());
+    let mut answer = msg("a", "Re: Bascule", &["q"], NOW + 60);
+    answer.text_plain = Some(
+        "Jeudi 14h ça me va.\n\nLe mer. 10 déc., Julien a écrit :\n> Salut Thomas, on peut caler\n> la bascule jeudi ?\n".into(),
+    );
+    store.ingest(&account, inbox, &[answer]).await.unwrap();
+    let id = message_of(&store, "Re: Bascule").await;
+    assert_eq!(store.message_body(id).await.unwrap().quote.unwrap().in_thread, 0);
+
+    let summary = |thread: ThreadView| thread.messages.into_iter().find(|m| m.id == id).unwrap();
+    let thread = thread_of(&store, "Re: Bascule").await;
+    assert_eq!(
+        summary(store.thread(thread).await.unwrap()).quote_in_thread,
+        Some(0)
+    );
+
+    store.ingest(&account, inbox, &[question]).await.unwrap();
+    assert_eq!(store.message_body(id).await.unwrap().quote.unwrap().in_thread, 1);
+    // Le fil relu par le drawer porte le nouveau compte.
+    let thread = store.message_thread(id).await.unwrap().unwrap();
+    assert_eq!(
+        summary(store.thread(thread).await.unwrap()).quote_in_thread,
+        Some(1)
+    );
+}
+
+/// Une citation sans marqueur est retrouvée par comparaison avec le message auquel elle répond.
+#[tokio::test]
+async fn unmarked_quotes_are_found_through_the_thread() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut question = msg("q", "Formation", &[], NOW);
+    question.text_plain =
+        Some("Bonjour, pouvez-vous me confirmer la date de la formation des équipes ?".into());
+    let mut answer = msg("a", "Re: Formation", &["q"], NOW + 60);
+    answer.text_plain = Some(
+        "C'est confirmé pour le 14.\n\nBonjour, pouvez-vous me confirmer la date de la formation des équipes ?".into(),
+    );
+    store.ingest(&account, inbox, &[question, answer]).await.unwrap();
+
+    let body = store
+        .message_body(message_of(&store, "Formation").await)
+        .await
+        .unwrap();
+    assert_eq!(body.useful_text.as_deref(), Some("C'est confirmé pour le 14."));
+    assert_eq!(body.quote.unwrap().in_thread, 1);
+    assert_eq!(
+        store.list_rows(&all_threads()).await.unwrap()[0].snippet,
+        "C'est confirmé pour le 14."
+    );
+}
+
+/// Une citation n'est « déjà dans le fil » que si le message qu'elle reprend y est encore affiché (pas en Corbeille ni en Spam).
+#[tokio::test]
+async fn quotes_are_compared_with_visible_messages_only() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let trash = folder(&store, &account, "Corbeille", Some(FolderRole::Trash)).await;
+    let mut question = msg("q", "Bascule", &[], NOW);
+    question.text_plain = Some("Salut Thomas, on peut caler la bascule jeudi ?".into());
+    let mut answer = msg("a", "Re: Bascule", &["q"], NOW + 60);
+    answer.text_plain = Some(
+        "Jeudi 14h ça me va.\n\nLe mer. 10 déc., Julien a écrit :\n> Salut Thomas, on peut caler la bascule jeudi ?\n".into(),
+    );
+    store.ingest(&account, trash, &[question]).await.unwrap();
+    store.ingest(&account, inbox, &[answer]).await.unwrap();
+    let id = message_of(&store, "Re: Bascule").await;
+    assert_eq!(store.message_body(id).await.unwrap().quote.unwrap().in_thread, 0);
 }
