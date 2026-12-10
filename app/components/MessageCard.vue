@@ -6,10 +6,8 @@ const props = defineProps<{ message: MessageSummary_Serialize, mode: ViewMode, f
 /** Images distantes chargées à la demande, pour ce message seulement. */
 const remoteImages = ref(false)
 const { content, error, loading, retry } = useMessageContent(() => props.message, () => props.mode, remoteImages)
-const { blocked, loaded } = useBlockedImages(
-  () => content.value?.blockedImages ?? 0,
-  () => ({ main: content.value?.html, quote: content.value?.quote?.html, signature: content.value?.signature?.html }),
-)
+const blocked = computed(() => content.value?.blockedImages ?? 0)
+const backgrounds = computed(() => content.value?.blockedBackgrounds ?? 0)
 
 /** Citation dépliée ou repliée par l'utilisateur ; sinon, selon qu'elle reprend ou non des messages du fil. */
 const quoteChoice = ref<boolean | null>(null)
@@ -20,9 +18,6 @@ watch(() => props.message.id, () => {
 })
 const quote = computed(() => liveQuote(content.value?.quote ?? null, props.message.quoteInThread))
 const quoteOpen = computed(() => quote.value !== null && (quoteChoice.value ?? quoteOpenByDefault(quote.value)))
-// Montées à la première ouverture puis gardées : les replier ne recrée pas leurs images bloquées.
-const quoteMounted = useOpenedOnce(() => quoteOpen.value)
-const signatureMounted = useOpenedOnce(() => signatureOpen.value)
 const mono = computed(() => props.mode === 'text' ? 'font-mono text-[13px]' : '')
 
 const name = computed(() => props.message.fromMe ? 'Moi' : (props.message.from.name?.trim() || props.message.from.email))
@@ -67,20 +62,20 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
     </header>
 
     <div
-      v-if="blocked"
+      v-if="blocked || backgrounds"
       class="mb-2.5 flex items-center gap-2 rounded-md bg-(--thoda-warn-bg) px-2.5 py-2 text-xs text-warning"
     >
       <UIcon
         name="i-lucide-shield"
         class="size-3.5 shrink-0"
       />
-      <span class="flex-1">{{ blocked }} {{ blocked > 1 ? 'images distantes bloquées' : 'image distante bloquée' }} — aucun pixel de suivi chargé · cliquer sur une image pour la charger seule</span>
+      <span class="flex-1">{{ blockedLabel(blocked, backgrounds) }}</span>
       <button
         type="button"
         class="font-semibold underline"
         @click="remoteImages = true"
       >
-        Tout charger
+        Charger
       </button>
     </div>
 
@@ -118,7 +113,6 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
     <MessageFrame
       v-else-if="content?.html"
       :html="content.html"
-      @image-loaded="loaded('main')"
     />
     <div
       v-else-if="content?.text"
@@ -151,14 +145,12 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
         @toggle="signatureOpen = !signatureOpen"
       />
       <div
-        v-if="signatureMounted"
-        v-show="signatureOpen"
+        v-if="signatureOpen"
         class="mt-2"
       >
         <MessageFrame
           v-if="content.signature.html"
           :html="content.signature.html"
-          @image-loaded="loaded('signature')"
         />
         <div
           v-else
@@ -177,8 +169,7 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
         @toggle="quoteChoice = !quoteOpen"
       />
       <div
-        v-if="quoteMounted"
-        v-show="quoteOpen"
+        v-if="quoteOpen"
         class="mt-2.5 border-l-2 pl-3"
         :class="quote.kind === 'forward' ? 'border-primary' : 'border-accented'"
       >
@@ -201,7 +192,6 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
         <MessageFrame
           v-if="quote.html"
           :html="quote.html"
-          @image-loaded="loaded('quote')"
         />
         <div
           v-else-if="quote.text"

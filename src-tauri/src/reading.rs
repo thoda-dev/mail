@@ -16,8 +16,10 @@ type CmdResult<T> = Result<T, String>;
 pub struct MessageContent {
     pub text: Option<String>,
     pub html: Option<String>,
-    /// Images distantes retirées, citation et signature comprises : le drawer propose de les charger.
+    /// Images distantes remplacées par un emplacement, citation et signature comprises : le drawer propose de les charger.
     pub blocked_images: u32,
+    /// Fonds distants bloqués, chargés avec les images.
+    pub blocked_backgrounds: u32,
     /// Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer.
     pub incomplete: Option<String>,
     pub quote: Option<QuoteContent>,
@@ -82,10 +84,11 @@ fn render(body: &StoredBody, mode: ViewMode, remote_images: bool) -> MessageCont
         split.useful = at.useful;
         split.quote = at.quote.map(|(_, html)| (quote.kind, html));
     }
-    let mut blocked = 0;
+    let (mut blocked, mut backgrounds) = (0, 0);
     let mut document = |html: &str| {
         let clean = thoda_html::sanitize(html, remote);
         blocked += clean.blocked_images as u32;
+        backgrounds += clean.blocked_backgrounds as u32;
         thoda_html::document(&clean.html, remote)
     };
     // Un transfert sans commentaire : rien à afficher au-dessus de sa carte.
@@ -108,6 +111,7 @@ fn render(body: &StoredBody, mode: ViewMode, remote_images: bool) -> MessageCont
         text: None,
         html: main,
         blocked_images: blocked,
+        blocked_backgrounds: backgrounds,
         incomplete: None,
         quote,
         signature,
@@ -149,6 +153,7 @@ fn as_text(body: &StoredBody) -> MessageContent {
         text,
         html: None,
         blocked_images: 0,
+        blocked_backgrounds: 0,
         incomplete: None,
         quote,
         signature: body.signature_text.clone().map(|text| Part {
@@ -408,6 +413,7 @@ mod tests {
             "{quoted}"
         );
         assert_eq!(content.blocked_images, 2);
+        assert_eq!(content.blocked_backgrounds, 0);
     }
 
     const NEWSLETTER: &str = r#"<p>Bonjour</p><img src="https://pixel.fr/t.gif"><script>x()</script>"#;
@@ -430,7 +436,7 @@ mod tests {
         let blocked = render(&body(Some("texte"), Some(NEWSLETTER)), ViewMode::Clean, false);
         let html = blocked.html.unwrap();
         assert!(!html.contains(r#" src="https://pixel.fr"#) && !html.contains("<script"));
-        assert!(html.contains(r#"data-thoda-src="https://pixel.fr/t.gif""#));
+        assert!(html.contains(r#"class="thoda-image""#));
         assert_eq!(blocked.blocked_images, 1);
         let loaded = render(&body(None, Some(NEWSLETTER)), ViewMode::Clean, true);
         assert!(loaded.html.unwrap().contains("https://pixel.fr/t.gif"));

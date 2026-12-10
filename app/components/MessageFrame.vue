@@ -3,10 +3,7 @@
  * HTML d'un message dans une iframe sandboxée : aucun script n'y tourne (pas d'`allow-scripts`), la CSP du document fixe ce qui peut se charger.
  * `allow-same-origin` sert seulement à mesurer sa hauteur et à ouvrir ses liens dans le navigateur.
  */
-import { commands } from '~/bindings'
-
 const props = defineProps<{ html: string }>()
-const emit = defineEmits<{ imageLoaded: [] }>()
 
 const frame = ref<HTMLIFrameElement>()
 const height = ref(0)
@@ -30,23 +27,7 @@ function onLoad() {
   observer = new ResizeObserver(fit)
   observer.observe(doc.body)
   relayKeys(doc, document)
-  const load = async (placeholder: HTMLElement) => {
-    if (await loadPlaceholder(placeholder, url => commands.remoteImage(url), () => frame.value?.contentDocument === doc)) emit('imageLoaded')
-  }
-  doc.addEventListener('keydown', (event) => {
-    const placeholder = (event.target as Element | null)?.closest<HTMLElement>('[data-thoda-src]')
-    if (!placeholder || (event.key !== 'Enter' && event.key !== ' ')) return
-    event.preventDefault()
-    void load(placeholder)
-  })
   doc.addEventListener('click', (event) => {
-    // Une image bloquée se charge au clic, même dans un lien.
-    const placeholder = (event.target as Element | null)?.closest<HTMLElement>('[data-thoda-src]')
-    if (placeholder) {
-      event.preventDefault()
-      void load(placeholder)
-      return
-    }
     const link = (event.target as Element | null)?.closest('a[href]')
     if (!link) return
     event.preventDefault()

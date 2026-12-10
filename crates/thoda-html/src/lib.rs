@@ -14,8 +14,10 @@ use lol_html::{RewriteStrSettings, element, rewrite_str};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sanitized {
     pub html: String,
-    /// Images distantes retirées (pixels de suivi compris), à charger sur demande.
+    /// Images distantes remplacées par un emplacement (pixels de suivi compris, retirés).
     pub blocked_images: usize,
+    /// Fonds distants bloqués (styles, attribut `background`).
+    pub blocked_backgrounds: usize,
 }
 
 /// Attributs de mise en page des mails, souvent en HTML 4.
@@ -39,13 +41,16 @@ const LAYOUT_ATTRIBUTES: &[&str] = &[
     "background",
 ];
 
-/// Retire scripts, formulaires, contenus actifs et gestionnaires d'événements. Sans `remote_images`, les images distantes sont comptées et remplacées par des emplacements à charger un à un (voir [`placeholders`]).
+/// Retire scripts, formulaires, contenus actifs et gestionnaires d'événements. Sans `remote_images`, les images distantes sont comptées et remplacées par des emplacements (voir [`placeholders`]).
 pub fn sanitize(html: &str, remote_images: bool) -> Sanitized {
     let blocked = Arc::new(AtomicUsize::new(0));
     let counter = blocked.clone();
+    let html = with_body_style(html);
     let html = Builder::default()
         // Les mails reposent sur leurs feuilles de style ; la CSP du document les empêche de charger quoi que ce soit.
         .rm_clean_content_tags(["style"])
+        // Le titre du document est celui d'un onglet : il ne s'affiche pas.
+        .add_clean_content_tags(["title"])
         .add_tags(["style", "center", "font"])
         .add_generic_attributes(LAYOUT_ATTRIBUTES)
         .add_tag_attributes("img", ["srcset", "alt"])
@@ -67,23 +72,62 @@ pub fn sanitize(html: &str, remote_images: bool) -> Sanitized {
             }
             Some(Cow::Borrowed(value))
         })
-        .clean(html)
+        .clean(&html)
         .to_string();
     if remote_images {
         return Sanitized {
             html,
             blocked_images: 0,
+            blocked_backgrounds: 0,
         };
     }
     let (html, images) = placeholders(&html);
     let in_style_sheets: usize = style_sheets(&html).map(remote_css_urls).sum();
     Sanitized {
-        blocked_images: blocked.load(Ordering::Relaxed) + images + in_style_sheets,
+        blocked_images: images,
+        blocked_backgrounds: blocked.load(Ordering::Relaxed) + in_style_sheets,
         html,
     }
 }
 
-/// Remplace chaque `<img>` distante d'un HTML assaini par un emplacement inerte qui garde son adresse : le drawer la charge au clic, sans rien d'autre. Les pixels de suivi disparaissent. Renvoie aussi le nombre d'images retirées.
+/// Reporte la mise en forme de `<body>` (fond, couleur du texte, style), que l'assainissement perdrait avec la balise, sur un bloc qui enveloppe le message.
+fn with_body_style(html: &str) -> Cow<'_, str> {
+    let found = std::cell::RefCell::new(None);
+    let _ = rewrite_str(
+        html,
+        RewriteStrSettings::new().append_element_content_handler(element!("body", |el| {
+            found.borrow_mut().get_or_insert_with(|| {
+                let color = |name| el.get_attribute(name).filter(|c| is_color(c));
+                [
+                    color("bgcolor").map(|c| format!("background-color:{c}")),
+                    color("text").map(|c| format!("color:{c}")),
+                    el.get_attribute("style")
+                        .map(|s| s.trim().trim_end_matches(';').to_owned()),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|d| !d.is_empty())
+                .collect::<Vec<_>>()
+                .join(";")
+            });
+            Ok(())
+        })),
+    );
+    match found.into_inner().filter(|style| !style.is_empty()) {
+        Some(style) => Cow::Owned(format!(
+            r#"<div class="thoda-body" style="{}">{html}</div>"#,
+            escape(&style)
+        )),
+        None => Cow::Borrowed(html),
+    }
+}
+
+/// Couleur d'un attribut HTML 4 (`#1b2838`, `white`) : rien d'autre ne passe dans le style.
+fn is_color(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| c == '#' || c.is_ascii_alphanumeric())
+}
+
+/// Remplace chaque `<img>` distante d'un HTML assaini par un emplacement inerte de la même taille, qui montre son texte alternatif ou son domaine. Les pixels de suivi disparaissent. Renvoie aussi le nombre d'images retirées.
 fn placeholders(html: &str) -> (String, usize) {
     let mut count = 0;
     let rewritten = rewrite_str(
@@ -132,13 +176,13 @@ fn placeholders(html: &str) -> (String, usize) {
                     .join(";");
                 let alt = el.get_attribute("alt").filter(|a| !a.trim().is_empty());
                 let label = alt.clone().unwrap_or_else(|| host(&url).to_owned());
+                // Tout ce qui vient du mail est échappé : le fragment ne doit rien pouvoir ajouter au document assaini.
                 el.replace(
                     &format!(
-                        r#"<span class="{classes}" role="button" tabindex="0" title="Image distante bloquée : cliquer pour la charger" data-thoda-src="{url}" data-thoda-alt="{alt}" data-thoda-width="{w}" data-thoda-height="{h}" data-thoda-style="{style}" data-thoda-class="{class}" style="{placeholder_style}">{label}</span>"#,
-                        classes = format!("thoda-image {class}").trim_end(),
-                        alt = alt.unwrap_or_default(),
-                        w = el.get_attribute("width").unwrap_or_default(),
-                        h = el.get_attribute("height").unwrap_or_default(),
+                        r#"<span class="{classes}" title="Image distante bloquée" style="{placeholder_style}">{label}</span>"#,
+                        classes = escape(format!("thoda-image {class}").trim_end()),
+                        placeholder_style = escape(&placeholder_style),
+                        label = escape(&label),
                     ),
                     ContentType::Html,
                 );
@@ -150,6 +194,21 @@ fn placeholders(html: &str) -> (String, usize) {
         // Ne devrait pas arriver sur un HTML déjà assaini ; sans emplacements, la CSP bloque encore tout.
         Err(_) => (html.to_owned(), 0),
     }
+}
+
+/// Échappe une valeur reprise du mail pour un attribut entre guillemets ou un texte. Les entités déjà présentes (`&amp;`) restent telles quelles : lol_html rend les valeurs sans les décoder.
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Longueur CSS d'un attribut `width` / `height` : `300` → `300px`, `50%` gardé tel quel.
@@ -212,7 +271,7 @@ pub fn to_text(html: &str) -> String {
     mail_parser::decoders::html::html_to_text(html)
 }
 
-const BASE_CSS: &str = "html{color-scheme:light}body{margin:0;padding:16px;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#18181b;background:#fff;overflow-wrap:anywhere}img{max-width:100%;height:auto}.thoda-image{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;max-width:100%;min-width:48px;min-height:32px;padding:4px 8px;overflow:hidden;vertical-align:middle;border:1px dashed #d4d4d8;border-radius:4px;background:repeating-linear-gradient(-45deg,rgba(24,24,27,.08) 0 1px,transparent 1px 7px);color:#71717a;font:12px/1.3 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;text-align:center;word-break:break-all;opacity:.75;cursor:pointer}.thoda-image:hover,.thoda-image:focus-visible{opacity:1;border-color:#a1a1aa;outline:none}.thoda-image[data-thoda-loading]{cursor:progress;opacity:.5}table{max-width:100%}a{color:#4338ca}";
+const BASE_CSS: &str = "html{color-scheme:light}body{margin:0;padding:16px;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#18181b;background:#fff;overflow-wrap:anywhere}img{max-width:100%;height:auto}.thoda-body{margin:-16px;padding:16px}.thoda-image{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;max-width:100%;min-width:48px;min-height:32px;padding:4px 8px;overflow:hidden;vertical-align:middle;border:1px dashed #d4d4d8;border-radius:4px;background:repeating-linear-gradient(-45deg,rgba(24,24,27,.08) 0 1px,transparent 1px 7px);color:#71717a;font:12px/1.3 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;text-align:center;word-break:break-all;opacity:.75}table{max-width:100%}a{color:#4338ca}";
 
 /// Document complet pour l'iframe : aucun script, et rien de distant sans `remote_content`.
 pub fn document(body: &str, remote_content: bool) -> String {
@@ -252,6 +311,36 @@ mod tests {
         ] {
             assert!(!out.html.contains(banned), "{banned} dans {}", out.html);
         }
+    }
+
+    #[test]
+    fn the_title_of_the_document_is_not_shown() {
+        let out = clean(
+            "<html><head><title>Echoes of Aincrad est en promotion</title></head><body><p>Corps</p></body></html>",
+        );
+        assert!(!out.html.contains("Echoes"), "{}", out.html);
+        assert!(out.html.contains("Corps"));
+    }
+
+    #[test]
+    fn the_background_of_the_body_fills_the_message() {
+        let out = clean(
+            r##"<html><body bgcolor="#1b2838" text="#c6d4df" style="margin:0;font-family:Arial"><p>Corps</p></body></html>"##,
+        );
+        assert!(
+            out.html.starts_with(r##"<div class="thoda-body" style="background-color:#1b2838;color:#c6d4df;margin:0;font-family:Arial">"##),
+            "{}",
+            out.html
+        );
+        assert!(out.html.contains("<p>Corps</p>"));
+        let injected =
+            clean(r#"<body bgcolor="red;background:url(https://x.fr/t.gif)" style='a:"b'><p>x</p></body>"#);
+        assert!(
+            !injected.html.contains("x.fr") && !injected.html.contains(r#"a:"b"#),
+            "{}",
+            injected.html
+        );
+        assert!(!clean("<p>Sans fond</p>").html.contains("thoda-body"));
     }
 
     #[test]
@@ -296,7 +385,12 @@ mod tests {
     fn counts_every_kind_of_remote_image_once_per_element() {
         let html = r#"<img srcset="https://a.fr/1.png 1x"><img srcset="https://b.fr/1.png 1x" src="https://b.fr/0.png"><img srcset="local.png 1x, https://c.fr/2.png 2x"><table background="https://d.fr/fond.png"><tr><td>x</td></tr></table>"#;
         let out = clean(html);
-        assert_eq!(out.blocked_images, 4, "{}", out.html);
+        assert_eq!(
+            (out.blocked_images, out.blocked_backgrounds),
+            (3, 1),
+            "{}",
+            out.html
+        );
         assert_no_remote_source(&out.html);
         assert!(!out.html.contains("d.fr"), "{}", out.html);
         assert_eq!(sanitize(html, true).blocked_images, 0);
@@ -310,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_images_become_placeholders_loadable_one_by_one() {
+    fn blocked_images_become_placeholders() {
         let out = clean(
             r#"<a href="https://exemple.fr"><img src="https://img.fr/a.png?x=1&amp;y=2" width="300" height="120" alt="Logo &quot;Thoda&quot;"></a><img srcset="https://img.fr/b.png 2x"><img src="https://pixel.fr/t.gif" width="1" height="1">"#,
         );
@@ -322,14 +416,8 @@ mod tests {
             out.html
         );
         assert!(
-            out.html
-                .contains(r#"data-thoda-src="https://img.fr/a.png?x=1&amp;y=2""#),
-            "{}",
-            out.html
-        );
-        assert!(
-            out.html.contains(r#"data-thoda-src="https://img.fr/b.png""#),
-            "{}",
+            out.html.contains(">img.fr</span>"),
+            "sans texte alternatif, le domaine : {}",
             out.html
         );
         assert!(
@@ -364,13 +452,6 @@ mod tests {
             out.html
         );
         assert!(
-            out.html
-                .contains(r#"data-thoda-style="display:block;width:100%;max-width:600px;height:auto""#),
-            "{}",
-            out.html
-        );
-        assert!(out.html.contains(r#"data-thoda-class="hero""#), "{}", out.html);
-        assert!(
             out.html.contains("style=\"width:240px;min-height:96px\""),
             "{}",
             out.html
@@ -394,10 +475,44 @@ mod tests {
     }
 
     #[test]
-    fn counts_remote_images_in_styles() {
-        let html = r#"<style>.hero{background-image:url("https://a.fr/fond.png")} .x{background:url(data:image/png;base64,AA)}</style><div style="background-image: url(https://b.fr/b.png)">x</div><div style="color:red">y</div><p>url(https://c.fr/texte)</p>"#;
-        assert_eq!(clean(html).blocked_images, 2);
-        assert_eq!(sanitize(html, true).blocked_images, 0);
+    fn counts_remote_backgrounds_apart_from_images() {
+        let html = r#"<style>.hero{background-image:url("https://a.fr/fond.png")} .x{background:url(data:image/png;base64,AA)}</style><div style="background-image: url(https://b.fr/b.png)">x</div><table background="https://d.fr/t.png"><tr><td>y</td></tr></table><p>url(https://c.fr/texte)</p><img src="https://e.fr/i.png">"#;
+        let out = clean(html);
+        assert_eq!(
+            out.blocked_backgrounds, 3,
+            "fonds des styles et de l'attribut background"
+        );
+        assert_eq!(
+            out.blocked_images, 1,
+            "seules les images ont un emplacement à charger"
+        );
+        let loaded = sanitize(html, true);
+        assert_eq!((loaded.blocked_images, loaded.blocked_backgrounds), (0, 0));
+    }
+
+    #[test]
+    fn values_copied_into_a_placeholder_are_escaped() {
+        assert_eq!(escape(r#"a"b<c>'d &amp; e"#), "a&quot;b&lt;c&gt;&#39;d &amp; e");
+    }
+
+    #[test]
+    fn placeholder_values_cannot_inject_markup() {
+        let out = clean(
+            r#"<img src="https://img.fr/a.png" alt="<img src=x onerror=alert(1)><b>gras</b>" class="a&quot; onclick=&quot;x" style="width:10px"><img src="https://img.fr/b&quot;><script>x()</script>.png">"#,
+        );
+        assert!(
+            !out.html.contains("<img src=x")
+                && !out.html.contains("<b>gras")
+                && !out.html.contains("<script"),
+            "{}",
+            out.html
+        );
+        assert!(!out.html.contains(r#"" onclick"#), "{}", out.html);
+        assert!(
+            out.html.contains("&lt;b&gt;gras&lt;/b&gt;"),
+            "le texte reste lisible : {}",
+            out.html
+        );
     }
 
     #[test]

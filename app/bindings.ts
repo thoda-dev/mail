@@ -39,8 +39,6 @@ export const commands = {
 	markThreadRead: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_thread_read", { id }, options),
 	/** Mode d'affichage par défaut des messages d'un compte. */
 	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
-	/** Charge l'image demandée par un clic sur son emplacement dans un message. */
-	remoteImage: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("remote_image", { url }, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
@@ -278,8 +276,10 @@ export type MessageContent = MessageContent_Serialize | MessageContent_Deseriali
 export type MessageContent_Deserialize = {
 	text?: string | null,
 	html?: string | null,
-	/**  Images distantes retirées, citation et signature comprises : le drawer propose de les charger. */
+	/**  Images distantes remplacées par un emplacement, citation et signature comprises : le drawer propose de les charger. */
 	blockedImages: number,
+	/**  Fonds distants bloqués, chargés avec les images. */
+	blockedBackgrounds: number,
 	/**  Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer. */
 	incomplete?: string | null,
 	quote?: QuoteContent_Deserialize | null,
@@ -290,8 +290,10 @@ export type MessageContent_Deserialize = {
 export type MessageContent_Serialize = {
 	text: string | null,
 	html: string | null,
-	/**  Images distantes retirées, citation et signature comprises : le drawer propose de les charger. */
+	/**  Images distantes remplacées par un emplacement, citation et signature comprises : le drawer propose de les charger. */
 	blockedImages: number,
+	/**  Fonds distants bloqués, chargés avec les images. */
+	blockedBackgrounds: number,
 	/**  Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer. */
 	incomplete: string | null,
 	quote: QuoteContent_Serialize | null,
