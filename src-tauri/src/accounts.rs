@@ -56,6 +56,7 @@ pub async fn add_imap_account(
 
     credentials::store(AccountKind::Imap, &email, &account.password).await?;
     let used: Vec<&str> = existing.iter().map(|a| a.color.as_str()).collect();
+    let ids = state.account_ids.lock().await;
     let created = state
         .store
         .create_account(&NewAccount {
@@ -78,6 +79,7 @@ pub async fn add_imap_account(
         }
     };
     state.start_sync(state.store.account(id).await.map_err(|e| e.to_string())?);
+    drop(ids);
     AccountsChanged.emit(&app).map_err(|e| e.to_string())?;
     Ok(id)
 }
@@ -88,13 +90,22 @@ pub async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: Acco
     let account = state.store.account(id).await.map_err(|e| e.to_string())?;
     // Jusqu'à l'oubli du mot de passe : un nouvel ajout de cette adresse ne doit pas voir son secret effacé.
     let _locked = state.account_locks.lock(&account.email).await;
+    // Relu sous le verrou : retiré entre-temps, ou identifiant réattribué à un autre compte.
+    match state.store.account(id).await {
+        Ok(current) if current.kind == account.kind && current.email == account.email => {}
+        Ok(_) | Err(thoda_store::StoreError::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    }
     // Le mot de passe d'abord : s'il ne peut pas être effacé, le compte reste là et le retrait peut être retenté.
     if account.kind != AccountKind::Demo {
         credentials::forget(account.kind, &account.email).await?;
     }
-    state.engine.stop(id);
-    state.sink.states.forget(id);
-    state.store.delete_account(id).await.map_err(|e| e.to_string())?;
+    {
+        let _ids = state.account_ids.lock().await;
+        state.engine.stop(id);
+        state.sink.states.forget(id);
+        state.store.delete_account(id).await.map_err(|e| e.to_string())?;
+    }
 
     let mut prefs = Prefs::load(&state.store).await;
     let selection = selection_without(prefs.accounts.clone(), id);

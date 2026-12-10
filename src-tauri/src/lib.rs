@@ -100,6 +100,7 @@ pub fn run() {
                 engine,
                 sink,
                 account_locks: Default::default(),
+                account_ids: Default::default(),
             };
             for account in tauri::async_runtime::block_on(state.store.accounts())? {
                 state.start_sync(account);

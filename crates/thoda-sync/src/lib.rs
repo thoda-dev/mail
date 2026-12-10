@@ -37,7 +37,6 @@ pub trait EventSink: Send + Sync + 'static {
 pub struct Ticket {
     account: AccountId,
     generation: u64,
-    epoch: u64,
 }
 
 struct Worker {
@@ -51,8 +50,8 @@ struct Workers {
     running: HashMap<AccountId, Worker>,
     /// Augmente à chaque arrêt : un ticket plus ancien ne démarre plus rien.
     generations: HashMap<AccountId, u64>,
-    /// Augmente à l'arrêt de tous les comptes (fermeture de l'appli).
-    epoch: u64,
+    /// Tout est arrêté (fermeture de l'appli) : plus rien ne démarre.
+    closed: bool,
 }
 
 impl Workers {
@@ -61,7 +60,7 @@ impl Workers {
     }
 
     fn is_current(&self, ticket: &Ticket) -> bool {
-        self.epoch == ticket.epoch && self.generation(ticket.account) == ticket.generation
+        !self.closed && self.generation(ticket.account) == ticket.generation
     }
 }
 
@@ -98,7 +97,6 @@ impl SyncEngine {
         Ticket {
             account,
             generation: workers.generation(account),
-            epoch: workers.epoch,
         }
     }
 
@@ -118,6 +116,9 @@ impl SyncEngine {
     }
 
     fn spawn(&self, workers: &mut Workers, account: Account, provider: Arc<dyn MailProvider>) {
+        if workers.closed {
+            return;
+        }
         let id = account.id;
         let interval = if provider.capabilities().push {
             PUSH_FALLBACK_INTERVAL
@@ -161,9 +162,10 @@ impl SyncEngine {
         }
     }
 
+    /// Arrête tout, définitivement : à la fermeture de l'appli.
     pub fn stop_all(&self) {
         let mut workers = self.workers();
-        workers.epoch += 1;
+        workers.closed = true;
         for (_, worker) in workers.running.drain() {
             worker.task.abort();
         }
@@ -687,7 +689,13 @@ mod tests {
         engine.stop_all();
         let provider = Arc::new(FakeServer::new(&[]));
         assert!(!engine.is_current(&ticket));
-        assert!(!engine.start_prepared(ticket, account.clone(), provider));
+        assert!(!engine.start_prepared(ticket, account.clone(), provider.clone()));
+        assert!(!engine.is_running(account.id));
+
+        // Ni un démarrage préparé après l'arrêt, ni un démarrage direct.
+        let late = engine.prepare(account.id);
+        assert!(!engine.start_prepared(late, account.clone(), provider.clone()));
+        engine.start(account.clone(), provider);
         assert!(!engine.is_running(account.id));
     }
 

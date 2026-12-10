@@ -63,7 +63,8 @@ impl Store {
     }
 
     /// Supprime tous les comptes d'un type (et, en cascade, leurs dossiers et messages).
-    pub async fn delete_accounts_of_kind(&self, kind: AccountKind) -> Result<u64> {
+    /// Renvoie les comptes supprimés.
+    pub async fn delete_accounts_of_kind(&self, kind: AccountKind) -> Result<Vec<AccountId>> {
         let mut tx = self.write_tx().await?;
         let groups: Vec<GroupId> = sqlx::query_scalar(
             "SELECT DISTINCT group_id FROM accounts WHERE kind = ?1 AND group_id IS NOT NULL",
@@ -78,9 +79,9 @@ impl Store {
         .bind(kind.as_str())
         .execute(&mut **tx)
         .await?;
-        let done = sqlx::query("DELETE FROM accounts WHERE kind = ?1")
+        let deleted: Vec<AccountId> = sqlx::query_scalar("DELETE FROM accounts WHERE kind = ?1 RETURNING id")
             .bind(kind.as_str())
-            .execute(&mut **tx)
+            .fetch_all(&mut **tx)
             .await?;
         // Les groupes que cette suppression a vidés disparaissent aussi.
         for group in groups {
@@ -93,7 +94,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(done.rows_affected())
+        Ok(deleted)
     }
 
     /// Configuration propre au fournisseur (serveurs…), en JSON. Hors de [`Account`] : le front n'en a pas besoin.

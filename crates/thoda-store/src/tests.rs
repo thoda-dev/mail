@@ -276,7 +276,10 @@ async fn deleting_demo_accounts_keeps_other_groups() {
         .unwrap();
     store.set_account_group(demo, Some(demo_group)).await.unwrap();
 
-    assert_eq!(store.delete_accounts_of_kind(AccountKind::Demo).await.unwrap(), 1);
+    assert_eq!(
+        store.delete_accounts_of_kind(AccountKind::Demo).await.unwrap(),
+        vec![demo]
+    );
     let groups: Vec<_> = store.groups().await.unwrap().into_iter().map(|g| g.id).collect();
     assert_eq!(groups, vec![mine]);
     assert_eq!(store.accounts().await.unwrap().len(), 1);

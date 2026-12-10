@@ -98,6 +98,8 @@ export const useMailStore = defineStore('mail', () => {
     const version = selectionVersion
     await queued(async () => {
       await remove()
+      // Tout de suite : après la prochaine attente, l'identifiant peut déjà désigner un nouveau compte.
+      forgetSyncState(removed)
       const stored = await commands.getPrefs()
       // Vérifié après la relecture : l'utilisateur a pu changer sa sélection pendant les deux attentes.
       if (version === selectionVersion) {
@@ -151,13 +153,11 @@ export const useMailStore = defineStore('mail', () => {
   async function removeAccount(id: number) {
     // La relecture déclenchée par accountsChanged a pu partir avec l'ancienne sélection : afterRemoval relit après.
     await afterRemoval([id], () => commands.removeAccount(id))
-    forgetSyncState([id])
   }
 
   async function clearDemo() {
     const demo = accounts.value.filter(a => a.kind === 'demo').map(a => a.id)
     await afterRemoval(demo, () => commands.clearDemo())
-    forgetSyncState(demo)
   }
 
   const unlisteners: UnlistenFn[] = []
