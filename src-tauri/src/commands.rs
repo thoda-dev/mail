@@ -72,6 +72,7 @@ pub async fn load_demo(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
 
 /// Aussi appelé au lancement quand `THODA_DEMO=1` (captures d'écran, présentation).
 pub async fn install_demo(app: &AppHandle, state: &AppState) -> CmdResult<()> {
+    let _ids = state.account_ids.lock().await;
     let store = &state.store;
     let existing = store.groups().await.map_err(err)?;
     let mut group_ids = Vec::new();
@@ -111,16 +112,18 @@ pub async fn install_demo(app: &AppHandle, state: &AppState) -> CmdResult<()> {
 /// Retire les comptes de démonstration et tout leur cache.
 #[tauri::command]
 pub async fn clear_demo(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    for account in state.store.accounts().await.map_err(err)? {
-        if account.kind == AccountKind::Demo {
-            state.engine.stop(account.id);
-        }
-    }
-    state
+    // Aucun compte ne peut être créé avant la fin : sinon il pourrait reprendre un identifiant supprimé, puis être arrêté ci-dessous.
+    let _ids = state.account_ids.lock().await;
+    let deleted = state
         .store
         .delete_accounts_of_kind(AccountKind::Demo)
         .await
         .map_err(err)?;
+    for id in deleted {
+        state.engine.stop(id);
+        // SQLite peut réattribuer cet identifiant à un prochain compte.
+        state.sink.states.forget(id);
+    }
     let mut prefs = Prefs::load(&state.store).await;
     if prefs.accounts.is_some() {
         prefs.accounts = None;

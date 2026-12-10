@@ -22,6 +22,8 @@ const backend = vi.hoisted(() => ({
   removalGate: null as Promise<void> | null,
   /** Retient la lecture des préférences jusqu'à sa résolution. */
   prefsGate: null as Promise<void> | null,
+  /** Appelé à chaque lecture des préférences. */
+  onGetPrefs: null as null | (() => void),
   /** Sauvegardes des préférences en cours : chacune attend qu'on la termine. */
   saves: [] as { prefs: { filter: string, mode: string }, done: () => void }[],
 }))
@@ -35,7 +37,7 @@ vi.mock('~/bindings', () => {
   })
   return {
     commands: {
-      getPrefs: async () => (await backend.prefsGate, { accounts: backend.prefsAccounts, filter: 'all', mode: 'threads', drawerWidth: 560, drawerPinned: false, updateChannel: 'stable' }),
+      getPrefs: async () => (await backend.prefsGate, backend.onGetPrefs?.(), { accounts: backend.prefsAccounts, filter: 'all', mode: 'threads', drawerWidth: 560, drawerPinned: false, updateChannel: 'stable' }),
       setPrefs: (prefs: { filter: string, mode: string, accounts: number[] | null }) =>
         new Promise<null>(resolve => backend.saves.push({
           prefs: { ...prefs },
@@ -52,6 +54,7 @@ vi.mock('~/bindings', () => {
         backend.beforeSyncStates?.()
         return { ...backend.syncStates }
       },
+      clearDemo: async () => null,
       removeAccount: async (id: number) => {
         await backend.removalGate
         // Le backend retire le compte de la sélection, et revient à « tous » s'il était le seul coché.
@@ -100,6 +103,7 @@ describe('useMailStore.init', () => {
     backend.prefsAccounts = null
     backend.removalGate = null
     backend.prefsGate = null
+    backend.onGetPrefs = null
   })
 
   it('ne perd pas les messages synchronisés pendant la lecture initiale', async () => {
@@ -295,5 +299,42 @@ describe('useMailStore.init', () => {
     expect(mail.prefs.accounts).toEqual([1, 3])
     expect(mail.prefs.filter).toBe('unread')
     expect(backend.saves.at(-1)?.prefs).toEqual(expect.objectContaining({ accounts: [1, 3], filter: 'unread' }))
+  })
+
+  it('oublie l’état de synchro des comptes retirés', async () => {
+    backend.accounts = [{ id: 1, kind: 'demo' }, { id: 2, kind: 'imap' }] as { id: number }[]
+    const mail = useMailStore()
+    await mail.init()
+    const status = (payload: { accountId: number, syncing: boolean, error: string | null }) =>
+      backend.listeners.get('syncStatus')?.({ payload })
+    status({ accountId: 1, syncing: false, error: 'hors ligne' })
+    status({ accountId: 1, syncing: true, error: null })
+    status({ accountId: 2, syncing: false, error: null })
+    status({ accountId: 2, syncing: true, error: null })
+
+    // Un identifiant libéré peut être réattribué à un prochain compte : rien ne doit lui rester.
+    await mail.clearDemo()
+    expect(mail.syncing.has(1)).toBe(false)
+    expect(mail.syncErrors[1]).toBeUndefined()
+    expect(mail.lastSynced[1]).toBeUndefined()
+
+    await mail.removeAccount(2)
+    expect(mail.syncing.has(2)).toBe(false)
+    expect(mail.lastSynced[2]).toBeUndefined()
+  })
+
+  it('garde l’état d’un nouveau compte qui reprend l’identifiant d’un compte retiré', async () => {
+    backend.accounts = [{ id: 2 }]
+    const mail = useMailStore()
+    await mail.init()
+    const status = (payload: { accountId: number, syncing: boolean, error: string | null }) =>
+      backend.listeners.get('syncStatus')?.({ payload })
+    status({ accountId: 2, syncing: false, error: 'hors ligne' })
+
+    // Retrait terminé côté backend ; pendant la relecture qui suit, un nouveau compte n° 2 termine sa première passe.
+    backend.onGetPrefs = () => status({ accountId: 2, syncing: false, error: null })
+    await mail.removeAccount(2)
+    expect(mail.lastSynced[2]).toBeDefined()
+    expect(mail.syncErrors[2]).toBeUndefined()
   })
 })

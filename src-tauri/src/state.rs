@@ -20,6 +20,8 @@ pub struct AppState {
     pub engine: Arc<SyncEngine>,
     pub sink: Arc<TauriSink>,
     pub account_locks: crate::accounts::AccountLocks,
+    /// Création et retrait de comptes, un à la fois : un identifiant libéré n'est réattribué qu'une fois sa synchro arrêtée et son état oublié.
+    pub account_ids: tokio::sync::Mutex<()>,
 }
 
 impl AppState {

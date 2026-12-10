@@ -50,6 +50,18 @@ struct Workers {
     running: HashMap<AccountId, Worker>,
     /// Augmente à chaque arrêt : un ticket plus ancien ne démarre plus rien.
     generations: HashMap<AccountId, u64>,
+    /// Tout est arrêté (fermeture de l'appli) : plus rien ne démarre.
+    closed: bool,
+}
+
+impl Workers {
+    fn generation(&self, account: AccountId) -> u64 {
+        self.generations.get(&account).copied().unwrap_or_default()
+    }
+
+    fn is_current(&self, ticket: &Ticket) -> bool {
+        !self.closed && self.generation(ticket.account) == ticket.generation
+    }
 }
 
 pub struct SyncEngine {
@@ -81,34 +93,22 @@ impl SyncEngine {
 
     /// À appeler avant une préparation asynchrone, puis [`SyncEngine::start_prepared`].
     pub fn prepare(&self, account: AccountId) -> Ticket {
-        let generation = self
-            .workers()
-            .generations
-            .get(&account)
-            .copied()
-            .unwrap_or_default();
-        Ticket { account, generation }
+        let workers = self.workers();
+        Ticket {
+            account,
+            generation: workers.generation(account),
+        }
     }
 
     /// Le compte n'a pas été arrêté depuis [`SyncEngine::prepare`].
     pub fn is_current(&self, ticket: &Ticket) -> bool {
-        self.workers()
-            .generations
-            .get(&ticket.account)
-            .copied()
-            .unwrap_or_default()
-            == ticket.generation
+        self.workers().is_current(ticket)
     }
 
     /// Démarre si le compte n'a pas été arrêté depuis [`SyncEngine::prepare`]. Renvoie `false` sinon.
     pub fn start_prepared(&self, ticket: Ticket, account: Account, provider: Arc<dyn MailProvider>) -> bool {
         let mut workers = self.workers();
-        let current = workers
-            .generations
-            .get(&ticket.account)
-            .copied()
-            .unwrap_or_default();
-        if current != ticket.generation || account.id != ticket.account {
+        if !workers.is_current(&ticket) || account.id != ticket.account {
             return false;
         }
         self.spawn(&mut workers, account, provider);
@@ -116,6 +116,9 @@ impl SyncEngine {
     }
 
     fn spawn(&self, workers: &mut Workers, account: Account, provider: Arc<dyn MailProvider>) {
+        if workers.closed {
+            return;
+        }
         let id = account.id;
         let interval = if provider.capabilities().push {
             PUSH_FALLBACK_INTERVAL
@@ -159,8 +162,10 @@ impl SyncEngine {
         }
     }
 
+    /// Arrête tout, définitivement : à la fermeture de l'appli.
     pub fn stop_all(&self) {
         let mut workers = self.workers();
+        workers.closed = true;
         for (_, worker) in workers.running.drain() {
             worker.task.abort();
         }
@@ -671,6 +676,27 @@ mod tests {
         let rows = store.list_rows(&ListQuery::default()).await.unwrap();
         assert_eq!(rows.len(), 3, "les trois lots sont rangés en une passe");
         assert_eq!(sink.0.lock().unwrap().len(), 3, "un événement par lot");
+    }
+
+    /// À la fermeture de l'appli, un démarrage encore en préparation (trousseau) ne doit plus lancer de tâche.
+    #[tokio::test]
+    async fn stopping_everything_cancels_starts_in_preparation() {
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let engine = SyncEngine::new(store, Arc::new(Recorder::default()), Handle::current());
+
+        let ticket = engine.prepare(account.id);
+        engine.stop_all();
+        let provider = Arc::new(FakeServer::new(&[]));
+        assert!(!engine.is_current(&ticket));
+        assert!(!engine.start_prepared(ticket, account.clone(), provider.clone()));
+        assert!(!engine.is_running(account.id));
+
+        // Ni un démarrage préparé après l'arrêt, ni un démarrage direct.
+        let late = engine.prepare(account.id);
+        assert!(!engine.start_prepared(late, account.clone(), provider.clone()));
+        engine.start(account.clone(), provider);
+        assert!(!engine.is_running(account.id));
     }
 
     /// Un compte retiré pendant que son démarrage se prépare (lecture du trousseau) ne doit pas démarrer ensuite.
