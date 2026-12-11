@@ -5,6 +5,7 @@ const mail = useMailStore()
 const reader = useReaderStore()
 const composer = useComposerStore()
 const signaturesOpen = ref(false)
+const blockedOpen = ref(false)
 const paletteOpen = ref(false)
 const aboutOpen = ref(false)
 const addAccountOpen = ref(false)
@@ -19,21 +20,25 @@ function askRemove(account: Account_Serialize) {
 useNativeTheme()
 useUpdates()
 
-const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value)
+const overlays = useOverlay().overlays
+/** Une fenêtre ouverte (confirmations comprises) garde ses touches : Échap la ferme sans fermer la lecture. */
+const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || overlays.some(o => o.isOpen))
 
 defineShortcuts({
   meta_k: () => { paletteOpen.value = !paletteOpen.value },
-  escape: () => {
-    if (dialogOpen.value) return
-    if (composer.composingNew) composer.closeNew()
-    else if (reader.thread) void reader.close()
-  },
   c: () => {
     if (!dialogOpen.value && mail.hasAccounts) composer.openNew()
   },
   r: () => {
     if (!dialogOpen.value && reader.thread && !composer.composingNew) composer.replyRequests++
   },
+})
+
+// Hors de defineShortcuts, qui annule l'événement : un menu ou une fenêtre ouverte doit pouvoir le recevoir et se fermer seul.
+useEventListener(window, 'keydown', (event: KeyboardEvent) => {
+  if (dialogOpen.value || !escapeClosesReading(event)) return
+  if (composer.composingNew) composer.closeNew()
+  else if (reader.thread) void reader.close()
 })
 
 onMounted(async () => {
@@ -75,8 +80,10 @@ onBeforeUnmount(() => {
       @add-account="addAccountOpen = true"
       @remove-account="askRemove"
       @signatures="signaturesOpen = true"
+      @blocked="blockedOpen = true"
     />
     <SignatureDialog v-model:open="signaturesOpen" />
+    <BlockedSendersDialog v-model:open="blockedOpen" />
     <AboutDialog v-model:open="aboutOpen" />
     <AddAccountDialog v-model:open="addAccountOpen" />
     <RemoveAccountDialog

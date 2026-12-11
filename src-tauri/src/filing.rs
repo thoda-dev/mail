@@ -1,0 +1,120 @@
+//! Ranger : archiver, remettre dans la boîte de réception, signaler comme spam, bloquer un expéditeur.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use specta::Type;
+use tauri::State;
+use thoda_core::{AccountId, FolderRole, MessageId};
+
+use crate::state::AppState;
+
+type CmdResult<T> = Result<T, String>;
+
+/// Où ranger des messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum Destination {
+    Archive,
+    Inbox,
+    Junk,
+}
+
+impl Destination {
+    fn role(self) -> FolderRole {
+        match self {
+            Self::Archive => FolderRole::Archive,
+            Self::Inbox => FolderRole::Inbox,
+            Self::Junk => FolderRole::Junk,
+        }
+    }
+}
+
+/// Range des messages sur le serveur, puis dans le cache. Mes envois restent dans Envoyés.
+#[tauri::command]
+pub async fn move_messages(
+    state: State<'_, AppState>,
+    messages: Vec<MessageId>,
+    to: Destination,
+) -> CmdResult<()> {
+    let mut by_account: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
+    for id in messages {
+        let target = state.store.reply_target(id).await.map_err(|e| e.to_string())?;
+        by_account.entry(target.account_id).or_default().push(id);
+    }
+    let mut moved = 0;
+    for (account_id, ids) in by_account {
+        let account = state.store.account(account_id).await.map_err(|e| e.to_string())?;
+        let provider = state
+            .engine
+            .provider(account_id)
+            .ok_or("Ce compte n'est pas connecté : réessaie dans un instant.")?;
+        moved += thoda_sync::move_messages(
+            &state.store,
+            provider.as_ref(),
+            &account,
+            &*state.sink,
+            &ids,
+            to.role(),
+        )
+        .await
+        .map_err(|e| format!("Rangement impossible : {e}"))?;
+    }
+    if moved == 0 {
+        return Err(match to {
+            Destination::Archive => "Rien à archiver : ces messages ne sont pas dans la boîte de réception.",
+            Destination::Inbox => "Rien à remettre : ces messages ne sont pas dans les archives.",
+            Destination::Junk => {
+                "Rien à signaler : ces messages sont déjà dans le spam, ou ce sont tes envois."
+            }
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Bloque un expéditeur : ses messages partent dans le spam, dans tous les comptes, maintenant et à chaque synchro.
+#[tauri::command]
+pub async fn block_sender(state: State<'_, AppState>, address: String) -> CmdResult<()> {
+    let address = address.trim().to_lowercase();
+    if !address.contains('@') {
+        return Err("Adresse invalide.".into());
+    }
+    let accounts = state.store.accounts().await.map_err(|e| e.to_string())?;
+    if accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&address)) {
+        return Err("C'est l'adresse d'un de tes comptes.".into());
+    }
+    state
+        .store
+        .block_sender(&address)
+        .await
+        .map_err(|e| e.to_string())?;
+    for account in accounts {
+        let Some(provider) = state.engine.provider(account.id) else {
+            continue;
+        };
+        // Hors ligne, la prochaine synchro s'en chargera.
+        if let Err(e) =
+            thoda_sync::sweep_blocked(&state.store, provider.as_ref(), &account, &*state.sink).await
+        {
+            log::info!("compte {} : expéditeur bloqué rangé plus tard ({e})", account.id);
+        }
+    }
+    Ok(())
+}
+
+/// Débloque un expéditeur. Ses messages restent dans le spam.
+#[tauri::command]
+pub async fn unblock_sender(state: State<'_, AppState>, address: String) -> CmdResult<()> {
+    state
+        .store
+        .unblock_sender(&address)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Expéditeurs bloqués, par ordre alphabétique.
+#[tauri::command]
+pub async fn blocked_senders(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    state.store.blocked_senders().await.map_err(|e| e.to_string())
+}

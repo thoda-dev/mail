@@ -16,9 +16,11 @@ pub struct Listed {
 
 /// Dossiers prêts pour le moteur : vues virtuelles écartées, rôles reconnus, boîte de réception en tête.
 pub fn remote_folders(listed: &[Listed]) -> Vec<RemoteFolder> {
-    let has_special_use = listed
+    let marked: Vec<FolderRole> = listed
         .iter()
-        .any(|l| l.attributes.iter().any(|a| special_use(a).is_some()));
+        .flat_map(|l| l.attributes.iter().filter_map(|a| special_use(a)))
+        .collect();
+    let has_special_use = !marked.is_empty();
 
     // Le premier dossier d'un rôle prend le nom français et servira de destination ; les suivants gardent leur rôle (Corbeille et Spam restent cachés) et leur nom.
     let mut seen = Vec::new();
@@ -29,7 +31,11 @@ pub fn remote_folders(listed: &[Listed]) -> Vec<RemoteFolder> {
             let role = if l.name.eq_ignore_ascii_case("INBOX") {
                 Some(FolderRole::Inbox)
             } else if has_special_use {
-                l.attributes.iter().find_map(|a| special_use(a))
+                // Un rôle que le serveur ne marque nulle part (un dossier d'archives créé par l'appli…) se devine encore d'après le nom.
+                l.attributes
+                    .iter()
+                    .find_map(|a| special_use(a))
+                    .or_else(|| role_from_name(&leaf(l)).filter(|r| !marked.contains(r)))
             } else {
                 // Serveur sans SPECIAL-USE : on devine d'après le nom.
                 role_from_name(&leaf(l))
@@ -234,6 +240,28 @@ mod tests {
                 ("Inbox".into(), Some(FolderRole::Inbox)),
                 ("Envoyés".into(), Some(FolderRole::Sent)),
                 ("Sent".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_role_missing_from_special_use_is_guessed_from_the_name() {
+        // Dossier d'archives créé par l'appli sur un serveur qui ne marque que Envoyés et Spam.
+        let folders = remote_folders(&[
+            listed("INBOX", &[]),
+            listed("Sent", &["sent"]),
+            listed("Junk", &["junk"]),
+            listed("Archive", &[]),
+            listed("Spam", &[]),
+        ]);
+        assert_eq!(
+            summary(&folders),
+            vec![
+                ("Inbox".into(), Some(FolderRole::Inbox)),
+                ("Envoyés".into(), Some(FolderRole::Sent)),
+                ("Archives".into(), Some(FolderRole::Archive)),
+                ("Spam".into(), None),
+                ("Spam".into(), Some(FolderRole::Junk)),
             ]
         );
     }

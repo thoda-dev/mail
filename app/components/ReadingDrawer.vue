@@ -43,6 +43,18 @@ const width = computed(() => drawerWidth(preferred.value, available.value, listM
 const account = computed(() => mail.accounts.find(a => a.id === reader.thread?.accountId))
 const folders = computed(() => [...new Set(reader.thread?.messages.flatMap(m => m.folders) ?? [])])
 
+const filing = useFiling()
+/** Spam et blocage : moins courants qu'archiver, rangés dans un menu. */
+const threadMenu = computed(() => {
+  const thread = reader.thread
+  if (!thread) return []
+  const senders = [...new Set(thread.messages.filter(m => !m.fromMe).map(m => m.from.email))]
+  return [
+    ...(senders.length ? [{ label: 'Signaler le fil comme spam', icon: 'i-lucide-shield-alert', onSelect: () => filing.spamThread(thread) }] : []),
+    ...senders.map(address => ({ label: `Bloquer ${address}`, icon: 'i-lucide-ban', onSelect: () => filing.blockSender(address) })),
+  ]
+})
+
 const modeOptions: { value: ViewMode, label: string }[] = [
   { value: 'text', label: 'Texte seul' },
   { value: 'clean', label: 'HTML assaini' },
@@ -175,6 +187,41 @@ function onScroll() {
           >{{ folder }}</span>
         </div>
       </div>
+      <template v-if="!composing && reader.thread">
+        <UButton
+          v-if="reader.thread.archived"
+          icon="i-lucide-inbox"
+          color="neutral"
+          variant="outline"
+          size="sm"
+          aria-label="Remettre dans la boîte de réception"
+          title="Remettre dans la boîte de réception"
+          @click="filing.restoreThread(reader.thread)"
+        />
+        <UButton
+          v-else-if="reader.thread.inInbox"
+          icon="i-lucide-archive"
+          color="neutral"
+          variant="outline"
+          size="sm"
+          aria-label="Archiver le fil"
+          title="Archiver le fil"
+          @click="filing.archiveThread(reader.thread)"
+        />
+        <UDropdownMenu
+          v-if="threadMenu.length"
+          :items="threadMenu"
+          :content="{ align: 'end' }"
+        >
+          <UButton
+            icon="i-lucide-ellipsis"
+            color="neutral"
+            variant="outline"
+            size="sm"
+            aria-label="Autres actions sur le fil"
+          />
+        </UDropdownMenu>
+      </template>
       <UButton
         :icon="pinned ? 'i-lucide-pin-off' : 'i-lucide-pin'"
         color="neutral"

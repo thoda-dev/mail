@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use thoda_core::{Account, AccountId, MailProvider, MessageId, ProviderError, ThreadId, WatchHint};
+use thoda_core::{
+    Account, AccountId, FolderRole, MailProvider, MessageId, ProviderError, ThreadId, WatchHint,
+};
 use thoda_store::{Store, StoreError};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -298,6 +300,9 @@ pub async fn sync_account(
     account: &Account,
     sink: &dyn EventSink,
 ) -> Result<(), SyncError> {
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     // D'abord, pour que le serveur ait l'état de l'appli. Ce qui reste en attente est protégé de la synchro dans le cache.
     push_pending_flags(store, provider, account.id).await?;
     let folders = provider.list_folders().await?;
@@ -309,27 +314,118 @@ pub async fn sync_account(
     }
 
     for folder in folders {
-        // Changement de rôle déjà enregistré : signalé avant l'appel réseau, qui peut échouer, sinon il ne le serait jamais.
-        let (folder_id, renamed) = store.upsert_folder(account.id, &folder).await?;
-        if !renamed.is_empty() {
-            sink.mail_changed(account.id, renamed.into_iter().collect());
+        sync_folder(store, provider, account, sink, &folder).await?;
+    }
+    // Après la passe : les messages d'un expéditeur bloqué arrivés entre-temps sont connus.
+    if let Err(e) = sweep_blocked(store, provider, account, sink).await {
+        tracing::warn!(account = account.id, error = %e, "expéditeurs bloqués non rangés dans le spam");
+    }
+    // Tous les dossiers ont été lus : un déplacement d'avant cette passe a trouvé sa place, ou son message a disparu du serveur.
+    let transit = store.in_transit(account.id).await?;
+    let touched = store.reattach_moved(account.id, &transit, None).await?;
+    if !touched.is_empty() {
+        sink.mail_changed(account.id, touched.into_iter().collect());
+    }
+    store.end_transit(account.id, started).await?;
+    store.gc_orphans(account).await?;
+    Ok(())
+}
+
+async fn sync_folder(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: &Account,
+    sink: &dyn EventSink,
+    folder: &thoda_core::RemoteFolder,
+) -> Result<thoda_core::FolderId, SyncError> {
+    // Changement de rôle déjà enregistré : signalé avant l'appel réseau, qui peut échouer, sinon il ne le serait jamais.
+    let (folder_id, renamed) = store.upsert_folder(account.id, folder).await?;
+    if !renamed.is_empty() {
+        sink.mail_changed(account.id, renamed.into_iter().collect());
+    }
+    // Un lot à la fois, signalé dès qu'il est rangé. Après un échec, la passe suivante reprend au dernier lot rangé.
+    loop {
+        let turn = store.flags_turn(account.id).await;
+        let cursor = store.folder_cursor(folder_id).await?;
+        let delta = provider.sync_folder(folder, &cursor).await?;
+        let touched = store.apply_delta(account, folder_id, &delta).await?;
+        drop(turn);
+        if !touched.is_empty() {
+            sink.mail_changed(account.id, touched.into_iter().collect());
         }
-        // Un lot à la fois, signalé dès qu'il est rangé. Après un échec, la passe suivante reprend au dernier lot rangé.
-        loop {
-            let turn = store.flags_turn(account.id).await;
-            let cursor = store.folder_cursor(folder_id).await?;
-            let delta = provider.sync_folder(&folder, &cursor).await?;
-            let touched = store.apply_delta(account, folder_id, &delta).await?;
-            drop(turn);
+        if !delta.has_more {
+            return Ok(folder_id);
+        }
+    }
+}
+
+/// Déplace des messages vers les archives, la boîte de réception ou le spam : sur le serveur, puis dans le cache. Mes envois restent dans Envoyés. Renvoie le nombre d'emplacements déplacés.
+pub async fn move_messages(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: &Account,
+    sink: &dyn EventSink,
+    messages: &[MessageId],
+    target: FolderRole,
+) -> Result<usize, SyncError> {
+    let batches = store.move_sources(messages, target).await?;
+    let count = batches.iter().map(|b| b.remote_ids.len()).sum();
+    move_batches(store, provider, account, sink, batches, target).await?;
+    Ok(count)
+}
+
+/// Range dans le spam les messages des expéditeurs bloqués.
+pub async fn sweep_blocked(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: &Account,
+    sink: &dyn EventSink,
+) -> Result<(), SyncError> {
+    let batches = store.blocked_sources(account.id).await?;
+    move_batches(store, provider, account, sink, batches, FolderRole::Junk).await
+}
+
+async fn move_batches(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: &Account,
+    sink: &dyn EventSink,
+    batches: Vec<thoda_store::MoveBatch>,
+    target: FolderRole,
+) -> Result<(), SyncError> {
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let mut destination = None;
+    let mut moved = Vec::new();
+    for batch in batches {
+        // Sous le tour des marquages : un delta relevé avant le déplacement ne remet pas le message dans son ancien dossier.
+        let _turn = store.flags_turn(account.id).await;
+        // Sans emplacement jusqu'à la lecture du dossier d'arrivée, qui peut échouer : le cache est gardé jusque-là.
+        store.mark_in_transit(&batch.messages).await?;
+        moved.extend_from_slice(&batch.messages);
+        let to = provider
+            .move_to(&batch.folder, &batch.remote_ids, target, batch.validity)
+            .await?;
+        // Copié depuis « Tous les messages » (Gmail), le message y reste.
+        if batch.folder.role != Some(FolderRole::All) {
+            let touched = store.remove_locations(batch.folder_id, &batch.remote_ids).await?;
             if !touched.is_empty() {
                 sink.mail_changed(account.id, touched.into_iter().collect());
             }
-            if !delta.has_more {
-                break;
-            }
+        }
+        destination = Some(to);
+    }
+    // Le dossier d'arrivée est relu aussitôt : le message y retrouve sa place, et son cache, sans attendre la passe suivante.
+    if let Some(folder) = destination {
+        let folder_id = sync_folder(store, provider, account, sink, &folder).await?;
+        // Sans `Message-ID`, le message relu à l'arrivée passe pour un autre : il est rattaché à l'original.
+        let touched = store.reattach_moved(account.id, &moved, Some(folder_id)).await?;
+        if !touched.is_empty() {
+            sink.mail_changed(account.id, touched.into_iter().collect());
         }
     }
-    store.gc_orphans(account).await?;
+    store.arrived(&moved).await?;
     Ok(())
 }
 
@@ -399,6 +495,276 @@ mod tests {
         assert_eq!(store.list_rows(&ListQuery::default()).await.unwrap().len(), 2);
     }
 
+    async fn demo_account(store: &Store) -> (Account, DemoProvider) {
+        let demo = &ACCOUNTS[0];
+        let id = store
+            .create_account(&NewAccount {
+                kind: AccountKind::Demo,
+                label: demo.label.into(),
+                email: demo.email.into(),
+                display_name: Some("Thomas".into()),
+                color: demo.color.into(),
+                config_json: "{}".into(),
+            })
+            .await
+            .unwrap();
+        (
+            store.account(id).await.unwrap(),
+            DemoProvider::new(demo.key).unwrap(),
+        )
+    }
+
+    fn listed(filter: thoda_store::ListFilter) -> ListQuery {
+        ListQuery {
+            mode: ListMode::Threads,
+            filter,
+            ..Default::default()
+        }
+    }
+
+    /// Archiver sort le fil de la liste sans perdre le cache ; le remettre dans la boîte de réception l'y ramène.
+    #[tokio::test]
+    async fn an_archived_thread_comes_back_to_the_inbox() {
+        use thoda_store::ListFilter;
+        let store = Store::open_in_memory().await.unwrap();
+        let (account, provider) = demo_account(&store).await;
+        let sink = Recorder::default();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let thread = store.list_rows(&listed(ListFilter::All)).await.unwrap()[0].thread_id;
+        let messages: Vec<MessageId> = store
+            .thread(thread)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .collect();
+
+        sink.0.lock().unwrap().clear();
+        move_messages(&store, &provider, &account, &sink, &messages, FolderRole::Archive)
+            .await
+            .unwrap();
+        assert!(!sink.0.lock().unwrap().is_empty(), "le front est prévenu");
+        let shown = |rows: Vec<thoda_store::ListRow>| rows.iter().any(|r| r.thread_id == thread);
+        assert!(!shown(store.list_rows(&listed(ListFilter::All)).await.unwrap()));
+        assert!(shown(
+            store.list_rows(&listed(ListFilter::Archived)).await.unwrap()
+        ));
+        let kept: Vec<MessageId> = store
+            .thread(thread)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(kept, messages, "les messages gardent leur cache");
+
+        // Une passe complète ne défait rien.
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        assert!(shown(
+            store.list_rows(&listed(ListFilter::Archived)).await.unwrap()
+        ));
+
+        move_messages(&store, &provider, &account, &sink, &messages, FolderRole::Inbox)
+            .await
+            .unwrap();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        assert!(shown(store.list_rows(&listed(ListFilter::All)).await.unwrap()));
+        assert!(!shown(
+            store.list_rows(&listed(ListFilter::Archived)).await.unwrap()
+        ));
+    }
+
+    /// Démo dont la lecture des archives peut échouer.
+    struct FlakyArchive {
+        demo: DemoProvider,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MailProvider for FlakyArchive {
+        fn capabilities(&self) -> thoda_core::Capabilities {
+            self.demo.capabilities()
+        }
+        async fn list_folders(&self) -> Result<Vec<thoda_core::RemoteFolder>, ProviderError> {
+            self.demo.list_folders().await
+        }
+        async fn sync_folder(
+            &self,
+            folder: &thoda_core::RemoteFolder,
+            cursor: &thoda_core::SyncCursor,
+        ) -> Result<thoda_core::FolderDelta, ProviderError> {
+            if folder.role == Some(FolderRole::Archive)
+                && self.failing.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(ProviderError::Network("coupure".into()));
+            }
+            self.demo.sync_folder(folder, cursor).await
+        }
+        async fn fetch_raw(
+            &self,
+            folder: &thoda_core::RemoteFolder,
+            remote_id: &str,
+            validity: Option<i64>,
+        ) -> Result<Vec<u8>, ProviderError> {
+            self.demo.fetch_raw(folder, remote_id, validity).await
+        }
+        async fn set_flags(
+            &self,
+            folder: &thoda_core::RemoteFolder,
+            remote_ids: &[String],
+            change: thoda_core::FlagChange,
+            validity: Option<i64>,
+        ) -> Result<(), ProviderError> {
+            self.demo.set_flags(folder, remote_ids, change, validity).await
+        }
+        async fn move_to(
+            &self,
+            folder: &thoda_core::RemoteFolder,
+            remote_ids: &[String],
+            target: FolderRole,
+            validity: Option<i64>,
+        ) -> Result<thoda_core::RemoteFolder, ProviderError> {
+            self.demo.move_to(folder, remote_ids, target, validity).await
+        }
+        async fn send(
+            &self,
+            message: &thoda_core::OutgoingMessage,
+        ) -> Result<thoda_core::SendReport, ProviderError> {
+            self.demo.send(message).await
+        }
+        fn watch(&self) -> futures::stream::BoxStream<'static, thoda_core::WatchHint> {
+            self.demo.watch()
+        }
+    }
+
+    /// Déplacé sur le serveur, mais le dossier d'arrivée n'a pas pu être lu : le message garde son cache jusqu'à ce qu'il le soit.
+    #[tokio::test]
+    async fn a_move_that_could_not_be_read_back_keeps_the_cache() {
+        use thoda_store::ListFilter;
+        let store = Store::open_in_memory().await.unwrap();
+        let (account, demo) = demo_account(&store).await;
+        let provider = FlakyArchive {
+            demo,
+            failing: std::sync::atomic::AtomicBool::new(true),
+        };
+        let sink = Recorder::default();
+        // Première passe : les archives, vides, échouent ; le reste est rangé.
+        let _ = sync_account(&store, &provider, &account, &sink).await;
+        provider.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let thread = store.list_rows(&listed(ListFilter::All)).await.unwrap()[0].thread_id;
+        let received: Vec<MessageId> = store
+            .thread(thread)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| !m.from_me)
+            .map(|m| m.id)
+            .collect();
+
+        provider.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            move_messages(&store, &provider, &account, &sink, &received, FolderRole::Archive)
+                .await
+                .is_err()
+        );
+        store.gc_orphans(&account).await.unwrap();
+        for id in &received {
+            assert!(store.message_thread(*id).await.unwrap().is_some(), "cache gardé");
+        }
+
+        provider.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let archived = store.list_rows(&listed(ListFilter::Archived)).await.unwrap();
+        assert!(archived.iter().any(|r| r.thread_id == thread));
+        let kept: Vec<MessageId> = store
+            .thread(thread)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| !m.from_me)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(kept, received, "mêmes messages, même cache");
+    }
+
+    /// Rien à déplacer (mon envoi seul n'est pas dans la boîte de réception) : le rangement le dit, au lieu de passer pour fait.
+    #[tokio::test]
+    async fn a_move_with_nothing_to_move_says_so() {
+        use thoda_store::ListFilter;
+        let store = Store::open_in_memory().await.unwrap();
+        let (account, provider) = demo_account(&store).await;
+        let sink = Recorder::default();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let thread = store.list_rows(&listed(ListFilter::All)).await.unwrap()[0].thread_id;
+        let view = store.thread(thread).await.unwrap();
+        let mine: Vec<MessageId> = view.messages.iter().filter(|m| m.from_me).map(|m| m.id).collect();
+        let all: Vec<MessageId> = view.messages.iter().map(|m| m.id).collect();
+        assert_eq!(
+            move_messages(&store, &provider, &account, &sink, &mine, FolderRole::Archive)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            move_messages(&store, &provider, &account, &sink, &all, FolderRole::Archive)
+                .await
+                .unwrap()
+                > 0
+        );
+    }
+
+    /// Un expéditeur bloqué part dans le spam, maintenant et à chaque passe.
+    #[tokio::test]
+    async fn a_blocked_sender_goes_to_spam() {
+        use thoda_store::ListFilter;
+        let store = Store::open_in_memory().await.unwrap();
+        let (account, provider) = demo_account(&store).await;
+        let sink = Recorder::default();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let thread = store.list_rows(&listed(ListFilter::All)).await.unwrap()[0].thread_id;
+        let view = store.thread(thread).await.unwrap();
+        let sender = view
+            .messages
+            .iter()
+            .find(|m| !m.from_me)
+            .unwrap()
+            .from
+            .email
+            .clone();
+        let theirs: Vec<MessageId> = view
+            .messages
+            .iter()
+            .filter(|m| m.from.email == sender)
+            .map(|m| m.id)
+            .collect();
+        let mine = view.messages.iter().filter(|m| m.from_me).count() as i64;
+
+        store.block_sender(&sender).await.unwrap();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        assert!(
+            store
+                .move_sources(&theirs, FolderRole::Junk)
+                .await
+                .unwrap()
+                .is_empty(),
+            "plus rien hors du spam"
+        );
+        let row = store
+            .list_rows(&listed(ListFilter::All))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.thread_id == thread);
+        // Mes réponses restent dans Envoyés.
+        assert_eq!(row.map(|r| r.message_count), Some(mine));
+        assert!(store.blocked_sources(account.id).await.unwrap().is_empty());
+    }
+
     /// Fournisseur sans dossier dont le flux de notifications se ferme aussitôt. Compte les passes.
     struct ClosedWatch {
         passes: std::sync::atomic::AtomicUsize,
@@ -447,9 +813,14 @@ mod tests {
             &self,
             _: &thoda_core::RemoteFolder,
             _: &[String],
-            _: thoda_core::FolderRole,
-        ) -> Result<(), ProviderError> {
-            Ok(())
+            target: thoda_core::FolderRole,
+            _: Option<i64>,
+        ) -> Result<thoda_core::RemoteFolder, ProviderError> {
+            Ok(thoda_core::RemoteFolder {
+                remote_name: target.as_str().into(),
+                display_name: target.as_str().into(),
+                role: Some(target),
+            })
         }
         async fn send(
             &self,
@@ -682,9 +1053,14 @@ mod tests {
             &self,
             _: &thoda_core::RemoteFolder,
             _: &[String],
-            _: thoda_core::FolderRole,
-        ) -> Result<(), ProviderError> {
-            Ok(())
+            target: thoda_core::FolderRole,
+            _: Option<i64>,
+        ) -> Result<thoda_core::RemoteFolder, ProviderError> {
+            Ok(thoda_core::RemoteFolder {
+                remote_name: target.as_str().into(),
+                display_name: target.as_str().into(),
+                role: Some(target),
+            })
         }
         async fn send(
             &self,

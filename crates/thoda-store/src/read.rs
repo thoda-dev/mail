@@ -10,7 +10,7 @@ pub use thoda_html::quote::QuoteKind;
 
 use crate::ingest::refresh_threads;
 use crate::list::folders_of;
-use crate::{Result, Store, StoreError, visible_message};
+use crate::{Result, Store, StoreError, archived_message, archived_thread, visible_message};
 
 /// Une conversation ouverte dans le drawer.
 #[derive(Debug, Clone, Serialize, Type)]
@@ -19,6 +19,10 @@ pub struct ThreadView {
     pub id: ThreadId,
     pub account_id: AccountId,
     pub subject: String,
+    /// Plus rien dans la boîte de réception : le fil est dans les archives.
+    pub archived: bool,
+    /// Un de ses messages est dans la boîte de réception : il y a quelque chose à archiver.
+    pub in_inbox: bool,
     /// Du plus ancien au plus récent.
     pub messages: Vec<MessageSummary>,
 }
@@ -42,6 +46,9 @@ pub struct MessageSummary {
     pub folders: Vec<String>,
     /// Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux.
     pub quote_in_thread: Option<u32>,
+    /// Hors de la boîte de réception, rangé dans les archives.
+    pub archived: bool,
+    pub in_inbox: bool,
 }
 
 /// Marquage à envoyer au serveur pour des emplacements d'un même dossier.
@@ -120,15 +127,25 @@ pub struct StoredQuote {
 
 impl Store {
     pub async fn thread(&self, id: ThreadId) -> Result<ThreadView> {
-        let thread = sqlx::query("SELECT account_id, subject FROM threads WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound("fil"))?;
+        let thread = sqlx::query(concat!(
+            "SELECT t.account_id, t.subject, ",
+            archived_thread!(),
+            " AS archived,
+             EXISTS (SELECT 1 FROM messages im JOIN message_locations il ON il.message_id = im.id JOIN folders inf ON inf.id = il.folder_id
+                     WHERE im.thread_id = t.id AND inf.role = 'inbox') AS in_inbox
+             FROM threads t WHERE t.id = ?1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound("fil"))?;
         let rows = sqlx::query(concat!(
             "SELECT m.id, m.message_id_hdr, m.from_name, m.from_addr, m.to_json, m.cc_json, m.date, m.is_unread, m.is_from_me,
                  m.has_attachments, m.snippet,
                  CASE WHEN b.quoted_text IS NULL THEN NULL ELSE COALESCE(b.quote_in_thread, 0) END AS quote_in_thread, ",
+            archived_message!(),
+            " AS archived,
+                 EXISTS (SELECT 1 FROM message_locations il JOIN folders inf ON inf.id = il.folder_id WHERE il.message_id = m.id AND inf.role = 'inbox') AS in_inbox, ",
             folders_of!("fm.id = m.id"),
             " AS folders_json FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
              WHERE m.thread_id = ?1 AND ",
@@ -161,6 +178,8 @@ impl Store {
                         .transpose()?
                         .unwrap_or_default(),
                     quote_in_thread: r.get::<Option<i64>, _>("quote_in_thread").map(|n| n as u32),
+                    archived: r.get("archived"),
+                    in_inbox: r.get("in_inbox"),
                 })
             })
             .collect::<Result<_>>()?;
@@ -168,6 +187,8 @@ impl Store {
             id,
             account_id: thread.get("account_id"),
             subject: thread.get("subject"),
+            archived: thread.get("archived"),
+            in_inbox: thread.get("in_inbox"),
             messages,
         })
     }
@@ -337,7 +358,7 @@ impl Store {
     }
 }
 
-fn remote_folder(r: &sqlx::sqlite::SqliteRow) -> RemoteFolder {
+pub(crate) fn remote_folder(r: &sqlx::sqlite::SqliteRow) -> RemoteFolder {
     RemoteFolder {
         remote_name: r.get("remote_name"),
         display_name: r.get("display_name"),

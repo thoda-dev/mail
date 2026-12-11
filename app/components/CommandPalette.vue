@@ -3,10 +3,12 @@ import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
-const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [] }>()
+const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [], blocked: [] }>()
 
 const mail = useMailStore()
 const composer = useComposerStore()
+const reader = useReaderStore()
+const filing = useFiling()
 const colorMode = useColorMode()
 const updates = useUpdates()
 
@@ -17,6 +19,24 @@ function run(action: () => unknown) {
   }
 }
 
+/** Actions sur le fil ouvert dans le drawer. */
+const threadItems = computed<CommandPaletteItem[]>(() => {
+  const thread = reader.thread
+  if (!thread) return []
+  const senders = [...new Set(thread.messages.filter(m => !m.fromMe).map(m => m.from.email))]
+  // Hors de la boîte de réception et des archives (mes envois seuls, un dossier personnel), il n'y a rien à archiver.
+  const archiving = thread.archived
+    ? [{ label: 'Remettre le fil dans la boîte de réception', icon: 'i-lucide-inbox', onSelect: run(() => filing.restoreThread(thread)) }]
+    : thread.inInbox
+      ? [{ label: 'Archiver le fil', icon: 'i-lucide-archive', onSelect: run(() => filing.archiveThread(thread)) }]
+      : []
+  return [
+    ...archiving,
+    ...(senders.length ? [{ label: 'Signaler le fil comme spam', icon: 'i-lucide-shield-alert', onSelect: run(() => filing.spamThread(thread)) }] : []),
+    ...senders.map(address => ({ label: `Bloquer ${address}`, icon: 'i-lucide-ban', onSelect: run(() => filing.blockSender(address)) })),
+  ]
+})
+
 // La recherche de mails (FTS5, opérateurs de:, dans:, compte:) arrive au jalon 5.
 const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
   {
@@ -25,12 +45,18 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
     items: mail.hasAccounts ? [{ label: 'Nouveau message', icon: 'i-lucide-square-pen', kbds: ['C'], onSelect: run(composer.openNew) }] : [],
   },
   {
+    id: 'thread',
+    label: 'Fil ouvert',
+    items: threadItems.value,
+  },
+  {
     id: 'accounts',
     label: 'Comptes',
     items: [
       ...(mail.hasAccounts ? [{ label: 'Synchroniser maintenant', icon: 'i-lucide-refresh-cw', onSelect: run(() => mail.syncNow()) }] : []),
       { label: 'Ajouter un compte', icon: 'i-lucide-user-plus', onSelect: run(() => emit('addAccount')) },
       ...(mail.hasAccounts ? [{ label: 'Signatures des comptes', icon: 'i-lucide-signature', onSelect: run(() => emit('signatures')) }] : []),
+      ...(mail.hasAccounts ? [{ label: 'Expéditeurs bloqués', icon: 'i-lucide-ban', onSelect: run(() => emit('blocked')) }] : []),
       ...mail.accounts
         .filter(account => account.kind !== 'demo')
         .map(account => ({

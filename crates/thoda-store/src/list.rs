@@ -8,7 +8,7 @@ use sqlx::Row;
 use thoda_core::{AccountId, MessageId, ThreadId};
 
 use crate::ingest::sender_label;
-use crate::{Result, Store, visible_message};
+use crate::{Result, Store, archived_message, archived_thread, visible_message};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +28,8 @@ pub enum ListFilter {
     Unread,
     /// Ce que j'ai écrit : les fils où j'ai répondu, ou mes seuls messages en mode Lignes.
     Sent,
+    /// Ce qui a quitté la boîte de réception pour les archives. Les autres filtres ne le montrent pas.
+    Archived,
 }
 
 impl ListFilter {
@@ -36,6 +38,7 @@ impl ListFilter {
             Self::All => "all",
             Self::Unread => "unread",
             Self::Sent => "sent",
+            Self::Archived => "archived",
         }
     }
 }
@@ -119,10 +122,13 @@ impl Store {
              FROM threads t JOIN accounts a ON a.id = t.account_id
              WHERE t.message_count > 0
                AND (?1 IS NULL OR t.account_id IN (SELECT value FROM json_each(?1)))
-               AND (?2 = 'all' OR (?2 = 'unread' AND (t.unread_count > 0 OR t.id = ?3))
+               AND (?2 IN ('all', 'archived') OR (?2 = 'unread' AND (t.unread_count > 0 OR t.id = ?3))
                     OR (?2 = 'sent' AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 1 AND ",
             visible_message!(),
             ")))
+               AND (?2 = 'archived') = ",
+            archived_thread!(),
+            "
              ORDER BY t.last_date DESC, t.id DESC
              LIMIT ?4"
         );
@@ -166,7 +172,10 @@ impl Store {
             visible_message!(),
             "
                AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
-               AND (?2 = 'all' OR (?2 = 'unread' AND (m.is_unread = 1 OR m.thread_id = ?3)) OR (?2 = 'sent' AND m.is_from_me = 1))
+               AND (?2 IN ('all', 'archived') OR (?2 = 'unread' AND (m.is_unread = 1 OR m.thread_id = ?3)) OR (?2 = 'sent' AND m.is_from_me = 1))
+               AND (?2 = 'archived') = ",
+            archived_message!(),
+            "
              ORDER BY m.date DESC, m.id DESC
              LIMIT ?4"
         );
@@ -203,10 +212,11 @@ impl Store {
     /// Nombre de fils non lus dans les comptes donnés (None : tous).
     pub async fn unread_thread_count(&self, accounts: Option<&[AccountId]>) -> Result<i64> {
         let accounts = accounts.map(serde_json::to_string).transpose()?;
-        let n = sqlx::query_scalar(
+        let n = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM threads t WHERE t.message_count > 0 AND t.unread_count > 0
-             AND (?1 IS NULL OR t.account_id IN (SELECT value FROM json_each(?1)))",
-        )
+             AND (?1 IS NULL OR t.account_id IN (SELECT value FROM json_each(?1))) AND NOT ",
+            archived_thread!()
+        ))
         .bind(accounts)
         .fetch_one(&self.pool)
         .await?;
@@ -217,9 +227,11 @@ impl Store {
 impl Store {
     /// Fils non lus de chaque compte qui en a.
     pub async fn unread_by_account(&self) -> Result<HashMap<AccountId, i64>> {
-        Ok(sqlx::query_as(
-            "SELECT t.account_id, COUNT(*) FROM threads t WHERE t.message_count > 0 AND t.unread_count > 0 GROUP BY t.account_id",
-        )
+        Ok(sqlx::query_as(concat!(
+            "SELECT t.account_id, COUNT(*) FROM threads t WHERE t.message_count > 0 AND t.unread_count > 0 AND NOT ",
+            archived_thread!(),
+            " GROUP BY t.account_id"
+        ))
         .fetch_all(&self.pool)
         .await?
         .into_iter()

@@ -17,6 +17,7 @@ const filterOptions = computed<{ value: ListFilter, label: string }[]>(() => [
   { value: 'all', label: 'Tous' },
   { value: 'unread', label: `Non lus · ${mail.unreadCount}` },
   { value: 'sent', label: 'Envoyés' },
+  { value: 'archived', label: 'Archivés' },
 ])
 
 const modeOptions: { value: ListMode, label: string }[] = [

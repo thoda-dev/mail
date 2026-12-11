@@ -44,6 +44,10 @@ const NOOP_TIMEOUT: Duration = Duration::from_secs(10);
 struct Conn {
     session: Session,
     condstore: bool,
+    /// UID MOVE (RFC 6851) ; sinon copie, marquage et effacement.
+    can_move: bool,
+    /// UID EXPUNGE (RFC 4315) : n'efface que les messages déplacés. Sans lui ni MOVE, rien n'est déplacé.
+    uidplus: bool,
     last_used: Instant,
 }
 
@@ -100,6 +104,10 @@ impl ImapProvider {
 
     /// Gmail range lui-même une copie de chaque envoi dans ses Messages envoyés.
     fn server_saves_sent(&self) -> bool {
+        self.is_gmail()
+    }
+
+    fn is_gmail(&self) -> bool {
         let host = self.server.host.to_ascii_lowercase();
         host == "imap.gmail.com" || host == "imap.googlemail.com"
     }
@@ -171,6 +179,8 @@ impl ImapProvider {
                 *guard = Some(Conn {
                     session,
                     condstore,
+                    can_move: caps.has_str("MOVE"),
+                    uidplus: caps.has_str("UIDPLUS"),
                     last_used: Instant::now(),
                 });
             }
@@ -469,30 +479,8 @@ impl MailProvider for ImapProvider {
     }
 
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>, ProviderError> {
-        self.with_conn(async |conn| {
-            let names: Vec<_> = conn
-                .session
-                .list(Some(""), Some("*"))
-                .await
-                .map_err(command_error)?
-                .try_collect()
-                .await
-                .map_err(command_error)?;
-            let listed: Vec<Listed> = names
-                .iter()
-                .map(|n| Listed {
-                    name: n.name().to_owned(),
-                    delimiter: n.delimiter().map(str::to_owned),
-                    attributes: n.attributes().iter().map(attribute_name).collect(),
-                })
-                .collect();
-            // INBOX existe toujours : une liste sans elle est incomplète, et ses dossiers absents seraient retirés du cache.
-            if !listed.iter().any(|l| l.name.eq_ignore_ascii_case("INBOX")) {
-                return Err(ProviderError::Network("liste des dossiers incomplète".into()));
-            }
-            Ok(remote_folders(&listed))
-        })
-        .await
+        self.with_conn(async |conn| Ok(remote_folders(&list_on(conn).await?)))
+            .await
     }
 
     async fn sync_folder(
@@ -587,9 +575,45 @@ impl MailProvider for ImapProvider {
         .await
     }
 
-    async fn move_to(&self, _: &RemoteFolder, _: &[String], _: FolderRole) -> Result<(), ProviderError> {
-        // Jalon 3 (archiver, supprimer depuis la lecture).
-        Err(ProviderError::Unsupported)
+    async fn move_to(
+        &self,
+        folder: &RemoteFolder,
+        remote_ids: &[String],
+        target: FolderRole,
+        validity: Option<i64>,
+    ) -> Result<RemoteFolder, ProviderError> {
+        let uids: Vec<u32> = remote_ids.iter().filter_map(|r| r.parse().ok()).collect();
+        let gmail = self.is_gmail();
+        self.with_conn(async |conn| {
+            // Sans MOVE ni UIDPLUS, il faudrait un EXPUNGE de tout le dossier, qui effacerait aussi ce qu'un autre client a marqué supprimé.
+            if folder.role != Some(FolderRole::All) && !conn.can_move && !conn.uidplus {
+                return Err(ProviderError::Other(
+                    "ce serveur ne sait pas déplacer un message sans risquer d'en effacer d'autres".into(),
+                ));
+            }
+            let destination = destination_on(conn, target, gmail).await?;
+            if uids.is_empty() {
+                return Ok(destination);
+            }
+            let mailbox = conn
+                .session
+                .select(&folder.remote_name)
+                .await
+                .map_err(command_error)?;
+            check_validity(&mailbox, validity, folder)?;
+            let set = uid_set(&uids);
+            let to = destination.remote_name.as_str();
+            if folder.role == Some(FolderRole::All) {
+                // Retiré de « Tous les messages », un message serait supprimé chez Gmail : il y reste, et gagne seulement le dossier visé.
+                conn.session.uid_copy(&set, to).await.map_err(command_error)?;
+            } else if conn.can_move {
+                conn.session.uid_mv(&set, to).await.map_err(command_error)?;
+            } else {
+                copy_then_expunge(conn, folder, &uids, to, validity).await?;
+            }
+            Ok(destination)
+        })
+        .await
     }
 
     async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError> {
@@ -622,6 +646,280 @@ impl MailProvider for ImapProvider {
             rx.recv().await.map(|hint| (hint, rx))
         }))
     }
+}
+
+/// Déplacement sans MOVE (UIDPLUS seul) : copie, puis marquage et effacement de la source. COPY garde les drapeaux : marquée avant, la copie arriverait supprimée elle aussi. Un message déjà copié par un essai précédent, dont l'effacement avait échoué (droits…), n'est pas copié une seconde fois.
+async fn copy_then_expunge(
+    conn: &mut Conn,
+    folder: &RemoteFolder,
+    uids: &[u32],
+    to: &str,
+    validity: Option<i64>,
+) -> Result<(), ProviderError> {
+    let set = uid_set(uids);
+    let fetched: Vec<Fetch> = conn
+        .session
+        .uid_fetch(&set, "(UID FLAGS ENVELOPE)")
+        .await
+        .map_err(command_error)?
+        .try_collect()
+        .await
+        .map_err(command_error)?;
+    let present: Vec<u32> = fetched.iter().filter_map(|f| f.uid).collect();
+    let message_ids: Vec<(u32, String)> = fetched
+        .iter()
+        .filter_map(|f| {
+            let id = f.envelope()?.message_id.as_ref()?;
+            Some((f.uid?, String::from_utf8_lossy(id).trim().to_owned()))
+        })
+        .filter(|(_, id)| !id.is_empty() && !id.contains('"'))
+        .collect();
+    // Marqué supprimé par un autre client sans être effacé, le message garderait ce drapeau dans sa copie : il est d'abord rétabli.
+    let deleted_elsewhere: Vec<u32> = fetched
+        .iter()
+        .filter(|f| f.flags().any(|flag| matches!(flag, Flag::Deleted)))
+        .filter_map(|f| f.uid)
+        .collect();
+    if !deleted_elsewhere.is_empty() {
+        let restored = uid_set(&deleted_elsewhere);
+        let _ = store_flag(conn, &restored, "-FLAGS.SILENT (\\Deleted)").await;
+        if !deleted_among(conn, &restored).await?.is_empty() {
+            restore_deleted(conn, folder, validity, &[], &deleted_elsewhere).await;
+            return Err(ProviderError::Other(
+                "ces messages sont marqués supprimés et le serveur ne permet pas de les rétablir".into(),
+            ));
+        }
+    }
+    if let Err(e) = copy_missing(conn, folder, uids, &message_ids, to, validity).await {
+        restore_deleted(conn, folder, validity, &[], &deleted_elsewhere).await;
+        return Err(e);
+    }
+
+    // Un refus du serveur (droits) ne remonte pas toujours de STORE : le marquage est relu.
+    let _ = store_flag(conn, &set, "+FLAGS.SILENT (\\Deleted)").await;
+    let deleted = deleted_among(conn, &set).await?;
+    let mine: Vec<u32> = uids
+        .iter()
+        .copied()
+        .filter(|u| !deleted_elsewhere.contains(u))
+        .collect();
+    let refused =
+        || ProviderError::Other("le serveur ne permet pas d'effacer ces messages de leur dossier".into());
+    if present.iter().any(|u| !deleted.contains(u)) {
+        // Marqués en partie : la source reste telle quelle, la copie faite sera retrouvée au prochain essai.
+        restore_deleted(conn, folder, validity, &mine, &deleted_elsewhere).await;
+        return Err(refused());
+    }
+
+    // Un refus d'UID EXPUNGE ne remonte pas toujours non plus : ce qui reste est relu, et rendu tel qu'il était.
+    let expunged: Result<Vec<_>, _> = match conn.session.uid_expunge(&set).await {
+        Ok(stream) => stream.try_collect().await,
+        Err(e) => Err(e),
+    };
+    let remaining = match expunged {
+        Ok(_) => conn
+            .session
+            .uid_search(format!("UID {set}"))
+            .await
+            .map_err(command_error)?,
+        Err(e) => {
+            restore_deleted(conn, folder, validity, &mine, &deleted_elsewhere).await;
+            return Err(command_error(e));
+        }
+    };
+    if !remaining.is_empty() {
+        restore_deleted(conn, folder, validity, &mine, &deleted_elsewhere).await;
+        return Err(refused());
+    }
+    Ok(())
+}
+
+async fn store_flag(conn: &mut Conn, set: &str, change: &str) -> Result<(), ProviderError> {
+    let _: Vec<Fetch> = conn
+        .session
+        .uid_store(set, change)
+        .await
+        .map_err(command_error)?
+        .try_collect()
+        .await
+        .map_err(command_error)?;
+    Ok(())
+}
+
+/// Ceux de ces messages marqués supprimés, relus sur le serveur.
+async fn deleted_among(conn: &mut Conn, set: &str) -> Result<HashSet<u32>, ProviderError> {
+    let flagged: Vec<Fetch> = conn
+        .session
+        .uid_fetch(set, "(UID FLAGS)")
+        .await
+        .map_err(command_error)?
+        .try_collect()
+        .await
+        .map_err(command_error)?;
+    Ok(flagged
+        .iter()
+        .filter(|f| f.flags().any(|flag| matches!(flag, Flag::Deleted)))
+        .filter_map(|f| f.uid)
+        .collect())
+}
+
+/// Copie vers `to` ceux des messages qui n'y sont pas déjà, laissés par un essai précédent dont l'effacement avait échoué. Le dossier source est sélectionné au retour.
+async fn copy_missing(
+    conn: &mut Conn,
+    folder: &RemoteFolder,
+    uids: &[u32],
+    message_ids: &[(u32, String)],
+    to: &str,
+    validity: Option<i64>,
+) -> Result<(), ProviderError> {
+    let mut already = HashSet::new();
+    if !message_ids.is_empty() {
+        conn.session.examine(to).await.map_err(command_error)?;
+        for (uid, id) in message_ids {
+            let found: Vec<u32> = conn
+                .session
+                .uid_search(format!("UNDELETED HEADER Message-ID \"{id}\""))
+                .await
+                .map_err(command_error)?
+                .into_iter()
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            // HEADER cherche une sous-chaîne, sans tenir compte de la casse : seul un identifiant identique désigne la copie.
+            let envelopes: Vec<Fetch> = conn
+                .session
+                .uid_fetch(uid_set(&found), "(UID ENVELOPE)")
+                .await
+                .map_err(command_error)?
+                .try_collect()
+                .await
+                .map_err(command_error)?;
+            let same = envelopes.iter().any(|f| {
+                f.envelope()
+                    .and_then(|e| e.message_id.as_ref())
+                    .is_some_and(|m| String::from_utf8_lossy(m).trim() == id)
+            });
+            if same {
+                already.insert(*uid);
+            }
+        }
+        let mailbox = conn
+            .session
+            .select(&folder.remote_name)
+            .await
+            .map_err(command_error)?;
+        check_validity(&mailbox, validity, folder)?;
+    }
+    let to_copy: Vec<u32> = uids.iter().copied().filter(|u| !already.contains(u)).collect();
+    if !to_copy.is_empty() {
+        conn.session
+            .uid_copy(uid_set(&to_copy), to)
+            .await
+            .map_err(command_error)?;
+    }
+    Ok(())
+}
+
+/// Rend aux messages d'un déplacement qui n'a pas abouti leur drapeau « supprimé » d'avant : retiré de `unflag`, remis à `flag`, dans le dossier source (resélectionné : l'échec a pu survenir ailleurs). Au mieux : la connexion est peut-être déjà perdue, et si le dossier a changé d'UIDVALIDITY, ces UID désignent d'autres messages.
+async fn restore_deleted(
+    conn: &mut Conn,
+    folder: &RemoteFolder,
+    validity: Option<i64>,
+    unflag: &[u32],
+    flag: &[u32],
+) {
+    let Ok(mailbox) = conn.session.select(&folder.remote_name).await else {
+        return;
+    };
+    if check_validity(&mailbox, validity, folder).is_err() {
+        return;
+    }
+    if !unflag.is_empty() {
+        let _ = store_flag(conn, &uid_set(unflag), "-FLAGS.SILENT (\\Deleted)").await;
+    }
+    if !flag.is_empty() {
+        let _ = store_flag(conn, &uid_set(flag), "+FLAGS.SILENT (\\Deleted)").await;
+    }
+}
+
+/// Tous les dossiers du compte, tels que le serveur les liste.
+async fn list_on(conn: &mut Conn) -> Result<Vec<Listed>, ProviderError> {
+    let names: Vec<_> = conn
+        .session
+        .list(Some(""), Some("*"))
+        .await
+        .map_err(command_error)?
+        .try_collect()
+        .await
+        .map_err(command_error)?;
+    let listed: Vec<Listed> = names
+        .iter()
+        .map(|n| Listed {
+            name: n.name().to_owned(),
+            delimiter: n.delimiter().map(str::to_owned),
+            attributes: n.attributes().iter().map(attribute_name).collect(),
+        })
+        .collect();
+    // INBOX existe toujours : une liste sans elle est incomplète, et ses dossiers absents seraient retirés du cache.
+    if !listed.iter().any(|l| l.name.eq_ignore_ascii_case("INBOX")) {
+        return Err(ProviderError::Network("liste des dossiers incomplète".into()));
+    }
+    Ok(listed)
+}
+
+/// Dossier de rôle `target`, créé s'il manque. Chez Gmail, archiver revient à ne garder le message que dans « Tous les messages ».
+async fn destination_on(
+    conn: &mut Conn,
+    target: FolderRole,
+    gmail: bool,
+) -> Result<RemoteFolder, ProviderError> {
+    let listed = list_on(conn).await?;
+    let folders = remote_folders(&listed);
+    let with_role = |role: FolderRole| folders.iter().find(|f| f.role == Some(role)).cloned();
+    if gmail
+        && target == FolderRole::Archive
+        && let Some(all) = with_role(FolderRole::All)
+    {
+        return Ok(all);
+    }
+    if let Some(found) = with_role(target) {
+        return Ok(found);
+    }
+    let name = match target {
+        FolderRole::Archive => "Archive",
+        FolderRole::Junk => "Junk",
+        other => {
+            return Err(ProviderError::Other(format!(
+                "aucun dossier « {} » sur le serveur",
+                other.as_str()
+            )));
+        }
+    };
+    // Certains serveurs (Courier…) ne créent de dossiers que sous INBOX.
+    let nested = listed
+        .iter()
+        .find(|l| l.name.eq_ignore_ascii_case("INBOX"))
+        .and_then(|l| l.delimiter.clone())
+        .map(|d| format!("INBOX{d}{name}"));
+    let mut created = None;
+    for candidate in std::iter::once(name.to_owned()).chain(nested) {
+        if conn.session.create(&candidate).await.is_ok() {
+            let _ = conn.session.subscribe(&candidate).await;
+            created = Some(candidate);
+            break;
+        }
+    }
+    let created =
+        created.ok_or_else(|| ProviderError::Other(format!("dossier « {name} » impossible à créer")))?;
+    remote_folders(&list_on(conn).await?)
+        .into_iter()
+        .find(|f| f.remote_name == created)
+        .map(|mut f| {
+            f.role = Some(target);
+            f
+        })
+        .ok_or_else(|| ProviderError::Other(format!("dossier « {name} » créé mais introuvable")))
 }
 
 /// Les UID connus de l'appelant valent-ils encore dans ce dossier ? Sinon, ils désigneraient d'autres messages.
@@ -820,6 +1118,419 @@ mod tests {
         drop(hints);
         let closed = tokio::time::timeout(Duration::from_secs(5), closed_rx).await;
         assert!(closed.is_ok(), "la connexion IDLE est libérée");
+    }
+
+    /// Sans MOVE ni UIDPLUS, déplacer imposerait un EXPUNGE de tout le dossier, qui effacerait aussi les messages qu'un autre client a marqués supprimés : rien n'est touché.
+    #[tokio::test]
+    async fn a_server_without_targeted_expunge_is_left_untouched() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = commands.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                seen.lock().unwrap().push(command.to_owned());
+                let reply = match command.split(' ').next().unwrap_or_default() {
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n"),
+                    "LIST" => format!(
+                        "* LIST () \"/\" INBOX\r\n* LIST (\\Archive) \"/\" Archive\r\n{tag} OK done\r\n"
+                    ),
+                    "SELECT" | "EXAMINE" => {
+                        format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK done\r\n")
+                    }
+                    _ => format!("{tag} OK done\r\n"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let provider = ImapProvider::new(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port,
+                security: Security::None,
+                username: "moi".into(),
+            },
+            "secret".into(),
+        );
+        let inbox = thoda_core::RemoteFolder {
+            remote_name: "INBOX".into(),
+            display_name: "Inbox".into(),
+            role: Some(thoda_core::FolderRole::Inbox),
+        };
+        let moved = provider
+            .move_to(&inbox, &["1".into()], thoda_core::FolderRole::Archive, Some(1))
+            .await;
+        assert!(moved.is_err(), "{moved:?}");
+        let sent = commands.lock().unwrap().join("\n");
+        assert!(
+            !sent.contains("EXPUNGE") && !sent.contains("COPY") && !sent.contains("STORE"),
+            "{sent}"
+        );
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Uidplus {
+        /// `Message-ID` du message non supprimé que la recherche trouve dans le dossier d'arrivée.
+        in_destination: Option<&'static str>,
+        /// Le serveur refuse de changer le drapeau `\Deleted`.
+        store_refused: bool,
+        /// Le dossier d'arrivée ne peut pas être lu.
+        examine_refused: bool,
+        /// Un autre client a marqué le message supprimé sans l'effacer.
+        deleted_elsewhere: bool,
+        /// Le serveur refuse l'effacement ciblé.
+        expunge_refused: bool,
+    }
+
+    /// Faux serveur avec UIDPLUS mais sans MOVE, qui tient le drapeau `\Deleted` du message 1. Renvoie les commandes reçues ; une copie faite alors que la source est marquée supprimée y est notée « COPIE SUPPRIMÉE ».
+    async fn uidplus_server(fake: Uidplus) -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let Uidplus {
+            in_destination,
+            store_refused,
+            examine_refused,
+            deleted_elsewhere,
+            expunge_refused,
+        } = fake;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = commands.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut deleted = deleted_elsewhere;
+            let mut expunged = false;
+            let mut examining = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                seen.lock().unwrap().push(command.to_owned());
+                let words: Vec<&str> = command.split(' ').collect();
+                let verb = if words.first() == Some(&"UID") {
+                    words.get(1).copied().unwrap_or_default()
+                } else {
+                    words[0]
+                };
+                let reply = match verb {
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK done\r\n"),
+                    "COPY" => {
+                        if deleted {
+                            seen.lock().unwrap().push("COPIE SUPPRIMÉE".into());
+                        }
+                        format!("{tag} OK done\r\n")
+                    }
+                    "EXPUNGE" if expunge_refused => format!("{tag} NO effacement refusé\r\n"),
+                    "EXPUNGE" => {
+                        expunged = deleted;
+                        format!("{tag} OK done\r\n")
+                    }
+                    "SEARCH" if command.contains("SEARCH UID") => {
+                        let left = if expunged { "" } else { " 1" };
+                        format!("* SEARCH{left}\r\n{tag} OK done\r\n")
+                    }
+                    "STORE" if !store_refused => {
+                        deleted = command.contains("+FLAGS");
+                        format!("{tag} OK done\r\n")
+                    }
+                    "LIST" => {
+                        format!("* LIST () \"/\" INBOX\r\n* LIST (\\Junk) \"/\" Junk\r\n{tag} OK done\r\n")
+                    }
+                    "EXAMINE" if examine_refused => format!("{tag} NO accès refusé\r\n"),
+                    "SELECT" | "EXAMINE" => {
+                        examining = verb == "EXAMINE";
+                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK done\r\n")
+                    }
+                    "FETCH" if examining => format!(
+                        "* 1 FETCH (UID 4 ENVELOPE (NIL \"Promo\" NIL NIL NIL NIL NIL NIL NIL \"{}\"))\r\n{tag} OK done\r\n",
+                        in_destination.unwrap_or_default()
+                    ),
+                    "FETCH" => {
+                        let mut items = vec!["UID 1".to_owned()];
+                        if command.contains("FLAGS") {
+                            items.push(format!("FLAGS ({})", if deleted { "\\Deleted" } else { "" }));
+                        }
+                        if command.contains("ENVELOPE") {
+                            items.push(
+                                "ENVELOPE (NIL \"Promo\" NIL NIL NIL NIL NIL NIL NIL \"<promo@pub.example>\")".into(),
+                            );
+                        }
+                        format!("* 1 FETCH ({})\r\n{tag} OK done\r\n", items.join(" "))
+                    }
+                    "SEARCH" if in_destination.is_some() => format!("* SEARCH 4\r\n{tag} OK done\r\n"),
+                    "SEARCH" => format!("* SEARCH\r\n{tag} OK done\r\n"),
+                    "STORE" if store_refused => format!("{tag} NO permission refusée\r\n"),
+                    _ => format!("{tag} OK done\r\n"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port,
+                security: Security::None,
+                username: "moi".into(),
+            },
+            commands,
+        )
+    }
+
+    fn inbox_folder() -> thoda_core::RemoteFolder {
+        thoda_core::RemoteFolder {
+            remote_name: "INBOX".into(),
+            display_name: "Inbox".into(),
+            role: Some(thoda_core::FolderRole::Inbox),
+        }
+    }
+
+    /// Copié lors d'un essai précédent dont l'effacement avait échoué : le message n'est pas copié une seconde fois, seulement effacé de la source.
+    #[tokio::test]
+    async fn a_copy_left_by_a_failed_move_is_not_repeated() {
+        let (server, commands) = uidplus_server(Uidplus {
+            in_destination: Some("<promo@pub.example>"),
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let sent = commands.lock().unwrap().join("\n");
+        assert!(!sent.contains("COPY"), "{sent}");
+        assert!(
+            sent.contains("UNDELETED HEADER Message-ID"),
+            "une copie déjà marquée supprimée ne compte pas : {sent}"
+        );
+        assert!(
+            sent.contains("UID STORE 1 +FLAGS.SILENT") && sent.contains("UID EXPUNGE 1"),
+            "{sent}"
+        );
+    }
+
+    /// La recherche par en-tête trouve aussi une sous-chaîne, sans tenir compte de la casse : un message à l'identifiant voisin n'est pas pris pour la copie, et la source n'est effacée qu'une fois copiée.
+    #[tokio::test]
+    async fn a_lookalike_message_id_is_not_taken_for_the_copy() {
+        for lookalike in ["<PROMO@pub.example>", "<x@y> (voir <promo@pub.example>)"] {
+            let (server, commands) = uidplus_server(Uidplus {
+                in_destination: Some(lookalike),
+                ..Default::default()
+            })
+            .await;
+            let provider = ImapProvider::new(server, "secret".into());
+            provider
+                .move_to(
+                    &inbox_folder(),
+                    &["1".into()],
+                    thoda_core::FolderRole::Junk,
+                    Some(1),
+                )
+                .await
+                .unwrap();
+            let sent = commands.lock().unwrap().clone();
+            assert!(
+                sent.iter().any(|c| c.starts_with("UID COPY 1")),
+                "{lookalike} : {sent:?}"
+            );
+        }
+    }
+
+    /// COPY garde les drapeaux : la copie est faite avant de marquer la source supprimée, sans quoi elle arriverait marquée elle aussi, et un EXPUNGE du dossier d'arrivée l'effacerait.
+    #[tokio::test]
+    async fn the_copy_is_made_before_the_source_is_flagged() {
+        let (server, commands) = uidplus_server(Uidplus::default()).await;
+        let provider = ImapProvider::new(server, "secret".into());
+        provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let sent = commands.lock().unwrap().clone();
+        let copy = sent
+            .iter()
+            .position(|c| c.starts_with("UID COPY"))
+            .expect("copié");
+        let flag = sent
+            .iter()
+            .position(|c| c.contains("+FLAGS.SILENT (\\Deleted)"))
+            .expect("source marquée");
+        let expunge = sent
+            .iter()
+            .position(|c| c.starts_with("UID EXPUNGE"))
+            .expect("effacé");
+        assert!(copy < flag && flag < expunge, "{sent:?}");
+    }
+
+    /// Sans droit d'effacer dans la source, le déplacement échoue sans rien effacer ; la copie faite sera retrouvée au prochain essai (voir plus haut).
+    #[tokio::test]
+    async fn nothing_is_expunged_without_the_right_to_delete() {
+        let (server, commands) = uidplus_server(Uidplus {
+            store_refused: true,
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        let moved = provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await;
+        let sent = commands.lock().unwrap().join("\n");
+        assert!(moved.is_err(), "{moved:?}\n{sent}");
+        assert!(!sent.contains("EXPUNGE"), "{sent}");
+    }
+
+    /// Le dossier d'arrivée ne peut pas être lu : rien n'est copié ni marqué supprimé dans la source.
+    #[tokio::test]
+    async fn a_failed_preparation_leaves_the_source_untouched() {
+        let (server, commands) = uidplus_server(Uidplus {
+            examine_refused: true,
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        let moved = provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await;
+        let sent = commands.lock().unwrap().clone();
+        assert!(moved.is_err(), "{sent:?}");
+        assert!(
+            !sent.iter().any(|c| c.contains("COPY") || c.contains("STORE")),
+            "{sent:?}"
+        );
+    }
+
+    /// Marqué supprimé par un autre client sans être effacé, le message garderait ce drapeau dans sa copie, qu'un EXPUNGE des archives effacerait : il est rétabli avant la copie.
+    #[tokio::test]
+    async fn a_message_deleted_elsewhere_is_not_copied_as_deleted() {
+        let (server, commands) = uidplus_server(Uidplus {
+            deleted_elsewhere: true,
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let sent = commands.lock().unwrap().clone();
+        assert!(sent.iter().any(|c| c.starts_with("UID COPY")), "{sent:?}");
+        assert!(!sent.iter().any(|c| c == "COPIE SUPPRIMÉE"), "{sent:?}");
+        assert!(sent.iter().any(|c| c.starts_with("UID EXPUNGE")), "{sent:?}");
+    }
+
+    /// Le drapeau posé par un autre client ne peut pas être retiré : rien n'est copié ni effacé.
+    #[tokio::test]
+    async fn a_message_deleted_elsewhere_that_cannot_be_restored_is_not_moved() {
+        let (server, commands) = uidplus_server(Uidplus {
+            deleted_elsewhere: true,
+            store_refused: true,
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        let moved = provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await;
+        let sent = commands.lock().unwrap().clone();
+        assert!(moved.is_err(), "{sent:?}");
+        assert!(
+            !sent.iter().any(|c| c.contains("COPY") || c.contains("EXPUNGE")),
+            "{sent:?}"
+        );
+    }
+
+    /// La copie échoue après le rétablissement : le message retrouve le drapeau posé par l'autre client.
+    #[tokio::test]
+    async fn a_failed_move_gives_back_the_deleted_flag_set_elsewhere() {
+        let (server, commands) = uidplus_server(Uidplus {
+            deleted_elsewhere: true,
+            examine_refused: true,
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        let moved = provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await;
+        let sent = commands.lock().unwrap().clone();
+        assert!(moved.is_err(), "{sent:?}");
+        let last_store = sent
+            .iter()
+            .rev()
+            .find(|c| c.contains("STORE"))
+            .expect("drapeau touché");
+        assert!(last_store.contains("+FLAGS"), "{sent:?}");
+        assert!(!sent.iter().any(|c| c.contains("EXPUNGE")), "{sent:?}");
+    }
+
+    /// L'effacement ciblé est refusé après le marquage : la source perd le drapeau posé pour le déplacement, que d'autres clients prendraient pour une suppression.
+    #[tokio::test]
+    async fn a_refused_expunge_takes_back_the_deleted_flag() {
+        let (server, commands) = uidplus_server(Uidplus {
+            expunge_refused: true,
+            ..Default::default()
+        })
+        .await;
+        let provider = ImapProvider::new(server, "secret".into());
+        let moved = provider
+            .move_to(
+                &inbox_folder(),
+                &["1".into()],
+                thoda_core::FolderRole::Junk,
+                Some(1),
+            )
+            .await;
+        let sent = commands.lock().unwrap().clone();
+        assert!(moved.is_err(), "{sent:?}");
+        let expunge = sent
+            .iter()
+            .position(|c| c.starts_with("UID EXPUNGE"))
+            .expect("effacement tenté");
+        assert!(
+            sent[expunge..]
+                .iter()
+                .any(|c| c.contains("STORE 1 -FLAGS.SILENT (\\Deleted)")),
+            "{sent:?}"
+        );
     }
 
     /// Le message est parti même si sa copie ne peut pas être rangée : l'envoi réussit, et le dit.

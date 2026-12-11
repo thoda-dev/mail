@@ -39,6 +39,14 @@ export const commands = {
 	markThreadRead: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_thread_read", { id }, options),
 	/** Mode d'affichage par défaut des messages d'un compte. */
 	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
+	/** Range des messages sur le serveur, puis dans le cache. Mes envois restent dans Envoyés. */
+	moveMessages: (messages: number[], to: Destination, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_messages", { messages, to }, options),
+	/** Bloque un expéditeur : ses messages partent dans le spam, dans tous les comptes, maintenant et à chaque synchro. */
+	blockSender: (address: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("block_sender", { address }, options),
+	/** Débloque un expéditeur. Ses messages restent dans le spam. */
+	unblockSender: (address: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("unblock_sender", { address }, options),
+	/** Expéditeurs bloqués, par ordre alphabétique. */
+	blockedSenders: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("blocked_senders", undefined, options),
 	/** Prépare la réponse à un message : à qui, sous quel objet. */
 	replyDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ReplyDraft_Serialize>("reply_draft", { message }, options),
 	/** Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. Renvoie ce qu'il faut signaler malgré l'envoi réussi. */
@@ -198,6 +206,9 @@ export type Attachment_Serialize = {
 	inline: boolean,
 };
 
+/**  Où ranger des messages. */
+export type Destination = "archive" | "inbox" | "junk";
+
 /**  Résultat de la recherche. */
 export type Discovery = Discovery_Serialize | Discovery_Deserialize;
 
@@ -274,7 +285,9 @@ export type ImapAccountConfig_Serialize = {
 
 export type ListFilter = "all" | "unread" | 
 /**  Ce que j'ai écrit : les fils où j'ai répondu, ou mes seuls messages en mode Lignes. */
-"sent";
+"sent" | 
+/**  Ce qui a quitté la boîte de réception pour les archives. Les autres filtres ne le montrent pas. */
+"archived";
 
 export type ListMode = 
 /**  Une ligne par fil. */
@@ -408,6 +421,9 @@ export type MessageSummary_Deserialize = {
 	folders: string[],
 	/**  Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux. */
 	quoteInThread?: number | null,
+	/**  Hors de la boîte de réception, rangé dans les archives. */
+	archived: boolean,
+	inInbox: boolean,
 };
 
 export type MessageSummary_Serialize = {
@@ -427,6 +443,9 @@ export type MessageSummary_Serialize = {
 	folders: string[],
 	/**  Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux. */
 	quoteInThread: number | null,
+	/**  Hors de la boîte de réception, rangé dans les archives. */
+	archived: boolean,
+	inInbox: boolean,
 };
 
 export type NewImapAccount = NewImapAccount_Serialize | NewImapAccount_Deserialize;
@@ -601,6 +620,10 @@ export type ThreadView_Deserialize = {
 	id: number,
 	accountId: number,
 	subject: string,
+	/**  Plus rien dans la boîte de réception : le fil est dans les archives. */
+	archived: boolean,
+	/**  Un de ses messages est dans la boîte de réception : il y a quelque chose à archiver. */
+	inInbox: boolean,
 	/**  Du plus ancien au plus récent. */
 	messages: MessageSummary_Deserialize[],
 };
@@ -610,6 +633,10 @@ export type ThreadView_Serialize = {
 	id: number,
 	accountId: number,
 	subject: string,
+	/**  Plus rien dans la boîte de réception : le fil est dans les archives. */
+	archived: boolean,
+	/**  Un de ses messages est dans la boîte de réception : il y a quelque chose à archiver. */
+	inInbox: boolean,
 	/**  Du plus ancien au plus récent. */
 	messages: MessageSummary_Serialize[],
 };

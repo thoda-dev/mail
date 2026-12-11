@@ -4,6 +4,7 @@ mod commands;
 mod compose;
 mod credentials;
 mod events;
+mod filing;
 mod prefs;
 mod reading;
 mod state;
@@ -41,6 +42,10 @@ fn specta_builder() -> Builder<tauri::Wry> {
             reading::message_content,
             reading::mark_thread_read,
             reading::set_view_mode,
+            filing::move_messages,
+            filing::block_sender,
+            filing::unblock_sender,
+            filing::blocked_senders,
             compose::reply_draft,
             compose::send_message,
             compose::account_signature,
