@@ -5,7 +5,7 @@ name: Updater manifests
 on:
   release:
     types: [published]
-  # By hand, after unpublishing or deleting a release.
+  # Started by release.yml once it has published a release (a release published with GITHUB_TOKEN triggers nothing), or by hand after unpublishing or deleting one.
   workflow_dispatch:
 
 permissions:
