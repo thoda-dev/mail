@@ -2387,3 +2387,32 @@ async fn a_message_copied_out_of_all_mail_keeps_its_identity() {
         .unwrap();
     assert_eq!(ids, [original], "relu, il reste le même message");
 }
+
+/// Une migration déjà appliquée à une base ne change plus : sqlx compare son empreinte à chaque ouverture, et une base qui l'a appliquée avant la modification refuserait de s'ouvrir. Toute évolution passe par une nouvelle migration ; ajouter ici celles qui ont été appliquées quelque part.
+#[test]
+fn applied_migrations_never_change() {
+    const APPLIED: [(i64, &str); 9] = [
+        (1, "5210cb5ccf676a6dcbd6d1e55761839b"),
+        (2, "30e0d1abd2672c61cdc30d8007f8d1ce"),
+        (3, "67fec694fdd66426ec56b99a566d76e4"),
+        (4, "b2a27c40b142f7ed9fda60f23cd4b596"),
+        (5, "24486d589b1e2077ad84f361ad573868"),
+        (6, "7296b23072326ff27845640ab084c3e2"),
+        (7, "abf65332e51fe6344e619e05640c8f03"),
+        (8, "a5f6d8642e71d444eb7d561857250bea"),
+        (9, "6bb3b1c4c39b0acdc31b24a3f9b45b13"),
+    ];
+    for (version, prefix) in APPLIED {
+        let migration = crate::MIGRATOR
+            .migrations
+            .iter()
+            .find(|m| m.version == version)
+            .unwrap_or_else(|| panic!("migration {version} disparue"));
+        let checksum: String = migration.checksum.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(
+            checksum.starts_with(prefix),
+            "migration {version} ({}) modifiée après avoir été appliquée",
+            migration.description
+        );
+    }
+}
