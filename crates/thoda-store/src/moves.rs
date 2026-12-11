@@ -26,7 +26,7 @@ macro_rules! source {
     () => {
         "(CASE ?2
     WHEN 'archive' THEN f.role = 'inbox'
-    WHEN 'inbox' THEN f.role = 'archive' OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations ol JOIN folders olf ON olf.id = ol.folder_id WHERE ol.message_id = l.message_id AND olf.role IN ('inbox', 'archive', 'sent', 'drafts')))
+    WHEN 'inbox' THEN f.role = 'archive' OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations ol JOIN folders olf ON olf.id = ol.folder_id WHERE ol.message_id = l.message_id AND olf.role IN ('inbox', 'archive', 'sent', 'drafts', 'junk', 'trash')))
     ELSE f.role IS NULL OR f.role IN ('inbox', 'archive') OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations ol JOIN folders olf ON olf.id = ol.folder_id WHERE ol.message_id = l.message_id AND (olf.role IS NULL OR olf.role <> 'all')))
 END)"
     };

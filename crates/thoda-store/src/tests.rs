@@ -1991,6 +1991,44 @@ async fn reporting_a_thread_as_spam_leaves_my_messages() {
     assert_eq!(moved, [("INBOX", vec![a])]);
 }
 
+/// Chez Gmail, un message signalé peut rester un temps dans « Tous les messages » en plus du spam, ou de la corbeille : remettre son fil dans la boîte de réception ne l'en sort pas.
+#[tokio::test]
+async fn restoring_a_thread_leaves_its_spam_and_trash() {
+    let (store, account) = setup().await;
+    let all = folder(&store, &account, "All", Some(FolderRole::All)).await;
+    let junk = folder(&store, &account, "Spam", Some(FolderRole::Junk)).await;
+    let trash = folder(&store, &account, "Trash", Some(FolderRole::Trash)).await;
+    store
+        .ingest(
+            &account,
+            all,
+            &[
+                msg("a", "Archivé", &[], 100),
+                msg("s", "Re: Archivé", &["a"], 200),
+                msg("t", "Re: Re: Archivé", &["s"], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, junk, &[msg("s", "Re: Archivé", &["a"], 200)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, trash, &[msg("t", "Re: Re: Archivé", &["s"], 300)])
+        .await
+        .unwrap();
+
+    let ids = [
+        message_with(&store, "Archivé").await,
+        message_with(&store, "Re: Archivé").await,
+        message_with(&store, "Re: Re: Archivé").await,
+    ];
+    let batches = store.move_sources(&ids, FolderRole::Inbox).await.unwrap();
+    let moved: Vec<_> = batches.iter().map(|b| b.remote_ids.clone()).collect();
+    assert_eq!(moved, [vec!["a".to_owned()]]);
+}
+
 #[tokio::test]
 async fn blocked_senders_are_swept_from_every_folder_but_junk() {
     let (store, account) = setup().await;
