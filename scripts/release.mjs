@@ -6,7 +6,7 @@ import { generateNotes, prependToChangelog } from './changelog.mjs'
 import { resolveCommand } from './command.mjs'
 
 /**
- * Cuts a release: replays the CI checks, bumps the version, writes the changelog, then commits, tags and pushes. The tag starts release.yml, which builds a draft release; publishing it by hand hands the version to the auto-updater.
+ * Cuts a release: replays the CI checks, bumps the version, writes the changelog, then commits, tags and pushes. The tag starts release.yml, which builds a draft release and publishes it once every build has succeeded, handing the version to the auto-updater.
  *
  * Usage: pnpm release <patch|minor|major|x.y.z|x.y.z-beta.n> [options]
  *   --dry-run       runs nothing irreversible, prints the commands instead
@@ -161,7 +161,7 @@ consola.box([
   `Tag git    ${tag}`,
   `Canal      ${isPrerelease ? 'bêta (prerelease)' : 'stable'}`,
   `Build      GitHub Actions, déclenché par le push du tag`,
-  `Release    brouillon créé par la CI, à publier à la main`,
+  `Release    brouillon créé par la CI, publié quand tous les builds ont réussi`,
 ].join('\n'))
 
 if (!flags.has('--yes') && !dryRun) {
@@ -238,8 +238,8 @@ consola.box([
   `${tag} est poussé : la CI construit l'appli pour macOS, Windows et Linux.`,
   '',
   `Suivi    ${REPO_URL}/actions/workflows/release.yml`,
-  `Release  ${REPO_URL}/releases (brouillon)`,
+  `Release  ${REPO_URL}/releases`,
   '',
-  'Quand tous les builds sont terminés : relis les notes du brouillon, puis publie-le.',
-  'La publication met à jour les manifestes : les applis installées reçoivent alors la mise à jour.',
+  'La release est publiée quand tous les builds ont réussi : les applis installées reçoivent alors la mise à jour.',
+  'Si un build échoue, elle reste en brouillon : corrige, puis relance les jobs en échec.',
 ].join('\n'))

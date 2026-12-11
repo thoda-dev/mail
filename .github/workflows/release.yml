@@ -1,6 +1,6 @@
 name: Release
 
-# Tag pushed by `pnpm release` (vX.Y.Z or vX.Y.Z-beta.N): builds every platform into a draft release. Publishing the draft by hand is what hands the version to the auto-updater (updater-manifests.yml).
+# Tag pushed by `pnpm release` (vX.Y.Z or vX.Y.Z-beta.N): builds every platform into a draft release, then publishes it once every build has succeeded, which hands the version to the auto-updater (updater-manifests.yml). A failed build leaves the draft unpublished: re-running the failed jobs publishes it once they pass.
 
 on:
   push:
@@ -110,7 +110,7 @@ jobs:
             echo "args=" >> "$GITHUB_OUTPUT"
           fi
 
-      # Same secrets as Pairwise: Developer ID certificate (CSC_LINK, CSC_KEY_PASSWORD) and App Store Connect API key (APPLE_API_KEY with the .p8 content, APPLE_API_KEY_ID, APPLE_API_ISSUER). Without them the build is unsigned.
+      # Same secrets as Pairwise: Developer ID certificate (CSC_LINK, CSC_KEY_PASSWORD) and App Store Connect API key (APPLE_API_KEY with the .p8 content, APPLE_API_KEY_ID, APPLE_API_ISSUER). Without them the build fails: macOS refuses to open an unsigned app.
       - name: Apple signing and notarization
         if: runner.os == 'macOS'
         env:
@@ -121,8 +121,8 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           if [ -z "$CSC_LINK" ] || [ -z "$APPLE_API_KEY_CONTENT" ]; then
-            echo "::warning::No Apple certificate or API key in the secrets: the macOS build is not signed nor notarized."
-            exit 0
+            echo "::error::No Apple certificate or API key in the secrets (CSC_LINK, APPLE_API_KEY): the macOS app would be neither signed nor notarized."
+            exit 1
           fi
           key="$RUNNER_TEMP/apple-api-key.p8"
           printf '%s' "$APPLE_API_KEY_CONTENT" > "$key"
@@ -150,3 +150,41 @@ jobs:
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json ${{ steps.bundles.outputs.args }}
+
+      # The secrets can be there and still yield an unsigned app (an empty or wrong certificate): what macOS checks is verified on the bundle itself.
+      - name: Check the macOS signature and notarization
+        if: runner.os == 'macOS'
+        run: |
+          shopt -s nullglob
+          apps=(target/*/release/bundle/macos/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then
+            echo "::error::No macOS app found to check."
+            exit 1
+          fi
+          for app in "${apps[@]}"; do
+            codesign --verify --deep --strict "$app"
+            if ! codesign -dv --verbose=2 "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+              echo "::error::$app is not signed with a Developer ID certificate."
+              exit 1
+            fi
+            xcrun stapler validate "$app"
+          done
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          # A release published with GITHUB_TOKEN starts no workflow: the manifests are rebuilt explicitly.
+          gh workflow run updater-manifests.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"
