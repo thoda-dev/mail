@@ -57,6 +57,12 @@ pub fn sanitize(html: &str, remote_images: bool) -> Sanitized {
         .add_tag_attributes("img", ["srcset", "alt"])
         .add_url_schemes(["cid", "data"])
         .attribute_filter(move |_, attribute, value| {
+            // Un lien sans protocole serait résolu depuis l'appli (« tauri://exemple.fr ») : il part en HTTPS.
+            if attribute == "href"
+                && let Some(rest) = value.trim_start().strip_prefix("//")
+            {
+                return Some(Cow::Owned(format!("https://{rest}")));
+            }
             if remote_images {
                 return Some(Cow::Borrowed(value));
             }
@@ -274,7 +280,7 @@ pub fn to_text(html: &str) -> String {
 
 const BASE_CSS: &str = "html{color-scheme:light}body{margin:0;padding:16px;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#18181b;background:#fff;overflow-wrap:anywhere}img{max-width:100%;height:auto}.thoda-body{margin:-16px;padding:16px}.thoda-image{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;max-width:100%;min-width:48px;min-height:32px;padding:4px 8px;overflow:hidden;vertical-align:middle;border:1px dashed #d4d4d8;border-radius:4px;background:repeating-linear-gradient(-45deg,rgba(24,24,27,.08) 0 1px,transparent 1px 7px);color:#71717a;font:12px/1.3 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;text-align:center;word-break:break-all;opacity:.75}table{max-width:100%}a{color:#4338ca}";
 
-/// Document complet pour l'iframe : aucun script, et rien de distant sans `remote_content`.
+/// Document complet pour l'iframe : aucun script, et rien de distant sans `remote_content`. Ses liens demandent une nouvelle fenêtre, que l'appli envoie au navigateur.
 pub fn document(body: &str, remote_content: bool) -> String {
     let csp = if remote_content {
         "default-src 'none'; script-src 'none'; style-src 'unsafe-inline' https:; img-src data: cid: https: http:; font-src data: https:"
@@ -282,7 +288,7 @@ pub fn document(body: &str, remote_content: bool) -> String {
         "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:"
     };
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{csp}"><style>{BASE_CSS}</style></head><body>{body}</body></html>"#
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{csp}"><base target="_blank"><style>{BASE_CSS}</style></head><body>{body}</body></html>"#
     )
 }
 
@@ -523,6 +529,23 @@ mod tests {
         assert!(out.html.contains(r#"href="mailto:a@b.fr""#));
     }
 
+    /// Résolu depuis l'appli, « //exemple.fr » deviendrait « tauri://exemple.fr » : le lien part en HTTPS.
+    #[test]
+    fn links_without_scheme_go_to_https() {
+        for remote in [false, true] {
+            let out = sanitize(
+                r#"<a href=" //exemple.fr/page">page</a><a href="page.html">relatif</a>"#,
+                remote,
+            );
+            assert!(
+                out.html.contains(r#"href="https://exemple.fr/page""#),
+                "{}",
+                out.html
+            );
+            assert!(out.html.contains(r#"href="page.html""#), "{}", out.html);
+        }
+    }
+
     #[test]
     fn document_forbids_scripts_and_remote_loads_unless_allowed() {
         let blocked = document("<p>x</p>", false);
@@ -532,5 +555,16 @@ mod tests {
         let allowed = document("<p>x</p>", true);
         assert!(allowed.contains("img-src data: cid: https: http:"));
         assert!(allowed.contains("script-src 'none'"));
+    }
+
+    /// Sans script dans l'iframe, un lien ne s'ouvre qu'en demandant une nouvelle fenêtre : l'appli l'envoie au navigateur.
+    #[test]
+    fn document_links_ask_for_a_new_window() {
+        for remote in [false, true] {
+            assert!(
+                document("<a href=\"https://exemple.fr\">x</a>", remote)
+                    .contains(r#"<base target="_blank">"#)
+            );
+        }
     }
 }

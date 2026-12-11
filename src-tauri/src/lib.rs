@@ -12,6 +12,7 @@ mod updater;
 use std::sync::Arc;
 
 use tauri::{Manager, RunEvent};
+use tauri_plugin_opener::OpenerExt;
 use tauri_specta::{Builder, collect_commands, collect_events};
 use thoda_store::Store;
 use thoda_sync::SyncEngine;
@@ -146,6 +147,26 @@ pub fn run() {
                 });
             }
             updater::spawn_periodic_checks(app.handle().clone());
+            // Créée ici plutôt que par la configuration : un lien de message n'ouvre jamais de fenêtre dans l'appli, il part au navigateur.
+            let main = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .ok_or("fenêtre principale absente de la configuration")?
+                .clone();
+            let handle = app.handle().clone();
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &main)?
+                .on_new_window(move |url, _| {
+                    if opens_in_browser(&url)
+                        && let Err(e) = handle.opener().open_url(url.as_str(), None::<&str>)
+                    {
+                        log::warn!("lien non ouvert : {e}");
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .build()?;
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -159,8 +180,33 @@ pub fn run() {
     });
 }
 
+/// Lien d'un message que le navigateur ou la messagerie du système peut ouvrir. Le reste (ancres, `javascript:`, fichiers…) ne mène nulle part.
+fn opens_in_browser(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "mailto")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_web_and_mail_links_leave_for_the_browser() {
+        for url in [
+            "https://github.com/thoda-dev/mail/pull/11",
+            "http://exemple.fr",
+            "mailto:moi@exemple.fr",
+        ] {
+            assert!(super::opens_in_browser(&url.parse().unwrap()), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "about:srcdoc#haut",
+            "tauri://localhost/",
+            "data:text/html,x",
+        ] {
+            assert!(!super::opens_in_browser(&url.parse().unwrap()), "{url}");
+        }
+    }
+
     /// Échoue si les types Rust ont changé sans que `app/bindings.ts` soit régénéré.
     #[test]
     fn bindings_are_up_to_date() {

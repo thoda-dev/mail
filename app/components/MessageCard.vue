@@ -35,7 +35,7 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
   <article
     class="rounded-[10px] border bg-default px-4 py-3.5"
     :class="[
-      message.fromMe ? 'ml-8' : 'mr-8',
+      message.fromMe ? 'ml-14' : 'mr-14',
       focused ? 'border-primary ring-3 ring-primary/15' : 'border-default',
     ]"
   >
