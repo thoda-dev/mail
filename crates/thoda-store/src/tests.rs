@@ -47,6 +47,7 @@ fn msg(id: &str, subject: &str, refs: &[&str], date: i64) -> IncomingMessage {
         references: refs.iter().map(|r| (*r).to_owned()).collect(),
         subject: subject.into(),
         from: Address::new("Julien", "julien@exemple.fr"),
+        reply_to: vec![],
         to: vec![Address::new("Moi", ME)],
         cc: vec![],
         date,
@@ -54,6 +55,7 @@ fn msg(id: &str, subject: &str, refs: &[&str], date: i64) -> IncomingMessage {
         has_attachments: false,
         text_plain: Some(format!("Corps de {id}")),
         html: None,
+        attachments: vec![],
     }
 }
 
@@ -1214,13 +1216,7 @@ async fn a_body_fetched_on_open_completes_the_message() {
     );
 
     store
-        .save_fetched_body(
-            id,
-            &source,
-            None,
-            Some("<p>Chiffres <b>clés</b></p>".into()),
-            true,
-        )
+        .save_fetched_body(id, &source, None, Some("<p>Chiffres <b>clés</b></p>".into()), &[])
         .await
         .unwrap();
     let body = store.message_body(id).await.unwrap();
@@ -1283,7 +1279,7 @@ async fn a_downloaded_body_is_not_saved_on_a_message_that_reused_the_id() {
 
     assert!(
         store
-            .save_fetched_body(id, &source, None, Some("<p>Ancien</p>".into()), true)
+            .save_fetched_body(id, &source, None, Some("<p>Ancien</p>".into()), &[])
             .await
             .is_err()
     );
@@ -1476,4 +1472,300 @@ async fn quotes_are_compared_with_visible_messages_only() {
     store.ingest(&account, inbox, &[answer]).await.unwrap();
     let id = message_of(&store, "Re: Bascule").await;
     assert_eq!(store.message_body(id).await.unwrap().quote.unwrap().in_thread, 0);
+}
+
+#[tokio::test]
+async fn what_a_reply_needs_to_know() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut asked = msg("b", "Re: Mise en prod", &["a"], 200);
+    asked.reply_to = vec![Address::new("Liste", "liste@exemple.fr")];
+    asked.cc = vec![Address::new("Marie", "marie@exemple.fr")];
+    asked.text_plain = Some("On livre jeudi ?\n\n> Le planning\n".into());
+    store
+        .ingest(&account, inbox, &[msg("a", "Mise en prod", &[], 100), asked])
+        .await
+        .unwrap();
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    let id = store.thread(thread).await.unwrap().messages[1].id;
+
+    let target = store.reply_target(id).await.unwrap();
+    assert_eq!(target.account_id, account.id);
+    assert_eq!(target.thread_id, thread);
+    assert_eq!(target.message_id, "b");
+    assert_eq!(target.references, vec!["a"]);
+    assert_eq!(target.subject, "Re: Mise en prod");
+    assert_eq!(target.from.email, "julien@exemple.fr");
+    assert_eq!(
+        target.reply_to,
+        Some(vec![Address::new("Liste", "liste@exemple.fr")])
+    );
+    assert_eq!(target.cc, vec![Address::new("Marie", "marie@exemple.fr")]);
+    assert!(!target.from_me);
+    assert_eq!(
+        target.text.as_deref(),
+        Some("On livre jeudi ?"),
+        "sans la citation"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_to_noted_later_fills_an_old_message() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Mise en prod", &[], 100)])
+        .await
+        .unwrap();
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    let id = store.thread(thread).await.unwrap().messages[0].id;
+    sqlx::query("UPDATE messages SET reply_to_json = NULL")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.reply_target(id).await.unwrap().reply_to,
+        None,
+        "pas encore relevé"
+    );
+
+    let mut again = msg("a", "Mise en prod", &[], 100);
+    again.reply_to = vec![Address::new("", "liste@exemple.fr")];
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    store.ingest(&account, archive, &[again]).await.unwrap();
+    assert_eq!(
+        store.reply_target(id).await.unwrap().reply_to,
+        Some(vec![Address::new("", "liste@exemple.fr")]),
+        "relevé au passage suivant"
+    );
+
+    store.set_reply_to(id, &[]).await.unwrap();
+    assert_eq!(store.reply_target(id).await.unwrap().reply_to, Some(vec![]));
+}
+
+#[tokio::test]
+async fn each_account_keeps_its_signature() {
+    let (store, account) = setup().await;
+    assert_eq!(store.signature(account.id).await.unwrap(), None);
+    store.set_signature(account.id, "<p>Thomas</p>").await.unwrap();
+    assert_eq!(
+        store.signature(account.id).await.unwrap().as_deref(),
+        Some("<p>Thomas</p>")
+    );
+    store.set_signature(account.id, "  ").await.unwrap();
+    assert_eq!(
+        store.signature(account.id).await.unwrap(),
+        None,
+        "une signature vide est retirée"
+    );
+}
+
+fn attachment(index: u32, filename: &str, inline: bool) -> thoda_core::Attachment {
+    thoda_core::Attachment {
+        index,
+        filename: filename.into(),
+        mime: "application/pdf".into(),
+        size: 1200,
+        content_id: None,
+        inline,
+    }
+}
+
+#[tokio::test]
+async fn attachments_are_listed_without_the_images_of_the_body() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut m = msg("a", "Devis", &[], 100);
+    m.has_attachments = true;
+    m.attachments = vec![attachment(0, "logo.png", true), attachment(1, "devis.pdf", false)];
+    store.ingest(&account, inbox, &[m]).await.unwrap();
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    let id = store.thread(thread).await.unwrap().messages[0].id;
+
+    let listed = store.attachments(id).await.unwrap();
+    assert_eq!(listed, vec![attachment(1, "devis.pdf", false)]);
+}
+
+#[tokio::test]
+async fn a_downloaded_body_brings_its_attachments() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut big = msg("a", "Rapport", &[], 100);
+    big.text_plain = None;
+    big.has_attachments = true;
+    store.ingest(&account, inbox, &[big]).await.unwrap();
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    let id = store.thread(thread).await.unwrap().messages[0].id;
+    assert!(
+        store.attachments(id).await.unwrap().is_empty(),
+        "inconnues tant que le corps n'est pas là"
+    );
+
+    let source = store.message_location(id).await.unwrap().unwrap();
+    store
+        .save_fetched_body(
+            id,
+            &source,
+            Some("Ci-joint".into()),
+            None,
+            &[attachment(0, "rapport.pdf", false)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.attachments(id).await.unwrap()[0].filename, "rapport.pdf");
+    assert!(store.thread(thread).await.unwrap().messages[0].has_attachments);
+
+    // Seules des images du corps : pas de trombone.
+    store
+        .save_fetched_body(
+            id,
+            &source,
+            Some("Ci-joint".into()),
+            None,
+            &[attachment(0, "logo.png", true)],
+        )
+        .await
+        .unwrap();
+    assert!(store.attachments(id).await.unwrap().is_empty());
+    assert!(!store.thread(thread).await.unwrap().messages[0].has_attachments);
+}
+
+#[tokio::test]
+async fn the_list_shows_which_rows_have_attachments() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let trash = folder(&store, &account, "Trash", Some(FolderRole::Trash)).await;
+    let mut with_file = msg("b", "Re: Devis", &["a"], 200);
+    with_file.has_attachments = true;
+    let mut trashed = msg("t", "Vieux devis", &[], 50);
+    trashed.has_attachments = true;
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[
+                msg("a", "Devis", &[], 100),
+                with_file,
+                msg("c", "Autre", &[], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    store.ingest(&account, trash, &[trashed]).await.unwrap();
+
+    let threads = store.list_rows(&all_threads()).await.unwrap();
+    let flags: Vec<(&str, bool)> = threads
+        .iter()
+        .map(|r| (r.subject.as_str(), r.has_attachments))
+        .collect();
+    assert_eq!(
+        flags,
+        [("Autre", false), ("Devis", true)],
+        "un message du fil suffit"
+    );
+
+    let lines = store
+        .list_rows(&ListQuery {
+            mode: ListMode::Lines,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    let flags: Vec<(&str, bool)> = lines
+        .iter()
+        .map(|r| (r.subject.as_str(), r.has_attachments))
+        .collect();
+    assert_eq!(flags, [("Autre", false), ("Re: Devis", true), ("Devis", false)]);
+}
+
+#[tokio::test]
+async fn files_wrongly_counted_as_shown_come_back_as_attachments() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut m = msg("a", "Plan", &[], 100);
+    let big_image = thoda_core::Attachment {
+        mime: "image/png".into(),
+        size: 3 * 1024 * 1024,
+        ..attachment(0, "plan.png", true)
+    };
+    let logo = thoda_core::Attachment {
+        mime: "image/png".into(),
+        ..attachment(1, "logo.png", true)
+    };
+    m.attachments = vec![big_image, logo, attachment(2, "devis.pdf", true)];
+    store.ingest(&account, inbox, &[m]).await.unwrap();
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    let id = store.thread(thread).await.unwrap().messages[0].id;
+    assert!(store.attachments(id).await.unwrap().is_empty());
+
+    sqlx::raw_sql(include_str!("../migrations/0007_attachments_not_shown.sql"))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let names: Vec<String> = store
+        .attachments(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.filename)
+        .collect();
+    assert_eq!(
+        names,
+        ["plan.png", "devis.pdf"],
+        "le petit logo reste dans le corps"
+    );
+    assert!(store.thread(thread).await.unwrap().messages[0].has_attachments);
+}
+
+#[tokio::test]
+async fn a_downloaded_source_is_checked_against_the_message() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let mut anonymous = msg("x", "Sans identifiant", &[], 200);
+    anonymous.message_id = String::new();
+    anonymous.remote_id = "17".into();
+    store
+        .ingest(&account, inbox, &[msg("a", "Devis", &[], 100), anonymous])
+        .await
+        .unwrap();
+    let ids: Vec<(String, MessageId)> = {
+        let mut out = Vec::new();
+        for row in store.list_rows(&all_threads()).await.unwrap() {
+            out.push((
+                row.subject.clone(),
+                store.thread(row.thread_id).await.unwrap().messages[0].id,
+            ));
+        }
+        out
+    };
+    let id_of = |subject: &str| ids.iter().find(|(s, _)| s == subject).unwrap().1;
+
+    let named = store.message_location(id_of("Devis")).await.unwrap().unwrap();
+    assert!(named.matches("<a>"));
+    assert!(named.matches("a"));
+    assert!(!named.matches("b"));
+    assert!(
+        !named.matches(""),
+        "une source sans identifiant n'est pas ce message"
+    );
+
+    let synthetic = store
+        .message_location(id_of("Sans identifiant"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        synthetic.matches(""),
+        "sans Message-ID, l'emplacement et l'UIDVALIDITY font foi"
+    );
+    assert!(!synthetic.matches("a"));
+
+    assert_eq!(named.identity(), "a");
+    let mut renumbered = synthetic.clone();
+    renumbered.validity = Some(99);
+    assert_ne!(
+        synthetic.identity(),
+        renumbered.identity(),
+        "après un changement d'UIDVALIDITY, le même UID désigne un autre message"
+    );
 }

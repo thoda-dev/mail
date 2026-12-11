@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use sqlx::{Row, Sqlite, Transaction};
 use thoda_core::threading::{clean_message_id, has_reply_prefix, normalize_subject};
 use thoda_core::{
-    Account, FlagUpdate, FolderDelta, FolderId, IncomingMessage, MessageId, SyncCursor, ThreadId,
+    Account, AccountId, Attachment, FlagUpdate, FolderDelta, FolderId, IncomingMessage, MessageId,
+    SyncCursor, ThreadId,
 };
 
 use thoda_html::quote::{QuoteKind, Split, quoted_messages, split_message, unmarked_quote};
@@ -119,7 +120,7 @@ impl Store {
         source: &MessageSource,
         text_plain: Option<String>,
         html: Option<String>,
-        has_attachments: bool,
+        attachments: &[Attachment],
     ) -> Result<ThreadId> {
         let mut tx = self.write_tx().await?;
         let row = sqlx::query(
@@ -142,9 +143,10 @@ impl Store {
             id,
             text_plain.as_deref(),
             html.as_deref(),
-            has_attachments,
+            attachments.iter().any(|a| !a.inline),
         )
         .await?;
+        write_attachments(&mut tx, id, attachments).await?;
         let sender = format!(
             "{} {}",
             row.get::<Option<String>, _>("from_name").unwrap_or_default(),
@@ -253,7 +255,7 @@ async fn forget_synthetic_ids(
     account: &Account,
     folder: FolderId,
 ) -> Result<()> {
-    let prefix = synthetic_id(account, folder, "");
+    let prefix = synthetic_id(account.id, folder, "");
     sqlx::query(
         "UPDATE messages SET message_id_hdr = 'thoda-gone-' || id WHERE account_id = ?1 AND substr(message_id_hdr, 1, length(?2)) = ?2",
     )
@@ -265,8 +267,8 @@ async fn forget_synthetic_ids(
 }
 
 /// Identifiant d'un message sans Message-ID, dérivé de son emplacement.
-fn synthetic_id(account: &Account, folder: FolderId, remote_id: &str) -> String {
-    format!("thoda-{}-{}-{}", account.id, folder, remote_id)
+pub(crate) fn synthetic_id(account: AccountId, folder: FolderId, remote_id: &str) -> String {
+    format!("thoda-{account}-{folder}-{remote_id}")
 }
 
 /// Retire les emplacements du dossier absents de `keep` (tous, si `keep` est vide).
@@ -339,7 +341,7 @@ async fn ingest_one(
     let mut message_id = clean_message_id(&msg.message_id);
     if message_id.is_empty() {
         // Message sans Message-ID : identifiant stable dérivé de son emplacement.
-        message_id = synthetic_id(account, folder, &msg.remote_id);
+        message_id = synthetic_id(account.id, folder, &msg.remote_id);
     }
 
     // Déjà connu (même message dans un autre dossier, ou flags modifiés) ?
@@ -362,6 +364,11 @@ async fn ingest_one(
         .bind(id)
         .execute(&mut **tx)
         .await?;
+        sqlx::query("UPDATE messages SET reply_to_json = ?1 WHERE id = ?2 AND reply_to_json IS NULL")
+            .bind(serde_json::to_string(&msg.reply_to)?)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         let mut touched = vec![thread];
         touched.extend(insert_location(tx, id, folder, &msg.remote_id).await?);
         // Connu par ses seuls en-têtes et le corps arrive maintenant : on le complète.
@@ -374,6 +381,7 @@ async fn ingest_one(
                 msg.has_attachments,
             )
             .await?;
+            write_attachments(tx, id, &msg.attachments).await?;
             index_message(tx, id, msg, Some(&useful)).await?;
         }
         return Ok(touched);
@@ -393,8 +401,8 @@ async fn ingest_one(
     let is_from_me = msg.from.email.eq_ignore_ascii_case(&account.email);
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO messages (account_id, thread_id, message_id_hdr, in_reply_to, subject, subject_norm,
-             from_name, from_addr, to_json, cc_json, date, is_unread, is_from_me, has_attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             from_name, from_addr, to_json, cc_json, date, is_unread, is_from_me, has_attachments, reply_to_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          RETURNING id",
     )
     .bind(account.id)
@@ -411,6 +419,7 @@ async fn ingest_one(
     .bind(msg.is_unread)
     .bind(is_from_me)
     .bind(msg.has_attachments)
+    .bind(serde_json::to_string(&msg.reply_to)?)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -439,6 +448,9 @@ async fn ingest_one(
     } else {
         None
     };
+    if useful.is_some() {
+        write_attachments(tx, id, &msg.attachments).await?;
+    }
     index_message(tx, id, msg, useful.as_deref()).await?;
 
     Ok(touched)
@@ -446,6 +458,34 @@ async fn ingest_one(
 
 fn has_body(msg: &IncomingMessage) -> bool {
     msg.text_plain.is_some() || msg.html.is_some()
+}
+
+/// Remplace la liste des pièces jointes d'un message.
+async fn write_attachments(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: i64,
+    attachments: &[Attachment],
+) -> Result<()> {
+    sqlx::query("DELETE FROM attachments WHERE message_id = ?1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    for a in attachments {
+        sqlx::query(
+            "INSERT INTO attachments (message_id, filename, mime, size, content_id, is_inline, part_index)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(id)
+        .bind(&a.filename)
+        .bind(&a.mime)
+        .bind(a.size as i64)
+        .bind(&a.content_id)
+        .bind(a.inline)
+        .bind(a.index as i64)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Enregistre le corps d'un message, découpé en partie utile, citation et signature, et en déduit son aperçu. Renvoie la partie utile, seule indexée. Le statut « dans le fil » de la citation est calculé avec le fil ([`refresh_quotes`]).

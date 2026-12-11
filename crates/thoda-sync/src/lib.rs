@@ -451,8 +451,11 @@ mod tests {
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn send(&self, _: &thoda_core::OutgoingMessage) -> Result<(), ProviderError> {
-            Ok(())
+        async fn send(
+            &self,
+            _: &thoda_core::OutgoingMessage,
+        ) -> Result<thoda_core::SendReport, ProviderError> {
+            Ok(thoda_core::SendReport::default())
         }
         fn watch(&self) -> futures::stream::BoxStream<'static, thoda_core::WatchHint> {
             self.watches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -629,6 +632,7 @@ mod tests {
                     references: vec![],
                     subject: format!("Message {n} de {}", folder.remote_name),
                     from: thoda_core::Address::new("Julien", "julien@exemple.fr"),
+                    reply_to: vec![],
                     to: vec![],
                     cc: vec![],
                     date: 1_796_900_000 + n as i64,
@@ -636,6 +640,7 @@ mod tests {
                     has_attachments: false,
                     text_plain: Some("Bonjour".into()),
                     html: None,
+                    attachments: vec![],
                 }],
                 has_more: n < batches,
                 cursor: thoda_core::SyncCursor {
@@ -681,8 +686,11 @@ mod tests {
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn send(&self, _: &thoda_core::OutgoingMessage) -> Result<(), ProviderError> {
-            Ok(())
+        async fn send(
+            &self,
+            _: &thoda_core::OutgoingMessage,
+        ) -> Result<thoda_core::SendReport, ProviderError> {
+            Ok(thoda_core::SendReport::default())
         }
         fn watch(&self) -> futures::stream::BoxStream<'static, thoda_core::WatchHint> {
             Box::pin(futures::stream::pending())

@@ -1,5 +1,6 @@
 //! HTML des messages : assaini (sans script ni image distante par défaut) puis enveloppé dans un document à afficher dans une iframe sandboxée.
 
+pub mod compose;
 pub mod quote;
 
 use std::borrow::Cow;

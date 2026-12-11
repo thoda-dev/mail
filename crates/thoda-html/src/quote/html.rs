@@ -17,6 +17,7 @@ const QUOTE_CLASSES: &[&str] = &[
     "protonmail_quote",
     "yahoo_quoted",
     "moz-cite-prefix",
+    crate::compose::QUOTE_CLASS,
 ];
 /// Au-delà, ce qui ressemble à une signature n'en est pas une.
 const MAX_SIGNATURE_TEXT: usize = 1000;
@@ -286,8 +287,14 @@ fn short_enough(nodes: &[Handle]) -> bool {
 
 /// Bloc marqué comme signature par le client de messagerie.
 fn marks_signature(node: &Handle) -> bool {
-    has_class(node, &["gmail_signature", "moz-signature"])
-        || attr(node, "data-smartmail").as_deref() == Some("gmail_signature")
+    has_class(
+        node,
+        &[
+            "gmail_signature",
+            "moz-signature",
+            crate::compose::SIGNATURE_CLASS,
+        ],
+    ) || attr(node, "data-smartmail").as_deref() == Some("gmail_signature")
         || attr(node, "id").is_some_and(|id| id == "Signature" || id.ends_with("_Signature"))
 }
 

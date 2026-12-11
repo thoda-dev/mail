@@ -4,6 +4,7 @@ mod accounts;
 mod ingest;
 mod list;
 mod read;
+mod reply;
 mod settings;
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use thoda_core::AccountId;
 
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
 pub use read::{MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadView};
+pub use reply::ReplyTarget;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

@@ -194,6 +194,8 @@ pub struct IncomingMessage {
     pub references: Vec<String>,
     pub subject: String,
     pub from: Address,
+    /// En-tête `Reply-To` : où répondre, quand ce n'est pas l'expéditeur (listes de diffusion, notifications).
+    pub reply_to: Vec<Address>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     /// Date en secondes Unix.
@@ -202,6 +204,31 @@ pub struct IncomingMessage {
     pub has_attachments: bool,
     pub text_plain: Option<String>,
     pub html: Option<String>,
+    /// Vide si seuls les en-têtes ont été téléchargés.
+    pub attachments: Vec<Attachment>,
+}
+
+/// Pièce jointe d'un message reçu, sans son contenu : il est relu dans la source à l'ouverture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    /// Rang parmi les pièces jointes de la source.
+    pub index: u32,
+    pub filename: String,
+    pub mime: String,
+    /// Taille décodée, en octets.
+    pub size: u64,
+    pub content_id: Option<String>,
+    /// Image affichée dans le corps HTML (`cid:`) : pas une pièce jointe pour l'utilisateur.
+    pub inline: bool,
+}
+
+/// Fichier joint à un message envoyé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub mime: String,
+    pub data: Vec<u8>,
 }
 
 /// Résultat d'une passe de synchro sur un dossier.
@@ -236,9 +263,20 @@ pub struct FlagChange {
     pub flagged: Option<bool>,
 }
 
+/// Envoi accepté par le serveur, avec ce qui n'a pas suivi.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SendReport {
+    /// La copie n'a pas pu être rangée dans Envoyés : le message est parti quand même.
+    pub sent_copy_error: Option<String>,
+}
+
 /// Message à envoyer (le MIME est construit par le fournisseur).
 #[derive(Debug, Clone)]
 pub struct OutgoingMessage {
+    /// En-tête `Message-ID`, sans chevrons : choisi avant l'envoi, pour retrouver la copie dans Envoyés.
+    pub message_id: String,
+    /// Date en secondes Unix.
+    pub date: i64,
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
@@ -248,6 +286,7 @@ pub struct OutgoingMessage {
     pub references: Vec<String>,
     pub text: String,
     pub html: String,
+    pub attachments: Vec<OutgoingAttachment>,
 }
 
 /// Ce que sait faire un fournisseur : le moteur de synchro s'y adapte.

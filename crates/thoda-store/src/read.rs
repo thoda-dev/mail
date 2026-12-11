@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use specta::Type;
 use sqlx::Row;
-use thoda_core::{AccountId, Address, FolderRole, MessageId, RemoteFolder, ThreadId, ViewMode};
+use thoda_core::{AccountId, Address, Attachment, FolderRole, MessageId, RemoteFolder, ThreadId, ViewMode};
 pub use thoda_html::quote::QuoteKind;
 
 use crate::ingest::refresh_threads;
@@ -27,6 +27,8 @@ pub struct ThreadView {
 #[serde(rename_all = "camelCase")]
 pub struct MessageSummary {
     pub id: MessageId,
+    /// En-tête `Message-ID` (ou identifiant tiré de l'emplacement) : stable, contrairement à `id` que SQLite peut réattribuer.
+    pub message_id: String,
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
@@ -62,6 +64,36 @@ pub struct MessageSource {
     /// UIDVALIDITY du dossier.
     pub validity: Option<i64>,
     pub(crate) message_id_hdr: String,
+    pub(crate) account_id: AccountId,
+    pub(crate) folder_id: thoda_core::FolderId,
+}
+
+impl MessageSource {
+    /// La source téléchargée est bien ce message : même `Message-ID`, ou, pour un message qui n'en a pas, l'identifiant tiré de cet emplacement (dont l'UIDVALIDITY a été vérifiée au téléchargement).
+    pub fn matches(&self, source_message_id: &str) -> bool {
+        let id = thoda_core::threading::clean_message_id(source_message_id);
+        if id.is_empty() {
+            self.message_id_hdr
+                == crate::ingest::synthetic_id(self.account_id, self.folder_id, &self.remote_id)
+        } else {
+            id == self.message_id_hdr
+        }
+    }
+
+    /// Identité stable du message, pour un cache : son `Message-ID`, ou, sans lui, l'identifiant tiré de l'emplacement complété de l'UIDVALIDITY, puisqu'un même UID peut désigner un autre message après un changement de génération.
+    pub fn identity(&self) -> String {
+        if self.message_id_hdr
+            == crate::ingest::synthetic_id(self.account_id, self.folder_id, &self.remote_id)
+        {
+            format!(
+                "{}#{}",
+                self.message_id_hdr,
+                self.validity.map_or_else(|| "-".to_owned(), |v| v.to_string())
+            )
+        } else {
+            self.message_id_hdr.clone()
+        }
+    }
 }
 
 /// Corps enregistré d'un message. `fetched` est faux quand seuls ses en-têtes ont été synchronisés.
@@ -94,7 +126,7 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound("fil"))?;
         let rows = sqlx::query(concat!(
-            "SELECT m.id, m.from_name, m.from_addr, m.to_json, m.cc_json, m.date, m.is_unread, m.is_from_me,
+            "SELECT m.id, m.message_id_hdr, m.from_name, m.from_addr, m.to_json, m.cc_json, m.date, m.is_unread, m.is_from_me,
                  m.has_attachments, m.snippet,
                  CASE WHEN b.quoted_text IS NULL THEN NULL ELSE COALESCE(b.quote_in_thread, 0) END AS quote_in_thread, ",
             folders_of!("fm.id = m.id"),
@@ -111,6 +143,7 @@ impl Store {
             .map(|r| {
                 Ok(MessageSummary {
                     id: r.get("id"),
+                    message_id: r.get("message_id_hdr"),
                     from: Address {
                         name: r.get("from_name"),
                         email: r.get("from_addr"),
@@ -180,7 +213,8 @@ impl Store {
     /// Un emplacement du message sur le serveur, pour en télécharger la source, avec l'UIDVALIDITY du dossier. « Tous les messages » (Gmail) en dernier recours.
     pub async fn message_location(&self, id: MessageId) -> Result<Option<MessageSource>> {
         let row = sqlx::query(
-            "SELECT f.remote_name, f.display_name, f.role, f.uidvalidity, l.remote_id, m.message_id_hdr
+            "SELECT f.id AS folder_id, f.remote_name, f.display_name, f.role, f.uidvalidity, l.remote_id, m.message_id_hdr,
+                 m.account_id
              FROM message_locations l JOIN folders f ON f.id = l.folder_id JOIN messages m ON m.id = l.message_id
              WHERE l.message_id = ?1 ORDER BY f.role IS 'all', f.id LIMIT 1",
         )
@@ -192,6 +226,8 @@ impl Store {
             remote_id: r.get("remote_id"),
             validity: r.get("uidvalidity"),
             message_id_hdr: r.get("message_id_hdr"),
+            account_id: r.get("account_id"),
+            folder_id: r.get("folder_id"),
         }))
     }
 
@@ -266,6 +302,28 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Pièces jointes d'un message, hors images affichées dans son corps.
+    pub async fn attachments(&self, id: MessageId) -> Result<Vec<Attachment>> {
+        let rows = sqlx::query(
+            "SELECT part_index, filename, mime, size, content_id FROM attachments
+             WHERE message_id = ?1 AND is_inline = 0 ORDER BY part_index",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Attachment {
+                index: r.get::<i64, _>("part_index") as u32,
+                filename: r.get::<Option<String>, _>("filename").unwrap_or_default(),
+                mime: r.get("mime"),
+                size: r.get::<i64, _>("size") as u64,
+                content_id: r.get("content_id"),
+                inline: false,
+            })
+            .collect())
     }
 
     pub async fn set_view_mode(&self, account: AccountId, mode: ViewMode) -> Result<()> {

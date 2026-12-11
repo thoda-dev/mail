@@ -106,6 +106,7 @@ pub async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: Acco
         state.sink.states.forget(id);
         state.store.delete_account(id).await.map_err(|e| e.to_string())?;
     }
+    crate::attachments::forget_account(&app, account.kind, &account.email);
 
     let mut prefs = Prefs::load(&state.store).await;
     let selection = selection_without(prefs.accounts.clone(), id);

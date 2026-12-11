@@ -1,0 +1,491 @@
+//! Rédaction et envoi : réponse dans le fil, nouveau message, signature de chaque compte.
+
+use chrono::{DateTime, Datelike, Local, Timelike};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauri::State;
+use thoda_core::{Account, AccountId, Address, MessageId, OutgoingMessage};
+use thoda_html::compose::{Quoted, compose, reply_subject};
+use thoda_store::ReplyTarget;
+
+use crate::state::AppState;
+
+type CmdResult<T> = Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Champs d'une réponse, à relire avant l'envoi.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyDraft {
+    pub account_id: AccountId,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub subject: String,
+}
+
+/// Message à envoyer. Les adresses sont telles que saisies : « Julien <julien@exemple.fr> » ou « julien@exemple.fr ».
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub account_id: AccountId,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    /// Corps en Markdown.
+    pub body: String,
+    /// Message auquel on répond.
+    pub reply_to: Option<MessageId>,
+    /// Son `Message-ID`, tel que l'interface l'a vu : l'identifiant SQLite peut désigner un autre message depuis.
+    pub reply_to_header: Option<String>,
+    /// Fichiers à joindre, choisis avec [`crate::attachments::pick_attachments`].
+    pub attachments: Vec<String>,
+}
+
+/// Prépare la réponse à un message : à qui, sous quel objet.
+#[tauri::command]
+pub async fn reply_draft(state: State<'_, AppState>, message: MessageId) -> CmdResult<ReplyDraft> {
+    let mut target = state.store.reply_target(message).await.map_err(err)?;
+    if target.reply_to.is_none() {
+        target.reply_to = Some(fetch_reply_to(&state, message, &target).await);
+    }
+    let account = state.store.account(target.account_id).await.map_err(err)?;
+    let (to, cc) = reply_recipients(&target, &account.email);
+    Ok(ReplyDraft {
+        account_id: account.id,
+        to,
+        cc,
+        subject: reply_subject(&target.subject),
+    })
+}
+
+/// `Reply-To` d'un message synchronisé avant que l'appli le relève, lu sur le serveur et gardé. Sans réponse du serveur, on répond à l'expéditeur.
+async fn fetch_reply_to(state: &AppState, message: MessageId, target: &ReplyTarget) -> Vec<Address> {
+    let Some(provider) = state.engine.provider(target.account_id) else {
+        return vec![];
+    };
+    let Ok(Some(source)) = state.store.message_location(message).await else {
+        return vec![];
+    };
+    let Ok(raw) = provider
+        .fetch_raw(&source.folder, &source.remote_id, source.validity)
+        .await
+    else {
+        return vec![];
+    };
+    let (message_id, reply_to) = thoda_imap::reply_to_of(&raw);
+    // L'identifiant distant a pu changer de message entre-temps.
+    if !source.matches(&message_id) {
+        return vec![];
+    }
+    if let Err(e) = state.store.set_reply_to(message, &reply_to).await {
+        log::warn!("Reply-To non enregistré : {e}");
+    }
+    reply_to
+}
+
+/// Répondre à tous : l'auteur (ou son `Reply-To`), les autres destinataires en copie. À mon propre message : les mêmes destinataires.
+pub fn reply_recipients(target: &ReplyTarget, me: &str) -> (Vec<Address>, Vec<Address>) {
+    if target.from_me {
+        return (dedup(&target.to, &[], me), dedup(&target.cc, &target.to, me));
+    }
+    let to = match &target.reply_to {
+        Some(list) if !list.is_empty() => list.clone(),
+        _ => vec![target.from.clone()],
+    };
+    let others: Vec<Address> = target.to.iter().chain(&target.cc).cloned().collect();
+    let cc = dedup(&others, &to, me);
+    (to, cc)
+}
+
+/// Sans doublon, sans moi, sans ce qui est déjà dans `already`.
+fn dedup(list: &[Address], already: &[Address], me: &str) -> Vec<Address> {
+    let mut out: Vec<Address> = Vec::new();
+    for a in list {
+        let taken = |b: &Address| b.email.eq_ignore_ascii_case(&a.email);
+        if a.email.eq_ignore_ascii_case(me) || already.iter().any(taken) || out.iter().any(taken) {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
+/// Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. Renvoie ce qu'il faut signaler malgré l'envoi réussi.
+#[tauri::command]
+pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult<Option<String>> {
+    let account = state.store.account(draft.account_id).await.map_err(err)?;
+    let target = match draft.reply_to {
+        Some(id) => Some(state.store.reply_target(id).await.map_err(err)?),
+        None => None,
+    };
+    check_target(&account, &draft, target.as_ref())?;
+    let signature = state.store.signature(account.id).await.map_err(err)?;
+    let mut message = outgoing(&account, &draft, target.as_ref(), signature.as_deref(), now())?;
+    message.attachments = crate::attachments::read_attachments(&state.picked_files, &draft.attachments)?;
+    let provider = state
+        .engine
+        .provider(account.id)
+        .ok_or("Ce compte n'est pas connecté : réessaie dans un instant.")?;
+    let report = provider
+        .send(&message)
+        .await
+        .map_err(|e| format!("Envoi impossible : {e}"))?;
+    // La copie rangée dans Envoyés rejoint le fil à cette passe.
+    state.engine.sync_now(account.id);
+    Ok(report
+        .sent_copy_error
+        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e}).")))
+}
+
+/// Le message auquel on répond est bien celui que l'interface a montré, et il appartient au compte d'envoi.
+pub fn check_target(account: &Account, draft: &Draft, target: Option<&ReplyTarget>) -> CmdResult<()> {
+    let Some(target) = target else { return Ok(()) };
+    if target.account_id != account.id {
+        return Err("La réponse doit partir du compte qui a reçu le message.".into());
+    }
+    if draft.reply_to_header.as_deref() != Some(target.message_id.as_str()) {
+        return Err(
+            "Le message auquel tu réponds a changé : rouvre le fil pour reprendre ta réponse.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    Local::now().timestamp()
+}
+
+/// Le message tel qu'il partira.
+pub fn outgoing(
+    account: &Account,
+    draft: &Draft,
+    target: Option<&ReplyTarget>,
+    signature: Option<&str>,
+    date: i64,
+) -> CmdResult<OutgoingMessage> {
+    let to = addresses(&draft.to)?;
+    let cc = addresses(&draft.cc)?;
+    let bcc = addresses(&draft.bcc)?;
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err("Ajoute au moins un destinataire.".into());
+    }
+    let quote = target.and_then(|t| {
+        let text = t.text.as_deref()?.trim();
+        (!text.is_empty()).then(|| Quoted {
+            attribution: attribution(t),
+            text: text.to_owned(),
+        })
+    });
+    let body = compose(&draft.body, signature, quote.as_ref());
+    let domain = account.email.rsplit_once('@').map_or("thoda.dev", |(_, d)| d);
+    let mut references = target.map(|t| t.references.clone()).unwrap_or_default();
+    if let Some(t) = target
+        && !references.contains(&t.message_id)
+    {
+        references.push(t.message_id.clone());
+    }
+    Ok(OutgoingMessage {
+        message_id: format!("{}@{domain}", uuid::Uuid::new_v4().simple()),
+        date,
+        from: Address::new(
+            account.display_name.as_deref().unwrap_or_default(),
+            &account.email,
+        ),
+        to,
+        cc,
+        bcc,
+        subject: draft.subject.trim().to_owned(),
+        in_reply_to: target.map(|t| t.message_id.clone()),
+        references,
+        text: body.text,
+        html: body.html,
+        attachments: vec![],
+    })
+}
+
+fn addresses(list: &[String]) -> CmdResult<Vec<Address>> {
+    list.iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| parse_address(s).ok_or_else(|| format!("Adresse invalide : {s}")))
+        .collect()
+}
+
+/// « Julien <julien@exemple.fr> », « "Martin, Julien" <julien@exemple.fr> » ou « julien@exemple.fr ».
+pub fn parse_address(input: &str) -> Option<Address> {
+    let input = input.trim();
+    let (name, email) = match input.rsplit_once('<') {
+        Some((name, rest)) => (
+            name.trim().trim_matches('"').trim(),
+            rest.strip_suffix('>')?.trim(),
+        ),
+        None => ("", input),
+    };
+    let (local, domain) = email.split_once('@')?;
+    let valid = !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !email.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';'))
+        && !domain.contains('@');
+    valid.then(|| Address::new(name, email))
+}
+
+/// « Le mer. 10 déc. 2026 à 14:32, Julien <julien@exemple.fr> a écrit : »
+fn attribution(target: &ReplyTarget) -> String {
+    let who = match target.from.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => format!("{name} <{}>", target.from.email),
+        _ => target.from.email.clone(),
+    };
+    match DateTime::from_timestamp(target.date, 0) {
+        Some(date) => format!("Le {}, {who} a écrit :", french_date(&date.with_timezone(&Local))),
+        None => format!("{who} a écrit :"),
+    }
+}
+
+fn french_date(date: &DateTime<Local>) -> String {
+    const DAYS: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
+    const MONTHS: [&str; 12] = [
+        "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
+    ];
+    format!(
+        "{} {} {} {} à {:02}:{:02}",
+        DAYS[date.weekday().num_days_from_monday() as usize],
+        date.day(),
+        MONTHS[date.month0() as usize],
+        date.year(),
+        date.hour(),
+        date.minute()
+    )
+}
+
+/// Signature HTML du compte, telle que saisie.
+#[tauri::command]
+pub async fn account_signature(state: State<'_, AppState>, account: AccountId) -> CmdResult<Option<String>> {
+    state.store.signature(account).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_account_signature(
+    state: State<'_, AppState>,
+    account: AccountId,
+    html: String,
+) -> CmdResult<()> {
+    state.store.set_signature(account, &html).await.map_err(err)
+}
+
+/// Aperçu d'une signature, assainie comme à l'envoi, dans un document pour l'iframe. Ses images s'affichent : c'est la nôtre.
+#[tauri::command]
+pub fn signature_preview(html: String) -> String {
+    thoda_html::document(&thoda_html::sanitize(&html, true).html, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use thoda_core::{AccountKind, ViewMode};
+
+    use super::*;
+
+    fn account() -> Account {
+        Account {
+            id: 1,
+            kind: AccountKind::Imap,
+            label: "Travail".into(),
+            email: "moi@exemple.fr".into(),
+            display_name: Some("Thomas".into()),
+            color: "#000".into(),
+            group_id: None,
+            position: 0,
+            view_mode: ViewMode::Clean,
+        }
+    }
+
+    fn target() -> ReplyTarget {
+        ReplyTarget {
+            account_id: 1,
+            thread_id: 7,
+            message_id: "b@exemple.fr".into(),
+            references: vec!["a@exemple.fr".into()],
+            subject: "Mise en prod".into(),
+            from: Address::new("Julien", "julien@exemple.fr"),
+            reply_to: Some(vec![]),
+            to: vec![
+                Address::new("Moi", "MOI@exemple.fr"),
+                Address::new("Marie", "marie@exemple.fr"),
+            ],
+            cc: vec![
+                Address::new("", "julien@exemple.fr"),
+                Address::new("", "paul@exemple.fr"),
+            ],
+            date: 1_765_373_520,
+            from_me: false,
+            text: Some("On livre jeudi ?".into()),
+        }
+    }
+
+    fn draft(to: &[&str]) -> Draft {
+        Draft {
+            account_id: 1,
+            to: to.iter().map(|s| (*s).to_owned()).collect(),
+            cc: vec![],
+            bcc: vec![],
+            subject: "Re: Mise en prod".into(),
+            body: "Oui, **jeudi**.".into(),
+            reply_to: Some(2),
+            reply_to_header: Some("b@exemple.fr".into()),
+            attachments: vec![],
+        }
+    }
+
+    fn emails(list: &[Address]) -> Vec<&str> {
+        list.iter().map(|a| a.email.as_str()).collect()
+    }
+
+    #[test]
+    fn a_reply_is_sent_only_to_the_message_seen_in_the_interface() {
+        let d = draft(&["julien@exemple.fr"]);
+        assert!(check_target(&account(), &d, Some(&target())).is_ok());
+
+        let mut other = target();
+        other.message_id = "autre@exemple.fr".into();
+        assert!(
+            check_target(&account(), &d, Some(&other)).is_err(),
+            "identifiant réattribué à un autre message"
+        );
+
+        let mut unseen = draft(&["julien@exemple.fr"]);
+        unseen.reply_to_header = None;
+        assert!(check_target(&account(), &unseen, Some(&target())).is_err());
+
+        let mut elsewhere = target();
+        elsewhere.account_id = 9;
+        assert!(check_target(&account(), &d, Some(&elsewhere)).is_err());
+    }
+
+    #[test]
+    fn a_reply_goes_to_the_author_and_copies_the_others() {
+        let (to, cc) = reply_recipients(&target(), "moi@exemple.fr");
+        assert_eq!(emails(&to), ["julien@exemple.fr"]);
+        assert_eq!(
+            emails(&cc),
+            ["marie@exemple.fr", "paul@exemple.fr"],
+            "sans moi ni l'auteur"
+        );
+    }
+
+    #[test]
+    fn a_reply_goes_to_reply_to_when_there_is_one() {
+        let mut t = target();
+        t.reply_to = Some(vec![Address::new("", "liste@exemple.fr")]);
+        let (to, cc) = reply_recipients(&t, "moi@exemple.fr");
+        assert_eq!(emails(&to), ["liste@exemple.fr"]);
+        assert_eq!(
+            emails(&cc),
+            ["marie@exemple.fr", "julien@exemple.fr", "paul@exemple.fr"]
+        );
+    }
+
+    #[test]
+    fn replying_to_my_own_message_writes_to_the_same_people() {
+        let mut t = target();
+        t.from_me = true;
+        t.from = Address::new("Moi", "moi@exemple.fr");
+        t.to = vec![Address::new("Julien", "julien@exemple.fr")];
+        t.cc = vec![
+            Address::new("", "julien@exemple.fr"),
+            Address::new("", "paul@exemple.fr"),
+        ];
+        let (to, cc) = reply_recipients(&t, "moi@exemple.fr");
+        assert_eq!(emails(&to), ["julien@exemple.fr"]);
+        assert_eq!(emails(&cc), ["paul@exemple.fr"]);
+    }
+
+    #[test]
+    fn a_reply_carries_the_thread_headers_and_quotes_the_message() {
+        let m = outgoing(
+            &account(),
+            &draft(&["Julien <julien@exemple.fr>"]),
+            Some(&target()),
+            Some("<p>Thomas</p>"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(m.in_reply_to.as_deref(), Some("b@exemple.fr"));
+        assert_eq!(m.references, ["a@exemple.fr", "b@exemple.fr"]);
+        assert_eq!(m.to, vec![Address::new("Julien", "julien@exemple.fr")]);
+        assert_eq!(m.from, Address::new("Thomas", "moi@exemple.fr"));
+        assert!(m.message_id.ends_with("@exemple.fr"));
+        assert!(m.html.contains("<strong>jeudi</strong>"));
+        assert!(m.text.contains("-- \nThomas"));
+        assert!(
+            m.text
+                .contains("Julien <julien@exemple.fr> a écrit :\n> On livre jeudi ?"),
+            "{}",
+            m.text
+        );
+    }
+
+    #[test]
+    fn a_new_message_has_no_thread_headers() {
+        let mut d = draft(&["julien@exemple.fr"]);
+        d.reply_to = None;
+        let m = outgoing(&account(), &d, None, None, 1).unwrap();
+        assert_eq!(m.in_reply_to, None);
+        assert!(m.references.is_empty());
+        assert_eq!(m.text, "Oui, **jeudi**.\n");
+    }
+
+    #[test]
+    fn every_message_gets_its_own_id() {
+        let a = outgoing(&account(), &draft(&["julien@exemple.fr"]), None, None, 1).unwrap();
+        let b = outgoing(&account(), &draft(&["julien@exemple.fr"]), None, None, 1).unwrap();
+        assert_ne!(a.message_id, b.message_id);
+    }
+
+    #[test]
+    fn a_message_needs_a_valid_recipient() {
+        assert!(outgoing(&account(), &draft(&[]), None, None, 1).is_err());
+        let e = outgoing(&account(), &draft(&["julien"]), None, None, 1).unwrap_err();
+        assert!(e.contains("julien"));
+    }
+
+    #[test]
+    fn addresses_as_typed() {
+        assert_eq!(
+            parse_address(" julien@exemple.fr "),
+            Some(Address::new("", "julien@exemple.fr"))
+        );
+        assert_eq!(
+            parse_address("Julien <julien@exemple.fr>"),
+            Some(Address::new("Julien", "julien@exemple.fr"))
+        );
+        assert_eq!(
+            parse_address("\"Martin, Julien\" <julien@exemple.fr>"),
+            Some(Address::new("Martin, Julien", "julien@exemple.fr"))
+        );
+        for bad in [
+            "julien",
+            "julien@exemple",
+            "julien@",
+            "@exemple.fr",
+            "julien @exemple.fr",
+            "a@b@c.fr",
+            "Julien <julien@exemple.fr",
+        ] {
+            assert_eq!(parse_address(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_attribution_names_the_author_and_the_date() {
+        let text = attribution(&target());
+        assert!(
+            text.starts_with("Le ") && text.ends_with(", Julien <julien@exemple.fr> a écrit :"),
+            "{text}"
+        );
+        assert!(text.contains("déc. 2025"), "{text}");
+    }
+}

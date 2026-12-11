@@ -1,5 +1,7 @@
 mod accounts;
+mod attachments;
 mod commands;
+mod compose;
 mod credentials;
 mod events;
 mod prefs;
@@ -38,6 +40,14 @@ fn specta_builder() -> Builder<tauri::Wry> {
             reading::message_content,
             reading::mark_thread_read,
             reading::set_view_mode,
+            compose::reply_draft,
+            compose::send_message,
+            compose::account_signature,
+            compose::set_account_signature,
+            compose::signature_preview,
+            attachments::open_attachment,
+            attachments::save_attachment,
+            attachments::pick_attachments,
             updater::check_for_updates,
             updater::restart_to_update,
         ])
@@ -86,6 +96,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;
@@ -107,7 +118,9 @@ pub fn run() {
                 sink,
                 account_locks: Default::default(),
                 account_ids: Default::default(),
+                picked_files: Default::default(),
             };
+            attachments::drop_legacy_cache(app.handle());
             for account in tauri::async_runtime::block_on(state.store.accounts())? {
                 state.start_sync(account);
             }
