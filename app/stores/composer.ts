@@ -161,20 +161,22 @@ export const useComposerStore = defineStore('composer', () => {
   }
 
   /** Envoie le brouillon. Il disparaît une fois parti, sauf s'il a changé pendant l'envoi : ce qui n'est pas parti reste. En cas d'échec, il reste tel quel et l'erreur remonte. */
-  async function send(draft: ComposeDraft) {
+  /** Envoie le brouillon. Renvoie ce qu'il faut signaler malgré l'envoi réussi (copie non rangée dans Envoyés…). */
+  async function send(draft: ComposeDraft): Promise<string | null> {
     const accountId = draft.accountId
-    if (sending.value || accountId === null) return
+    if (sending.value || accountId === null) return null
     sending.value = true
     const payload = toSend(draft, accountId)
     const sent = JSON.stringify(payload)
     try {
-      await commands.sendMessage(payload)
-      if (JSON.stringify(toSend(draft, accountId)) !== sent) return
+      const warning = await commands.sendMessage(payload)
+      if (JSON.stringify(toSend(draft, accountId)) !== sent) return warning
       if (draft === fresh.value) discardNew()
       // La réponse partie laisse place à une nouvelle, vide.
       for (const [key, d] of Object.entries(replies.value)) {
         if (d === draft) replies.value[key] = { ...emptyDraft(accountId), ready: false, thread: draft.thread }
       }
+      return warning
     }
     finally {
       sending.value = false

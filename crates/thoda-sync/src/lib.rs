@@ -451,8 +451,11 @@ mod tests {
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn send(&self, _: &thoda_core::OutgoingMessage) -> Result<(), ProviderError> {
-            Ok(())
+        async fn send(
+            &self,
+            _: &thoda_core::OutgoingMessage,
+        ) -> Result<thoda_core::SendReport, ProviderError> {
+            Ok(thoda_core::SendReport::default())
         }
         fn watch(&self) -> futures::stream::BoxStream<'static, thoda_core::WatchHint> {
             self.watches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -683,8 +686,11 @@ mod tests {
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn send(&self, _: &thoda_core::OutgoingMessage) -> Result<(), ProviderError> {
-            Ok(())
+        async fn send(
+            &self,
+            _: &thoda_core::OutgoingMessage,
+        ) -> Result<thoda_core::SendReport, ProviderError> {
+            Ok(thoda_core::SendReport::default())
         }
         fn watch(&self) -> futures::stream::BoxStream<'static, thoda_core::WatchHint> {
             Box::pin(futures::stream::pending())

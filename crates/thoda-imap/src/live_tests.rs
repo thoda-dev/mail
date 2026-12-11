@@ -316,3 +316,18 @@ async fn live_a_sent_message_is_kept_once_in_sent() {
     let with_bcc = admin.uid_search("HEADER Bcc \"cache@exemple.fr\"").await.unwrap();
     assert_eq!(with_bcc.len(), 1, "la copie garde la copie cachée");
 }
+
+/// Un message plus lourd que la limite n'est pas téléchargé : il remplirait la mémoire.
+#[tokio::test]
+async fn live_a_message_too_heavy_is_not_downloaded() {
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    append(&mut admin, "INBOX", 1).await;
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+    let inbox = inbox(&provider).await;
+    assert!(provider.fetch_raw(&inbox, "1", None).await.is_ok());
+
+    let limited = ImapProvider::new(server, PASSWORD.into()).with_max_raw(64);
+    let refused = limited.fetch_raw(&inbox, "1", None).await.unwrap_err();
+    assert!(refused.to_string().contains("trop lourd"), "{refused}");
+}

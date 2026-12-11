@@ -10,6 +10,8 @@ const backend = vi.hoisted(() => ({
   /** Retient l'envoi jusqu'à sa résolution. */
   gate: null as Promise<void> | null,
   failure: null as string | null,
+  /** Avertissement renvoyé par un envoi réussi. */
+  warning: null as string | null,
   replyDrafts: 0,
 }))
 
@@ -30,7 +32,7 @@ vi.mock('~/bindings', () => ({
       await backend.gate
       if (backend.failure) throw backend.failure
       backend.sent.push(draft)
-      return null
+      return backend.warning
     },
     openThread: async (id: number) => ({ id, accountId: 2, subject: 'Fil', messages: [{ id: 7, unread: false }] }),
     markThreadRead: async () => null,
@@ -46,6 +48,7 @@ describe('useComposerStore', () => {
     setActivePinia(createPinia())
     backend.sent = []
     backend.failure = null
+    backend.warning = null
     backend.replyDrafts = 0
     backend.gate = null
     const mail = useMailStore()
@@ -261,6 +264,15 @@ describe('useComposerStore', () => {
     expect(backend.sent).toHaveLength(1)
     expect(composer.fresh).toBeNull()
     expect(composer.composingNew).toBe(false)
+  })
+
+  it('un envoi réussi transmet ce qu’il faut quand même signaler', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    Object.assign(composer.fresh!, { to: ['julien@exemple.fr'], body: 'Bonjour' })
+    backend.warning = 'Le message est parti, mais sa copie n’a pas pu être rangée dans Envoyés.'
+    await expect(composer.send(composer.fresh!)).resolves.toBe(backend.warning)
+    expect(composer.fresh).toBeNull()
   })
 
   it('un envoi refusé garde le brouillon', async () => {

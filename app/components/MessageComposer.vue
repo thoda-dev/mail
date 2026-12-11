@@ -61,8 +61,10 @@ async function send() {
   if (!canSend.value) return
   error.value = null
   try {
-    await composer.send(draft.value)
-    toast.add({ title: 'Message envoyé', icon: 'i-lucide-send' })
+    const warning = await composer.send(draft.value)
+    toast.add(warning
+      ? { title: 'Message envoyé', description: warning, icon: 'i-lucide-triangle-alert', color: 'warning' }
+      : { title: 'Message envoyé', icon: 'i-lucide-send' })
     emit('sent')
   }
   catch (e) {

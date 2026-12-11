@@ -1,6 +1,6 @@
 //! Rédaction : le Markdown écrit dans l'appli devient la partie texte et la partie HTML d'un message, avec la signature du compte et le message auquel on répond.
 
-use pulldown_cmark::{Event, Options, Parser, html};
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
 /// Message auquel on répond, cité sous la réponse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,14 +57,38 @@ pub fn compose(markdown: &str, signature_html: Option<&str>, quote: Option<&Quot
 /// Markdown en HTML. Un retour à la ligne compte, comme dans tout client mail ; le HTML écrit à la main reste du texte.
 pub fn markdown_to_html(markdown: &str) -> String {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let events = Parser::new_ext(markdown, options).map(|event| match event {
-        Event::SoftBreak => Event::HardBreak,
-        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
-        other => other,
+    // Pile des liens et images ouverts : la fin d'un lien retiré est retirée avec lui.
+    let mut kept = Vec::new();
+    let events = Parser::new_ext(markdown, options).filter_map(move |event| match event {
+        Event::SoftBreak => Some(Event::HardBreak),
+        Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
+        Event::Start(Tag::Link { ref dest_url, .. }) | Event::Start(Tag::Image { ref dest_url, .. }) => {
+            let safe = safe_destination(dest_url);
+            kept.push(safe);
+            safe.then_some(event)
+        }
+        Event::End(TagEnd::Link | TagEnd::Image) => kept.pop().unwrap_or(true).then_some(event),
+        other => Some(other),
     });
     let mut out = String::new();
     html::push_html(&mut out, events);
     out
+}
+
+/// Adresse sans danger dans un lien : web, courriel, téléphone ou ancre. Les autres schémas (`javascript:`, `data:`…) exécuteraient du code ou cacheraient un contenu ; le texte du lien reste.
+fn safe_destination(url: &CowStr) -> bool {
+    // Les navigateurs ignorent blancs et caractères de contrôle dans un schéma : « java\tscript: » vaut « javascript: ».
+    let url: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+        .collect();
+    match url.find([':', '/', '?', '#']) {
+        Some(i) if url.as_bytes()[i] == b':' => {
+            let scheme = url[..i].to_ascii_lowercase();
+            ["http", "https", "mailto", "tel"].contains(&scheme.as_str())
+        }
+        _ => true,
+    }
 }
 
 /// Objet d'une réponse : « Re: » une seule fois.
@@ -120,6 +144,38 @@ mod tests {
             markdown_to_html("[le site](https://thoda.dev)")
                 .contains(r#"<a href="https://thoda.dev">le site</a>"#)
         );
+    }
+
+    #[test]
+    fn links_that_would_run_code_lose_their_target() {
+        for markdown in [
+            "[clic](javascript:alert(1))",
+            "[clic](<java\tscript:alert(1)>)",
+            "[clic](JavaScript:alert(1))",
+            "[clic](vbscript:x)",
+            "[clic](data:text/html,x)",
+            "![img](javascript:alert(1))",
+            "<javascript:alert(1)>",
+        ] {
+            let html = markdown_to_html(markdown);
+            assert!(
+                !html.contains("<a ") && !html.contains("<img"),
+                "{markdown} → {html}"
+            );
+        }
+        let html = markdown_to_html("[clic](javascript:alert(1)) suite");
+        assert!(
+            html.contains("clic") && html.contains("suite"),
+            "le texte reste : {html}"
+        );
+        for markdown in [
+            "[a](mailto:moi@exemple.fr)",
+            "[a](tel:+33100000000)",
+            "[a](http://exemple.fr)",
+            "[a](#haut)",
+        ] {
+            assert!(markdown_to_html(markdown).contains("<a href="), "{markdown}");
+        }
     }
 
     #[test]

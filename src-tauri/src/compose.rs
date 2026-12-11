@@ -114,9 +114,9 @@ fn dedup(list: &[Address], already: &[Address], me: &str) -> Vec<Address> {
     out
 }
 
-/// Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond.
+/// Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. Renvoie ce qu'il faut signaler malgré l'envoi réussi.
 #[tauri::command]
-pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult<()> {
+pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult<Option<String>> {
     let account = state.store.account(draft.account_id).await.map_err(err)?;
     let target = match draft.reply_to {
         Some(id) => Some(state.store.reply_target(id).await.map_err(err)?),
@@ -130,13 +130,15 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
         .engine
         .provider(account.id)
         .ok_or("Ce compte n'est pas connecté : réessaie dans un instant.")?;
-    provider
+    let report = provider
         .send(&message)
         .await
         .map_err(|e| format!("Envoi impossible : {e}"))?;
     // La copie rangée dans Envoyés rejoint le fil à cette passe.
     state.engine.sync_now(account.id);
-    Ok(())
+    Ok(report
+        .sent_copy_error
+        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e}).")))
 }
 
 /// Le message auquel on répond est bien celui que l'interface a montré, et il appartient au compte d'envoi.

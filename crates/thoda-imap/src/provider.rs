@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use thoda_core::{
     Capabilities, FlagChange, FlagUpdate, FolderDelta, FolderRole, IncomingMessage, MailProvider,
-    OutgoingMessage, ProviderError, RemoteFolder, SyncCursor, WatchHint,
+    OutgoingMessage, ProviderError, RemoteFolder, SendReport, SyncCursor, WatchHint,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -25,6 +25,8 @@ use crate::plan::{plan, uid_set};
 const BATCH: usize = 200;
 /// Au-delà, seuls les en-têtes sont téléchargés pendant la synchro ; le corps viendra à l'ouverture.
 const LARGE_MESSAGE: u32 = 2 * 1024 * 1024;
+/// Au-delà, un message n'est pas téléchargé à la demande : il passe entier en mémoire, puis décodé.
+const MAX_RAW: u32 = 150 * 1024 * 1024;
 /// Une commande qui ne répond plus libère la connexion au lieu de bloquer la synchro.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
 /// Les serveurs coupent un IDLE au bout de 30 minutes.
@@ -54,6 +56,7 @@ pub struct ImapProvider {
     timeout: Duration,
     /// Inactive depuis plus longtemps, la connexion est vérifiée (NOOP) avant d'être réutilisée.
     revalidate_after: Duration,
+    max_raw: u32,
     /// Inventaire de chaque dossier en cours d'import, réutilisé d'un lot à l'autre.
     inventories: std::sync::Mutex<HashMap<String, Inventory>>,
 }
@@ -85,6 +88,7 @@ impl ImapProvider {
             conn: Mutex::new(None),
             timeout: OPERATION_TIMEOUT,
             revalidate_after: REVALIDATE_AFTER,
+            max_raw: MAX_RAW,
             inventories: std::sync::Mutex::default(),
         }
     }
@@ -131,6 +135,12 @@ impl ImapProvider {
     #[cfg(test)]
     fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_raw(mut self, max: u32) -> Self {
+        self.max_raw = max;
         self
     }
 
@@ -507,6 +517,24 @@ impl MailProvider for ImapProvider {
                 .await
                 .map_err(command_error)?;
             check_validity(&mailbox, validity, folder)?;
+            let sized: Vec<Fetch> = conn
+                .session
+                .uid_fetch(remote_id, "(UID RFC822.SIZE)")
+                .await
+                .map_err(command_error)?
+                .try_collect()
+                .await
+                .map_err(command_error)?;
+            let size = sized
+                .iter()
+                .find_map(|f| f.size)
+                .ok_or_else(|| ProviderError::Other("message introuvable sur le serveur".into()))?;
+            if size > self.max_raw {
+                return Err(ProviderError::Other(format!(
+                    "message trop lourd pour être téléchargé ({} Mo)",
+                    size / (1024 * 1024)
+                )));
+            }
             let fetched: Vec<Fetch> = conn
                 .session
                 .uid_fetch(remote_id, "(UID BODY.PEEK[])")
@@ -564,7 +592,7 @@ impl MailProvider for ImapProvider {
         Err(ProviderError::Unsupported)
     }
 
-    async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError> {
+    async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError> {
         let Some(smtp) = &self.smtp else {
             return Err(ProviderError::Other(
                 "aucun serveur d'envoi configuré pour ce compte".into(),
@@ -572,15 +600,19 @@ impl MailProvider for ImapProvider {
         };
         let mime = crate::smtp::build(message)?;
         crate::smtp::send(smtp, &self.password, &mime).await?;
-        // Le message est parti : une copie manquée dans Envoyés ne doit pas le faire renvoyer.
-        if !self.server_saves_sent()
-            && let Err(e) = self
-                .save_sent(&message.message_id, &crate::smtp::archive(message)?)
-                .await
-        {
-            tracing::warn!(error = %e, "copie de l'envoi non rangée dans Envoyés");
+        // Le message est parti : une copie manquée dans Envoyés ne doit pas le faire renvoyer, mais elle est signalée.
+        let mut report = SendReport::default();
+        if !self.server_saves_sent() {
+            let saved = match crate::smtp::archive(message) {
+                Ok(raw) => self.save_sent(&message.message_id, &raw).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = saved {
+                tracing::warn!(error = %e, "copie de l'envoi non rangée dans Envoyés");
+                report.sent_copy_error = Some(e.to_string());
+            }
         }
-        Ok(())
+        Ok(report)
     }
 
     fn watch(&self) -> BoxStream<'static, WatchHint> {
@@ -788,6 +820,29 @@ mod tests {
         drop(hints);
         let closed = tokio::time::timeout(Duration::from_secs(5), closed_rx).await;
         assert!(closed.is_ok(), "la connexion IDLE est libérée");
+    }
+
+    /// Le message est parti même si sa copie ne peut pas être rangée : l'envoi réussit, et le dit.
+    #[tokio::test]
+    async fn a_sent_copy_that_could_not_be_saved_is_reported() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (smtp, _) = crate::smtp::tests::fake_smtp("235 ok\r\n").await;
+        let provider = ImapProvider::new(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: closed,
+                security: Security::None,
+                username: "moi".into(),
+            },
+            "secret".into(),
+        )
+        .with_smtp(Some(smtp));
+        let report = provider.send(&crate::smtp::tests::outgoing()).await.unwrap();
+        assert!(report.sent_copy_error.is_some(), "{report:?}");
     }
 
     #[tokio::test]

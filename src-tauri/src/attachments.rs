@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use thoda_core::{AccountKind, MessageId, OutgoingAttachment};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::state::AppState;
 
@@ -21,6 +22,9 @@ fn err(e: impl std::fmt::Display) -> String {
 
 /// Au-delà, la plupart des serveurs refusent le message.
 pub const MAX_ATTACHMENTS: u64 = 25 * 1024 * 1024;
+
+/// Pièce jointe reçue la plus lourde qu'on télécharge : elle passe entière en mémoire.
+const MAX_RECEIVED: u64 = 100 * 1024 * 1024;
 
 /// Types qui lancent un programme quand on les ouvre : seulement enregistrés, jamais ouverts d'un clic.
 const RISKY: &[&str] = &[
@@ -125,6 +129,20 @@ const RISKY: &[&str] = &[
     "mde",
     "accde",
     "mda",
+    // Office avec macros : documents, modèles, compléments.
+    "docm",
+    "dotm",
+    "xlsm",
+    "xltm",
+    "xlsb",
+    "xlam",
+    "xla",
+    "pptm",
+    "potm",
+    "ppsm",
+    "ppam",
+    "ppa",
+    "sldm",
 ];
 
 pub fn is_risky(filename: &str) -> bool {
@@ -213,23 +231,25 @@ fn create_free(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::Fil
 }
 
 /// Marque le fichier comme venu d'Internet : macOS le vérifie (Gatekeeper) avant d'en lancer le contenu.
-fn quarantine(path: &Path) {
+fn quarantine(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let value = format!("0081;{stamp:x};Thoda Mail;");
-        if let Err(e) = std::process::Command::new("/usr/bin/xattr")
+        let output = std::process::Command::new("/usr/bin/xattr")
             .args(["-w", "com.apple.quarantine", &value])
             .arg(path)
             .output()
-        {
-            log::warn!("quarantaine non posée : {e}");
+            .map_err(err)?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
         }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = path;
+    Ok(())
 }
 
 /// Nom et contenu d'une pièce jointe, relus dans la source du message sur le serveur.
@@ -265,13 +285,21 @@ async fn download(state: &AppState, message: MessageId, index: u32) -> CmdResult
     Ok((name, data))
 }
 
-/// Copie locale d'une pièce jointe, téléchargée une fois, sous son nom assaini.
-async fn cached(app: &AppHandle, state: &AppState, message: MessageId, index: u32) -> CmdResult<PathBuf> {
+/// Copie locale d'une pièce jointe, téléchargée une fois, sous son nom assaini. Le verrou du compte, rendu avec elle, empêche son retrait tant que la copie sert.
+async fn cached(
+    app: &AppHandle,
+    state: &AppState,
+    message: MessageId,
+    index: u32,
+) -> CmdResult<(PathBuf, OwnedMutexGuard<()>)> {
     let listed = state.store.attachments(message).await.map_err(err)?;
     let attachment = listed
         .iter()
         .find(|a| a.index == index)
         .ok_or("Pièce jointe introuvable.")?;
+    if attachment.size > MAX_RECEIVED {
+        return Err("Pièce jointe trop lourde pour être ouverte ici (plus de 100 Mo).".into());
+    }
     let target = state.store.reply_target(message).await.map_err(err)?;
     let account = state.store.account(target.account_id).await.map_err(err)?;
     let source = state
@@ -289,10 +317,22 @@ async fn cached(app: &AppHandle, state: &AppState, message: MessageId, index: u3
     );
     let dir = account_cache(&cache_root(app)?, account.kind, &account.email).join(key);
     let path = dir.join(safe_name(&attachment.filename));
-    if path.is_file() {
-        return Ok(path);
+    // Sous le verrou que prend le retrait du compte : la copie n'est écrite que si le compte est encore là, et le nettoyage attend qu'elle ait servi.
+    let still_there = async || {
+        let locked = state.account_locks.lock(&account.email).await;
+        match state.store.account(account.id).await {
+            Ok(current) if current.kind == account.kind && current.email == account.email => Ok(locked),
+            _ => Err("Ce compte a été retiré.".to_owned()),
+        }
+    };
+    {
+        let locked = still_there().await?;
+        if path.is_file() {
+            return Ok((path, locked));
+        }
     }
     let (_, data) = download(state, message, index).await?;
+    let locked = still_there().await?;
     std::fs::create_dir_all(&dir).map_err(err)?;
     // Écrit à côté puis renommé : un fichier interrompu ne passe jamais pour la copie complète.
     // Nom propre à cet appel : un téléchargement simultané de la même pièce jointe n'écrit pas dans le même fichier.
@@ -302,17 +342,13 @@ async fn cached(app: &AppHandle, state: &AppState, message: MessageId, index: u3
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&partial, data).map_err(err)?;
-    std::fs::rename(&partial, &path).map_err(err)?;
-    // Compte retiré pendant le téléchargement : sa copie ne doit pas survivre au nettoyage déjà fait.
-    match state.store.account(account.id).await {
-        Ok(current) if current.kind == account.kind && current.email == account.email => {}
-        _ => {
-            forget_cache(&cache_root(app)?, account.kind, &account.email);
-            return Err("Ce compte a été retiré.".into());
-        }
+    // Marqué avant d'être visible sous son nom : aucune copie sans quarantaine n'est jamais servie.
+    if let Err(e) = quarantine(&partial) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("Pièce jointe non marquée comme venue d'Internet : {e}"));
     }
-    quarantine(&path);
-    Ok(path)
+    std::fs::rename(&partial, &path).map_err(err)?;
+    Ok((path, locked))
 }
 
 /// Dossier des pièces jointes ouvertes, un sous-dossier par compte.
@@ -369,7 +405,7 @@ pub async fn open_attachment(
     if is_risky(&attachment.filename) || is_risky(&safe_name(&attachment.filename)) {
         return Err(REFUSED.into());
     }
-    let path = cached(&app, &state, message, index).await?;
+    let (path, _locked) = cached(&app, &state, message, index).await?;
     let written = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if written.is_empty() || is_risky(written) {
         return Err(REFUSED.into());
@@ -387,7 +423,7 @@ pub async fn save_attachment(
     message: MessageId,
     index: u32,
 ) -> CmdResult<String> {
-    let cached = cached(&app, &state, message, index).await?;
+    let (cached, _locked) = cached(&app, &state, message, index).await?;
     let downloads = app.path().download_dir().map_err(err)?;
     let name = cached
         .file_name()
@@ -399,7 +435,10 @@ pub async fn save_attachment(
         let _ = std::fs::remove_file(&path);
         return Err(err(e));
     }
-    quarantine(&path);
+    if let Err(e) = quarantine(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Pièce jointe non marquée comme venue d'Internet : {e}"));
+    }
     if let Err(e) = app.opener().reveal_item_in_dir(&path) {
         log::warn!("pièce jointe enregistrée mais pas montrée : {e}");
     }
@@ -578,6 +617,24 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quarantine_that_could_not_be_set_is_reported() {
+        let dir = std::env::temp_dir().join(format!("thoda-quarantine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("devis.pdf");
+        std::fs::write(&file, b"%PDF").unwrap();
+        quarantine(&file).unwrap();
+        let flag = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&flag.stdout).contains("Thoda Mail"));
+        assert!(quarantine(&dir.join("absent.pdf")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn programs_are_never_opened_with_a_click() {
         for name in [
@@ -586,6 +643,11 @@ mod tests {
             "setup.exe",
             "page.html",
             "x.pdf.js",
+            "budget.xlsm",
+            "rapport.DOCM",
+            "slides.pptm",
+            "modele.dotm",
+            "calculs.xlsb",
         ] {
             assert!(is_risky(name), "{name}");
         }
@@ -594,6 +656,8 @@ mod tests {
             "photo.JPG",
             "notes.txt",
             "archive.zip",
+            "budget.xlsx",
+            "rapport.docx",
             "sans-extension",
         ] {
             assert!(!is_risky(name), "{name}");

@@ -412,7 +412,7 @@ impl MailProvider for DemoProvider {
         Err(ProviderError::Unsupported)
     }
 
-    async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError> {
+    async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError> {
         // Les envois de démonstration n'ont pas de source à relire : une pièce jointe ne pourrait plus s'ouvrir.
         if !message.attachments.is_empty() {
             return Err(ProviderError::Other(
@@ -445,7 +445,7 @@ impl MailProvider for DemoProvider {
                 html: Some(message.html.clone()),
                 attachments: vec![],
             });
-        Ok(())
+        Ok(SendReport::default())
     }
 
     fn watch(&self) -> BoxStream<'static, WatchHint> {

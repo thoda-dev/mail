@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 
 use crate::model::{
-    Capabilities, FlagChange, FolderDelta, FolderRole, OutgoingMessage, RemoteFolder, SyncCursor, WatchHint,
+    Capabilities, FlagChange, FolderDelta, FolderRole, OutgoingMessage, RemoteFolder, SendReport, SyncCursor,
+    WatchHint,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -61,7 +62,7 @@ pub trait MailProvider: Send + Sync {
         target: FolderRole,
     ) -> Result<(), ProviderError>;
 
-    async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError>;
+    async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError>;
 
     /// Flux d'indices de changement (IDLE pour IMAP). Un flux muet est valide : le moteur synchronise aussi à intervalle régulier.
     fn watch(&self) -> BoxStream<'static, WatchHint>;

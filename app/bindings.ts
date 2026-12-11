@@ -41,8 +41,8 @@ export const commands = {
 	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
 	/** Prépare la réponse à un message : à qui, sous quel objet. */
 	replyDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ReplyDraft_Serialize>("reply_draft", { message }, options),
-	/** Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. */
-	sendMessage: (draft: Draft_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("send_message", { draft }, options),
+	/** Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. Renvoie ce qu'il faut signaler malgré l'envoi réussi. */
+	sendMessage: (draft: Draft_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("send_message", { draft }, options),
 	/** Signature HTML du compte, telle que saisie. */
 	accountSignature: (account: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("account_signature", { account }, options),
 	setAccountSignature: (account: number, html: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_account_signature", { account, html }, options),

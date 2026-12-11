@@ -263,6 +263,13 @@ pub struct FlagChange {
     pub flagged: Option<bool>,
 }
 
+/// Envoi accepté par le serveur, avec ce qui n'a pas suivi.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SendReport {
+    /// La copie n'a pas pu être rangée dans Envoyés : le message est parti quand même.
+    pub sent_copy_error: Option<String>,
+}
+
 /// Message à envoyer (le MIME est construit par le fournisseur).
 #[derive(Debug, Clone)]
 pub struct OutgoingMessage {
