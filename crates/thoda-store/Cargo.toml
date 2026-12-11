@@ -10,7 +10,7 @@ authors.workspace = true
 
 [dependencies]
 thoda-core.workspace = true
-mail-parser = "1"
+thoda-html.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 specta.workspace = true

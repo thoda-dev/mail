@@ -11,6 +11,130 @@ pub struct Envelope {
     pub internal_date: Option<i64>,
 }
 
+/// Corps d'une source RFC 822 téléchargée à l'ouverture : texte, HTML, présence de pièces jointes.
+pub fn body_of(raw: &[u8]) -> (Option<String>, Option<String>, bool) {
+    let envelope = Envelope {
+        uid: 0,
+        is_unread: false,
+        internal_date: None,
+    };
+    let m = parse(raw, &envelope, false);
+    (m.text_plain, m.html, m.has_attachments)
+}
+
+/// Au-delà, une image intégrée reste une référence `cid:` : elle alourdirait trop le cache.
+const MAX_INLINE_IMAGE: usize = 2 * 1024 * 1024;
+
+/// Remplace les références `cid:` du HTML par les images intégrées au message, en URL de données : l'iframe ne sait pas les charger autrement.
+fn inline_images(m: &mail_parser::Message<'_>, html: String) -> String {
+    use base64::Engine;
+    use std::collections::HashMap;
+
+    let mut urls: HashMap<String, Option<String>> = HashMap::new();
+    let mut resolve = |cid: &str| {
+        urls.entry(cid.to_owned())
+            .or_insert_with(|| {
+                let part = m.parts().find(|part| {
+                    part.content_id()
+                        .map(|c| c.trim().trim_start_matches('<').trim_end_matches('>'))
+                        == Some(cid)
+                })?;
+                let content_type = part
+                    .content_type()
+                    .filter(|t| t.ctype().eq_ignore_ascii_case("image"))?;
+                let data = part.decoded();
+                (data.len() <= MAX_INLINE_IMAGE).then(|| {
+                    format!(
+                        "data:image/{};base64,{}",
+                        content_type.subtype().unwrap_or("png"),
+                        base64::engine::general_purpose::STANDARD.encode(&data)
+                    )
+                })
+            })
+            .clone()
+    };
+    replace_cid_references(&html, &mut resolve)
+}
+
+/// Remplace chaque référence `cid:` placée en valeur d'attribut (entre guillemets ou non) ou dans un `url()` CSS, par ce que `resolve` renvoie pour son Content-ID décodé. Le texte du message n'est pas touché.
+fn replace_cid_references(html: &str, resolve: &mut impl FnMut(&str) -> Option<String>) -> String {
+    // Minuscules ASCII : mêmes positions que dans `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("cid:").map(|p| p + from) {
+        from = pos + 4;
+        let before = html[..pos].trim_end();
+        let quote = before.chars().next_back().filter(|c| matches!(c, '"' | '\''));
+        let opener = match quote {
+            Some(q) => before[..before.len() - q.len_utf8()].trim_end(),
+            None => before,
+        };
+        if !matches!(opener.chars().next_back(), Some('=' | '(')) {
+            continue;
+        }
+        let rest = &html[from..];
+        let end = match quote {
+            Some(q) => rest.find(q),
+            None => rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | ')' | '"' | '\'')),
+        }
+        .unwrap_or(rest.len());
+        let Some(url) = resolve(&decode_cid(&rest[..end])) else {
+            continue;
+        };
+        out.push_str(&html[copied..pos]);
+        out.push_str(&url);
+        copied = from + end;
+        from = copied;
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+/// Content-ID d'une URI `cid:` écrite dans du HTML : entités puis encodage `%` (RFC 2392) décodés.
+fn decode_cid(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        text.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest.find(';').and_then(|semi| {
+            let entity = &rest[1..semi];
+            let c = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "commat" => Some('@'),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .map(|hex| u32::from_str_radix(hex, 16))
+                    .or_else(|| entity.strip_prefix('#').map(str::parse))
+                    .and_then(Result::ok)
+                    .and_then(char::from_u32),
+            };
+            c.map(|c| (c, semi + 1))
+        });
+        match decoded {
+            Some((c, len)) => {
+                text.push(c);
+                rest = &rest[len..];
+            }
+            None => {
+                text.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    percent_encoding::percent_decode_str(&text)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 /// Analyse un message. `headers_only` : seuls les en-têtes ont été téléchargés (gros message).
 pub fn parse(raw: &[u8], envelope: &Envelope, headers_only: bool) -> IncomingMessage {
     let parsed = MessageParser::default().parse(raw);
@@ -65,7 +189,7 @@ pub fn parse(raw: &[u8], envelope: &Envelope, headers_only: bool) -> IncomingMes
             .next()
             .filter(|p| p.is_content_type("text", "html"))
             .and_then(|_| m.body_html(0))
-            .map(|t| t.into_owned());
+            .map(|t| inline_images(m, t.into_owned()));
         (text, html, m.has_attachments())
     };
 
@@ -103,6 +227,50 @@ mod tests {
             is_unread: true,
             internal_date: Some(1_700_000_000),
         }
+    }
+
+    /// Les images intégrées (`cid:`) n'ont pas d'adresse que l'iframe sache charger : elles sont incluses dans le HTML.
+    #[test]
+    fn inlines_embedded_images() {
+        let raw = "From: a@b.fr\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Logo <img src=\"cid:logo@x\"> <img src=\"cid:logo@xyz\"> <img src=\"cid:absent@x\"></p>\r\n--b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <logo@x>\r\n\r\niVBORw0KGgo=\r\n--b--\r\n";
+        let (_, html, _) = body_of(raw.as_bytes());
+        let html = html.unwrap();
+        assert!(
+            html.contains(r#"src="data:image/png;base64,iVBORw0KGgo=""#),
+            "{html}"
+        );
+        assert!(!html.contains(r#""cid:logo@x""#));
+        assert!(
+            html.contains("cid:absent@x"),
+            "une référence sans partie reste telle quelle"
+        );
+        assert!(
+            html.contains("cid:logo@xyz"),
+            "une autre image au nom proche n'est pas touchée"
+        );
+    }
+
+    #[test]
+    fn inlines_embedded_images_whatever_the_quoting_or_encoding() {
+        let raw = "From: a@b.fr\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<img src=cid:logo@x><img src='cid:logo%40x'><img src=\"cid:logo&#64;x\"><div style=\"background:url(cid:logo@x)\">a</div><p>cid:logo@x</p>\r\n--b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <logo@x>\r\n\r\niVBORw0KGgo=\r\n--b--\r\n";
+        let (_, html, _) = body_of(raw.as_bytes());
+        let html = html.unwrap();
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(html.matches(data).count(), 4, "{html}");
+        assert!(
+            html.contains("<p>cid:logo@x</p>"),
+            "le texte du message n'est pas touché : {html}"
+        );
+    }
+
+    #[test]
+    fn body_of_a_downloaded_source() {
+        let raw =
+            "From: a@b.fr\r\nSubject: x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Bonjour</p>";
+        let (text, html, attachments) = body_of(raw.as_bytes());
+        assert_eq!(text, None);
+        assert_eq!(html.as_deref(), Some("<p>Bonjour</p>"));
+        assert!(!attachments);
     }
 
     #[test]

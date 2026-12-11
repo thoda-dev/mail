@@ -12,6 +12,7 @@ authors = ["Thomas"]
 
 [workspace.dependencies]
 thoda-core = { path = "crates/thoda-core" }
+thoda-html = { path = "crates/thoda-html" }
 thoda-imap = { path = "crates/thoda-imap" }
 thoda-store = { path = "crates/thoda-store" }
 thoda-sync = { path = "crates/thoda-sync" }

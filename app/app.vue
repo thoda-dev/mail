@@ -2,6 +2,7 @@
 import type { Account_Serialize } from '~/bindings'
 
 const mail = useMailStore()
+const reader = useReaderStore()
 const paletteOpen = ref(false)
 const aboutOpen = ref(false)
 const addAccountOpen = ref(false)
@@ -16,14 +17,24 @@ function askRemove(account: Account_Serialize) {
 useNativeTheme()
 useUpdates()
 
+const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value)
+
 defineShortcuts({
   meta_k: () => { paletteOpen.value = !paletteOpen.value },
+  escape: () => {
+    if (reader.thread && !dialogOpen.value) void reader.close()
+  },
 })
 
 onMounted(async () => {
-  if (inTauri) await mail.init()
+  if (!inTauri) return
+  await mail.init()
+  await reader.init()
 })
-onBeforeUnmount(() => mail.dispose())
+onBeforeUnmount(() => {
+  reader.dispose()
+  mail.dispose()
+})
 </script>
 
 <template>
@@ -32,10 +43,10 @@ onBeforeUnmount(() => mail.dispose())
       <AppHeader @open-palette="paletteOpen = true" />
       <FilterBar />
       <div class="relative flex min-h-0 flex-1">
-        <MailList
-          v-if="inTauri"
-          @add-account="addAccountOpen = true"
-        />
+        <template v-if="inTauri">
+          <MailList @add-account="addAccountOpen = true" />
+          <ReadingDrawer v-if="reader.thread" />
+        </template>
         <p
           v-else
           class="m-auto max-w-md text-center text-muted"

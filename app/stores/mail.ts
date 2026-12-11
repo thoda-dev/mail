@@ -23,6 +23,8 @@ export const useMailStore = defineStore('mail', () => {
   const rows = ref<ListRow_Serialize[]>([])
   const unreadCount = ref(0)
   const syncing = ref(new Set<number>())
+  /** Fil ouvert dans le drawer : il reste dans la liste « Non lus » jusqu'à sa fermeture. */
+  const keepThread = ref<number | null>(null)
   /** Dernière erreur de synchro par compte : affichée jusqu'à la prochaine passe réussie. */
   const syncErrors = ref<Record<number, string>>({})
   /** Fin de la dernière passe réussie de chaque compte (ms), depuis le lancement. */
@@ -47,7 +49,7 @@ export const useMailStore = defineStore('mail', () => {
           accounts: accountIds,
           filter: prefs.value.filter,
           mode: prefs.value.mode,
-          keepThread: null,
+          keepThread: keepThread.value,
           limit: 500,
         }),
         commands.unreadCount(accountIds),
@@ -227,7 +229,7 @@ export const useMailStore = defineStore('mail', () => {
   }
 
   return {
-    ready, error, prefs, accounts, groups, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced,
+    ready, error, prefs, accounts, groups, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
     hasAccounts, hasDemo, selectedAccounts,
     init, dispose, refresh, setFilter, setAccounts, setMode, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
   }

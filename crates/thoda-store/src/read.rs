@@ -1,0 +1,291 @@
+//! Lecture d'une conversation : ses messages, leurs corps, et leur passage à « lu ».
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use specta::Type;
+use sqlx::Row;
+use thoda_core::{AccountId, Address, FolderRole, MessageId, RemoteFolder, ThreadId, ViewMode};
+pub use thoda_html::quote::QuoteKind;
+
+use crate::ingest::refresh_threads;
+use crate::list::folders_of;
+use crate::{Result, Store, StoreError, visible_message};
+
+/// Une conversation ouverte dans le drawer.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadView {
+    pub id: ThreadId,
+    pub account_id: AccountId,
+    pub subject: String,
+    /// Du plus ancien au plus récent.
+    pub messages: Vec<MessageSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSummary {
+    pub id: MessageId,
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    /// Secondes Unix.
+    pub date: i64,
+    pub unread: bool,
+    pub from_me: bool,
+    pub has_attachments: bool,
+    pub snippet: String,
+    /// Badges de dossier.
+    pub folders: Vec<String>,
+    /// Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux.
+    pub quote_in_thread: Option<u32>,
+}
+
+/// Marquage à envoyer au serveur pour des emplacements d'un même dossier.
+#[derive(Debug, Clone)]
+pub struct PendingFlags {
+    pub folder: RemoteFolder,
+    /// UIDVALIDITY du dossier au moment où ces identifiants ont été relevés.
+    pub validity: Option<i64>,
+    pub seen: bool,
+    pub remote_ids: Vec<String>,
+    /// Messages concernés, à sortir de l'attente une fois le serveur à jour.
+    pub messages: Vec<MessageId>,
+}
+
+/// Où télécharger la source d'un message. Au retour, sert aussi à vérifier que son identifiant, réutilisable après un retrait de compte, désigne toujours ce message.
+#[derive(Debug, Clone)]
+pub struct MessageSource {
+    pub folder: RemoteFolder,
+    pub remote_id: String,
+    /// UIDVALIDITY du dossier.
+    pub validity: Option<i64>,
+    pub(crate) message_id_hdr: String,
+}
+
+/// Corps enregistré d'un message. `fetched` est faux quand seuls ses en-têtes ont été synchronisés.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredBody {
+    pub account_id: AccountId,
+    pub fetched: bool,
+    pub text_plain: Option<String>,
+    pub html: Option<String>,
+    /// Ce que le message apporte, en texte, sans citation ni signature.
+    pub useful_text: Option<String>,
+    pub quote: Option<StoredQuote>,
+    pub signature_text: Option<String>,
+}
+
+/// Partie citée d'un message, en texte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredQuote {
+    pub kind: QuoteKind,
+    pub text: String,
+    /// Messages du fil qu'elle reprend : repliée s'il y en a.
+    pub in_thread: u32,
+}
+
+impl Store {
+    pub async fn thread(&self, id: ThreadId) -> Result<ThreadView> {
+        let thread = sqlx::query("SELECT account_id, subject FROM threads WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound("fil"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT m.id, m.from_name, m.from_addr, m.to_json, m.cc_json, m.date, m.is_unread, m.is_from_me,
+                 m.has_attachments, m.snippet,
+                 CASE WHEN b.quoted_text IS NULL THEN NULL ELSE COALESCE(b.quote_in_thread, 0) END AS quote_in_thread, ",
+            folders_of!("fm.id = m.id"),
+            " AS folders_json FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE m.thread_id = ?1 AND ",
+            visible_message!(),
+            " ORDER BY m.date, m.id"
+        ))
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let messages = rows
+            .into_iter()
+            .map(|r| {
+                Ok(MessageSummary {
+                    id: r.get("id"),
+                    from: Address {
+                        name: r.get("from_name"),
+                        email: r.get("from_addr"),
+                    },
+                    to: serde_json::from_str(r.get("to_json"))?,
+                    cc: serde_json::from_str(r.get("cc_json"))?,
+                    date: r.get("date"),
+                    unread: r.get("is_unread"),
+                    from_me: r.get("is_from_me"),
+                    has_attachments: r.get("has_attachments"),
+                    snippet: r.get("snippet"),
+                    folders: r
+                        .get::<Option<String>, _>("folders_json")
+                        .map(|f| serde_json::from_str(&f))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    quote_in_thread: r.get::<Option<i64>, _>("quote_in_thread").map(|n| n as u32),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(ThreadView {
+            id,
+            account_id: thread.get("account_id"),
+            subject: thread.get("subject"),
+            messages,
+        })
+    }
+
+    pub async fn message_body(&self, id: MessageId) -> Result<StoredBody> {
+        let row = sqlx::query(
+            "SELECT m.account_id, m.fetch_state, b.text_plain, b.html_raw, b.useful_text, b.quoted_text, b.quote_kind,
+                 b.quote_in_thread, b.signature_text
+             FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id WHERE m.id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound("message"))?;
+        Ok(StoredBody {
+            account_id: row.get("account_id"),
+            fetched: row.get::<String, _>("fetch_state") == "full",
+            text_plain: row.get("text_plain"),
+            html: row.get("html_raw"),
+            useful_text: row.get("useful_text"),
+            quote: row
+                .get::<Option<String>, _>("quoted_text")
+                .map(|text| StoredQuote {
+                    kind: match row.get::<Option<String>, _>("quote_kind").as_deref() {
+                        Some("forward") => QuoteKind::Forward,
+                        _ => QuoteKind::Reply,
+                    },
+                    text,
+                    in_thread: row.get::<Option<i64>, _>("quote_in_thread").unwrap_or_default() as u32,
+                }),
+            signature_text: row.get("signature_text"),
+        })
+    }
+
+    /// Fil actuel d'un message, qui change quand la synchro réunit deux fils. `None` si le message n'existe plus.
+    pub async fn message_thread(&self, id: MessageId) -> Result<Option<ThreadId>> {
+        Ok(sqlx::query_scalar("SELECT thread_id FROM messages WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Un emplacement du message sur le serveur, pour en télécharger la source, avec l'UIDVALIDITY du dossier. « Tous les messages » (Gmail) en dernier recours.
+    pub async fn message_location(&self, id: MessageId) -> Result<Option<MessageSource>> {
+        let row = sqlx::query(
+            "SELECT f.remote_name, f.display_name, f.role, f.uidvalidity, l.remote_id, m.message_id_hdr
+             FROM message_locations l JOIN folders f ON f.id = l.folder_id JOIN messages m ON m.id = l.message_id
+             WHERE l.message_id = ?1 ORDER BY f.role IS 'all', f.id LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| MessageSource {
+            folder: remote_folder(&r),
+            remote_id: r.get("remote_id"),
+            validity: r.get("uidvalidity"),
+            message_id_hdr: r.get("message_id_hdr"),
+        }))
+    }
+
+    /// Marque lus les messages visibles du fil, et met en attente leur marquage sur le serveur. Renvoie `true` s'il y avait du non lu.
+    pub async fn mark_thread_read(&self, id: ThreadId) -> Result<bool> {
+        let mut tx = self.write_tx().await?;
+        let marked: Vec<MessageId> = sqlx::query_scalar(concat!(
+            "UPDATE messages AS m SET is_unread = 0 WHERE m.thread_id = ?1 AND m.is_unread = 1 AND ",
+            visible_message!(),
+            " RETURNING id"
+        ))
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        if marked.is_empty() {
+            return Ok(false);
+        }
+        sqlx::query(
+            // `WHERE true` : sans lui, SQLite lit ON CONFLICT comme une jointure du SELECT.
+            "INSERT INTO pending_flags (message_id, seen) SELECT value, 1 FROM json_each(?1) WHERE true
+             ON CONFLICT (message_id) DO UPDATE SET seen = excluded.seen",
+        )
+        .bind(serde_json::to_string(&marked)?)
+        .execute(&mut **tx)
+        .await?;
+        refresh_threads(&mut tx, &BTreeSet::from([id])).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Marquages en attente d'un compte, regroupés par dossier et par valeur.
+    pub async fn pending_flags(&self, account: AccountId) -> Result<Vec<PendingFlags>> {
+        let rows = sqlx::query(
+            "SELECT p.message_id, p.seen, f.remote_name, f.display_name, f.role, f.uidvalidity, l.remote_id
+             FROM pending_flags p JOIN messages m ON m.id = p.message_id
+             JOIN message_locations l ON l.message_id = m.id JOIN folders f ON f.id = l.folder_id
+             WHERE m.account_id = ?1 ORDER BY f.id, p.seen, l.remote_id",
+        )
+        .bind(account)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut pending: Vec<PendingFlags> = Vec::new();
+        for r in &rows {
+            let folder = remote_folder(r);
+            let seen: bool = r.get("seen");
+            let (remote_id, message): (String, MessageId) = (r.get("remote_id"), r.get("message_id"));
+            match pending.last_mut() {
+                Some(last) if last.folder.remote_name == folder.remote_name && last.seen == seen => {
+                    last.remote_ids.push(remote_id);
+                    last.messages.push(message);
+                }
+                _ => pending.push(PendingFlags {
+                    folder,
+                    validity: r.get("uidvalidity"),
+                    seen,
+                    remote_ids: vec![remote_id],
+                    messages: vec![message],
+                }),
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Le serveur a reçu ces marquages. Un marquage plus récent, de valeur différente, reste en attente.
+    pub async fn clear_pending_flags(&self, messages: &[MessageId], seen: bool) -> Result<()> {
+        let _turn = self.write_turn().await;
+        sqlx::query(
+            "DELETE FROM pending_flags WHERE seen = ?1 AND message_id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(seen)
+        .bind(serde_json::to_string(messages)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_view_mode(&self, account: AccountId, mode: ViewMode) -> Result<()> {
+        let _turn = self.write_turn().await;
+        sqlx::query("UPDATE accounts SET view_mode = ?1 WHERE id = ?2")
+            .bind(mode.as_str())
+            .bind(account)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn remote_folder(r: &sqlx::sqlite::SqliteRow) -> RemoteFolder {
+    RemoteFolder {
+        remote_name: r.get("remote_name"),
+        display_name: r.get("display_name"),
+        role: r
+            .get::<Option<String>, _>("role")
+            .as_deref()
+            .and_then(FolderRole::parse),
+    }
+}

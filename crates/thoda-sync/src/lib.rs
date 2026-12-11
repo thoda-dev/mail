@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use thoda_core::{Account, AccountId, MailProvider, ProviderError, ThreadId, WatchHint};
+use thoda_core::{Account, AccountId, MailProvider, MessageId, ProviderError, ThreadId, WatchHint};
 use thoda_store::{Store, StoreError};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -41,6 +41,7 @@ pub struct Ticket {
 
 struct Worker {
     task: JoinHandle<()>,
+    provider: Arc<dyn MailProvider>,
     /// Réveille la tâche pour une passe immédiate.
     wake: Arc<Notify>,
 }
@@ -130,13 +131,18 @@ impl SyncEngine {
             self.store.clone(),
             self.sink.clone(),
             account,
-            provider,
+            provider.clone(),
             interval,
             wake.clone(),
         ));
-        if let Some(previous) = workers.running.insert(id, Worker { task, wake }) {
+        if let Some(previous) = workers.running.insert(id, Worker { task, provider, wake }) {
             previous.task.abort();
         }
+    }
+
+    /// Fournisseur d'un compte synchronisé, pour lire ou modifier un message hors des passes.
+    pub fn provider(&self, account: AccountId) -> Option<Arc<dyn MailProvider>> {
+        self.workers().running.get(&account).map(|w| w.provider.clone())
     }
 
     /// Demande une passe tout de suite, ou juste après celle en cours. `false` si le compte n'a pas de tâche.
@@ -235,6 +241,56 @@ async fn wait_for_change(
     tokio::time::sleep_until(deadline).await;
 }
 
+/// Envoie au serveur les marquages lu / non lu faits dans l'appli. Ce que le serveur refuse ou ne reçoit pas reste en attente pour la passe suivante, sans bloquer celle-ci. Renvoie le nombre de marquages restés en attente.
+pub async fn push_pending_flags(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: AccountId,
+) -> Result<usize, SyncError> {
+    let _turn = store.flags_turn(account).await;
+    push_flags(store, provider, account).await
+}
+
+async fn push_flags(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: AccountId,
+) -> Result<usize, SyncError> {
+    let mut sent: Vec<(MessageId, bool)> = Vec::new();
+    let mut unsent = std::collections::HashSet::new();
+    for batch in store.pending_flags(account).await? {
+        let change = thoda_core::FlagChange {
+            seen: Some(batch.seen),
+            flagged: None,
+        };
+        match provider
+            .set_flags(&batch.folder, &batch.remote_ids, change, batch.validity)
+            .await
+        {
+            // Sans flags côté serveur, il n'y a rien à rattraper.
+            Ok(()) | Err(ProviderError::Unsupported) => {
+                sent.extend(batch.messages.into_iter().map(|m| (m, batch.seen)));
+            }
+            Err(e) => {
+                tracing::info!(account, folder = %batch.folder.remote_name, error = %e, "marquage laissé en attente");
+                unsent.extend(batch.messages);
+            }
+        }
+    }
+    // Un message rangé dans plusieurs dossiers ne sort de l'attente que si tous ont été mis à jour.
+    for seen in [true, false] {
+        let done: Vec<MessageId> = sent
+            .iter()
+            .filter(|(m, s)| *s == seen && !unsent.contains(m))
+            .map(|(m, _)| *m)
+            .collect();
+        if !done.is_empty() {
+            store.clear_pending_flags(&done, seen).await?;
+        }
+    }
+    Ok(unsent.len())
+}
+
 /// Une passe complète sur tous les dossiers d'un compte, signalée dossier par dossier.
 pub async fn sync_account(
     store: &Store,
@@ -242,6 +298,8 @@ pub async fn sync_account(
     account: &Account,
     sink: &dyn EventSink,
 ) -> Result<(), SyncError> {
+    // D'abord, pour que le serveur ait l'état de l'appli. Ce qui reste en attente est protégé de la synchro dans le cache.
+    push_pending_flags(store, provider, account.id).await?;
     let folders = provider.list_folders().await?;
     // Dossiers supprimés côté serveur : leurs messages quittent la liste.
     let names: Vec<String> = folders.iter().map(|f| f.remote_name.clone()).collect();
@@ -258,9 +316,11 @@ pub async fn sync_account(
         }
         // Un lot à la fois, signalé dès qu'il est rangé. Après un échec, la passe suivante reprend au dernier lot rangé.
         loop {
+            let turn = store.flags_turn(account.id).await;
             let cursor = store.folder_cursor(folder_id).await?;
             let delta = provider.sync_folder(&folder, &cursor).await?;
             let touched = store.apply_delta(account, folder_id, &delta).await?;
+            drop(turn);
             if !touched.is_empty() {
                 sink.mail_changed(account.id, touched.into_iter().collect());
             }
@@ -366,7 +426,12 @@ mod tests {
         ) -> Result<thoda_core::FolderDelta, ProviderError> {
             Ok(Default::default())
         }
-        async fn fetch_raw(&self, _: &thoda_core::RemoteFolder, _: &str) -> Result<Vec<u8>, ProviderError> {
+        async fn fetch_raw(
+            &self,
+            _: &thoda_core::RemoteFolder,
+            _: &str,
+            _: Option<i64>,
+        ) -> Result<Vec<u8>, ProviderError> {
             Err(ProviderError::Unsupported)
         }
         async fn set_flags(
@@ -374,6 +439,7 @@ mod tests {
             _: &thoda_core::RemoteFolder,
             _: &[String],
             _: thoda_core::FlagChange,
+            _: Option<i64>,
         ) -> Result<(), ProviderError> {
             Ok(())
         }
@@ -458,6 +524,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(provider.passes.load(SeqCst), 1);
 
+        assert!(engine.provider(account.id).is_some());
+        assert!(engine.provider(account.id + 1).is_none());
         assert!(engine.sync_now(account.id));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(provider.passes.load(SeqCst), 2);
@@ -472,6 +540,16 @@ mod tests {
         offline: std::sync::atomic::AtomicBool,
         /// Nombre de lots par dossier, un message par lot.
         batches: std::sync::atomic::AtomicUsize,
+        /// Marquages reçus : dossier, identifiants, lu.
+        flagged: Mutex<Vec<(String, Vec<String>, bool)>>,
+        /// Refuse tout marquage (droits insuffisants, dossier disparu…).
+        reject_flags: std::sync::atomic::AtomicBool,
+        /// Une fois tout livré, redit que le message 1 est non lu (état lu avant un marquage).
+        reports_unread: std::sync::atomic::AtomicBool,
+        /// Retient la récupération suivante : signale `entered`, attend `release`.
+        hold: std::sync::atomic::AtomicBool,
+        entered: Notify,
+        release: Notify,
     }
 
     impl FakeServer {
@@ -488,6 +566,12 @@ mod tests {
                 folders: Mutex::new(folders),
                 offline: false.into(),
                 batches: 1.into(),
+                flagged: Mutex::default(),
+                reject_flags: false.into(),
+                reports_unread: false.into(),
+                hold: false.into(),
+                entered: Notify::new(),
+                release: Notify::new(),
             }
         }
     }
@@ -517,8 +601,22 @@ mod tests {
             let delivered: usize = cursor.token.as_deref().map_or(0, |t| t.parse().unwrap());
             let batches = self.batches.load(std::sync::atomic::Ordering::SeqCst);
             if delivered >= batches {
+                let flags = if self.reports_unread.load(std::sync::atomic::Ordering::SeqCst) {
+                    vec![thoda_core::FlagUpdate {
+                        remote_id: "1".into(),
+                        is_unread: true,
+                    }]
+                } else {
+                    vec![]
+                };
+                // Delta lu sur le serveur ; il n'est rangé dans le cache qu'après le retour.
+                if self.hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
                 return Ok(thoda_core::FolderDelta {
                     cursor: cursor.clone(),
+                    flags,
                     ..Default::default()
                 });
             }
@@ -547,15 +645,32 @@ mod tests {
                 ..Default::default()
             })
         }
-        async fn fetch_raw(&self, _: &thoda_core::RemoteFolder, _: &str) -> Result<Vec<u8>, ProviderError> {
+        async fn fetch_raw(
+            &self,
+            _: &thoda_core::RemoteFolder,
+            _: &str,
+            _: Option<i64>,
+        ) -> Result<Vec<u8>, ProviderError> {
             Err(ProviderError::Unsupported)
         }
         async fn set_flags(
             &self,
-            _: &thoda_core::RemoteFolder,
-            _: &[String],
-            _: thoda_core::FlagChange,
+            folder: &thoda_core::RemoteFolder,
+            ids: &[String],
+            change: thoda_core::FlagChange,
+            _: Option<i64>,
         ) -> Result<(), ProviderError> {
+            if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ProviderError::Network("connexion perdue".into()));
+            }
+            if self.reject_flags.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ProviderError::Other("NO permission refusée".into()));
+            }
+            self.flagged.lock().unwrap().push((
+                folder.remote_name.clone(),
+                ids.to_vec(),
+                change.seen.unwrap_or_default(),
+            ));
             Ok(())
         }
         async fn move_to(
@@ -697,6 +812,116 @@ mod tests {
         assert!(!engine.start_prepared(late, account.clone(), provider.clone()));
         engine.start(account.clone(), provider);
         assert!(!engine.is_running(account.id));
+    }
+
+    /// Un marquage lu que le serveur n'a pas reçu (réseau coupé) reste en attente, puis part à la passe suivante.
+    #[tokio::test]
+    async fn pending_flags_are_replayed_until_the_server_takes_them() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let provider = FakeServer::new(&[("INBOX", Some(thoda_core::FolderRole::Inbox))]);
+        let sink = Recorder::default();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let thread = store.list_rows(&ListQuery::default()).await.unwrap()[0].thread_id;
+        store.mark_thread_read(thread).await.unwrap();
+
+        provider.offline.store(true, SeqCst);
+        assert_eq!(
+            push_pending_flags(&store, &provider, account.id).await.unwrap(),
+            1
+        );
+        assert!(provider.flagged.lock().unwrap().is_empty());
+        assert_eq!(store.pending_flags(account.id).await.unwrap().len(), 1);
+
+        provider.offline.store(false, SeqCst);
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        assert_eq!(
+            *provider.flagged.lock().unwrap(),
+            vec![("INBOX".to_owned(), vec!["1".to_owned()], true)]
+        );
+        assert!(store.pending_flags(account.id).await.unwrap().is_empty());
+        assert_eq!(store.unread_thread_count(None).await.unwrap(), 0);
+    }
+
+    /// Un marquage que le serveur refuse reste en attente, sans empêcher la passe de recevoir les nouveaux messages.
+    #[tokio::test]
+    async fn a_refused_flag_does_not_block_the_sync() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let provider = FakeServer::new(&[("INBOX", Some(thoda_core::FolderRole::Inbox))]);
+        let sink = Recorder::default();
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        let thread = store.list_rows(&ListQuery::default()).await.unwrap()[0].thread_id;
+        store.mark_thread_read(thread).await.unwrap();
+
+        provider.reject_flags.store(true, SeqCst);
+        provider.batches.store(2, SeqCst);
+        sync_account(&store, &provider, &account, &sink).await.unwrap();
+        assert_eq!(
+            store.list_rows(&ListQuery::default()).await.unwrap().len(),
+            2,
+            "le nouveau message arrive"
+        );
+        assert_eq!(
+            store.pending_flags(account.id).await.unwrap().len(),
+            1,
+            "le marquage reste en attente"
+        );
+        assert_eq!(
+            store.unread_thread_count(None).await.unwrap(),
+            1,
+            "seul le nouveau message est non lu"
+        );
+    }
+
+    /// Un marquage fait pendant qu'une passe a déjà lu l'état non lu du serveur : son acquittement attend que ce delta soit rangé, qui ne défait donc pas le marquage.
+    #[tokio::test]
+    async fn a_flag_is_not_acknowledged_between_fetching_and_storing_a_delta() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let provider = Arc::new(FakeServer::new(&[("INBOX", Some(thoda_core::FolderRole::Inbox))]));
+        let sink = Arc::new(Recorder::default());
+        sync_account(&store, provider.as_ref(), &account, sink.as_ref())
+            .await
+            .unwrap();
+
+        provider.reports_unread.store(true, SeqCst);
+        provider.hold.store(true, SeqCst);
+        let pass = tokio::spawn({
+            let (store, provider, account, sink) =
+                (store.clone(), provider.clone(), account.clone(), sink.clone());
+            async move { sync_account(&store, provider.as_ref(), &account, sink.as_ref()).await }
+        });
+        provider.entered.notified().await;
+
+        let thread = store.list_rows(&ListQuery::default()).await.unwrap()[0].thread_id;
+        store.mark_thread_read(thread).await.unwrap();
+        let push = tokio::spawn({
+            let (store, provider) = (store.clone(), provider.clone());
+            async move { push_pending_flags(&store, provider.as_ref(), account.id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        provider.release.notify_one();
+        pass.await.unwrap().unwrap();
+        push.await.unwrap().unwrap();
+
+        assert_eq!(
+            provider.flagged.lock().unwrap().len(),
+            1,
+            "le serveur reçoit le marquage"
+        );
+        assert!(store.pending_flags(account.id).await.unwrap().is_empty());
+        assert_eq!(
+            store.unread_thread_count(None).await.unwrap(),
+            0,
+            "le delta antérieur ne rétablit pas le non lu"
+        );
     }
 
     /// Un compte retiré pendant que son démarrage se prépare (lecture du trousseau) ne doit pas démarrer ensuite.

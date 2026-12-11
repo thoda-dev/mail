@@ -4,15 +4,23 @@ use std::collections::BTreeSet;
 
 use sqlx::{Row, Sqlite, Transaction};
 use thoda_core::threading::{clean_message_id, has_reply_prefix, normalize_subject};
-use thoda_core::{Account, FlagUpdate, FolderDelta, FolderId, IncomingMessage, SyncCursor, ThreadId};
+use thoda_core::{
+    Account, FlagUpdate, FolderDelta, FolderId, IncomingMessage, MessageId, SyncCursor, ThreadId,
+};
 
-use crate::{Result, Store, visible_message};
+use thoda_html::quote::{QuoteKind, Split, quoted_messages, split_message, unmarked_quote};
+
+use crate::{MessageSource, Result, Store, StoreError, visible_message};
 
 /// Fenêtre du repli sur l'objet : au-delà, deux messages de même objet ne sont pas rattachés.
 const SUBJECT_FALLBACK_WINDOW: i64 = 30 * 24 * 3600;
 const SNIPPET_LEN: usize = 200;
+/// Messages précédents auxquels une citation est comparée : elle reprend en général les derniers.
+const QUOTE_LOOKBACK: usize = 30;
+/// Messages d'un fil dont les citations sont recalculées, les plus récents.
+const QUOTE_WINDOW: i64 = 300;
 /// À incrémenter quand le calcul des aperçus change : ceux du cache sont alors recalculés au lancement.
-const PREVIEW_VERSION: u32 = 1;
+const PREVIEW_VERSION: u32 = 8;
 const PREVIEW_VERSION_KEY: &str = "preview_version";
 
 impl Store {
@@ -47,7 +55,7 @@ impl Store {
         Ok(touched)
     }
 
-    /// Recalcule une fois les aperçus et l'index des messages rangés avec une ancienne conversion du HTML. Renvoie `true` s'il y a eu quelque chose à faire.
+    /// Recalcule une fois les aperçus, les citations et l'index des messages rangés avec un ancien calcul. Renvoie `true` s'il y a eu quelque chose à faire.
     pub async fn refresh_previews(&self) -> Result<bool> {
         if self.setting::<u32>(PREVIEW_VERSION_KEY).await? == Some(PREVIEW_VERSION) {
             return Ok(false);
@@ -57,7 +65,7 @@ impl Store {
             // Par lots, pour ne pas bloquer la synchro pendant toute la reprise.
             let mut tx = self.write_tx().await?;
             let rows = sqlx::query(
-                "SELECT b.message_id, b.text_plain, b.html_raw, m.subject, m.from_name, m.from_addr, m.thread_id
+                "SELECT b.message_id, b.text_plain, b.html_raw, m.subject, m.from_name, m.from_addr, m.thread_id, m.fetch_state, m.has_attachments
                  FROM message_bodies b JOIN messages m ON m.id = b.message_id
                  WHERE b.message_id > ?1 ORDER BY b.message_id LIMIT 200",
             )
@@ -71,30 +79,30 @@ impl Store {
             let mut touched = BTreeSet::new();
             for r in &rows {
                 let id: i64 = r.get("message_id");
-                let body = r
-                    .get::<Option<String>, _>("text_plain")
-                    .or_else(|| {
-                        r.get::<Option<String>, _>("html_raw")
-                            .as_deref()
-                            .map(html_to_text)
-                    })
-                    .unwrap_or_default();
-                sqlx::query("UPDATE messages SET snippet = ?1 WHERE id = ?2")
-                    .bind(snippet_of(&body))
-                    .bind(id)
-                    .execute(&mut **tx)
-                    .await?;
-                sqlx::query("UPDATE message_bodies SET useful_text = ?1 WHERE message_id = ?2")
-                    .bind(&body)
-                    .bind(id)
-                    .execute(&mut **tx)
-                    .await?;
+                let text_plain: Option<String> = r.get("text_plain");
+                let html: Option<String> = r.get("html_raw");
+                let fetched: bool = r.get::<String, _>("fetch_state") == "full";
+                let useful = write_body(
+                    &mut tx,
+                    id,
+                    text_plain.as_deref(),
+                    html.as_deref(),
+                    r.get("has_attachments"),
+                )
+                .await?;
+                if !fetched {
+                    // Corps à retélécharger (images intégrées) : il le reste.
+                    sqlx::query("UPDATE messages SET fetch_state = 'headers' WHERE id = ?1")
+                        .bind(id)
+                        .execute(&mut **tx)
+                        .await?;
+                }
                 let sender = format!(
                     "{} {}",
                     r.get::<Option<String>, _>("from_name").unwrap_or_default(),
                     r.get::<String, _>("from_addr")
                 );
-                index(&mut tx, id, r.get("subject"), sender.trim(), &body).await?;
+                index(&mut tx, id, r.get("subject"), sender.trim(), &useful).await?;
                 touched.insert(r.get::<ThreadId, _>("thread_id"));
             }
             refresh_threads(&mut tx, &touched).await?;
@@ -102,6 +110,50 @@ impl Store {
         }
         self.set_setting(PREVIEW_VERSION_KEY, &PREVIEW_VERSION).await?;
         Ok(true)
+    }
+
+    /// Corps d'un message synchronisé sans lui (gros message), téléchargé à l'ouverture depuis `source`. Renvoie son fil. Rien n'est enregistré si le message n'est plus à cet emplacement.
+    pub async fn save_fetched_body(
+        &self,
+        id: MessageId,
+        source: &MessageSource,
+        text_plain: Option<String>,
+        html: Option<String>,
+        has_attachments: bool,
+    ) -> Result<ThreadId> {
+        let mut tx = self.write_tx().await?;
+        let row = sqlx::query(
+            "SELECT m.thread_id, m.subject, m.from_name, m.from_addr FROM messages m
+             WHERE m.id = ?1 AND m.message_id_hdr = ?2 AND EXISTS (
+                 SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id
+                 WHERE l.message_id = m.id AND f.remote_name = ?3 AND l.remote_id = ?4 AND f.uidvalidity IS ?5)",
+        )
+        .bind(id)
+        .bind(&source.message_id_hdr)
+        .bind(&source.folder.remote_name)
+        .bind(&source.remote_id)
+        .bind(source.validity)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StoreError::NotFound("message"))?;
+        let thread: ThreadId = row.get("thread_id");
+        let body = write_body(
+            &mut tx,
+            id,
+            text_plain.as_deref(),
+            html.as_deref(),
+            has_attachments,
+        )
+        .await?;
+        let sender = format!(
+            "{} {}",
+            row.get::<Option<String>, _>("from_name").unwrap_or_default(),
+            row.get::<String, _>("from_addr")
+        );
+        index(&mut tx, id, row.get("subject"), sender.trim(), &body).await?;
+        refresh_threads(&mut tx, &BTreeSet::from([thread])).await?;
+        tx.commit().await?;
+        Ok(thread)
     }
 
     /// Range des messages d'un dossier. Renvoie les fils touchés.
@@ -253,6 +305,7 @@ async fn set_unread_in(
         "UPDATE messages SET is_unread = ?1
          WHERE id = (SELECT message_id FROM message_locations WHERE folder_id = ?2 AND remote_id = ?3)
            AND is_unread <> ?1
+           AND NOT EXISTS (SELECT 1 FROM pending_flags p WHERE p.message_id = messages.id)
          RETURNING thread_id",
     )
     .bind(update.is_unread)
@@ -300,19 +353,28 @@ async fn ingest_one(
     {
         let id: i64 = row.get("id");
         let thread: ThreadId = row.get("thread_id");
-        sqlx::query("UPDATE messages SET is_unread = ?1 WHERE id = ?2")
-            .bind(msg.is_unread)
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
+        // Un marquage fait dans l'appli et pas encore reçu par le serveur l'emporte.
+        sqlx::query(
+            "UPDATE messages SET is_unread = ?1 WHERE id = ?2
+             AND NOT EXISTS (SELECT 1 FROM pending_flags p WHERE p.message_id = messages.id)",
+        )
+        .bind(msg.is_unread)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
         let mut touched = vec![thread];
         touched.extend(insert_location(tx, id, folder, &msg.remote_id).await?);
         // Connu par ses seuls en-têtes et le corps arrive maintenant : on le complète.
-        if row.get::<String, _>("fetch_state") == "headers"
-            && let Some(body) = body_text(msg)
-        {
-            write_body(tx, id, msg, &body).await?;
-            index_message(tx, id, msg, Some(&body)).await?;
+        if row.get::<String, _>("fetch_state") == "headers" && has_body(msg) {
+            let useful = write_body(
+                tx,
+                id,
+                msg.text_plain.as_deref(),
+                msg.html.as_deref(),
+                msg.has_attachments,
+            )
+            .await?;
+            index_message(tx, id, msg, Some(&useful)).await?;
         }
         return Ok(touched);
     }
@@ -363,48 +425,77 @@ async fn ingest_one(
     let mut touched = vec![thread];
     touched.extend(insert_location(tx, id, folder, &msg.remote_id).await?);
 
-    let body = body_text(msg);
-    if let Some(body) = &body {
-        write_body(tx, id, msg, body).await?;
-    }
-    index_message(tx, id, msg, body.as_deref()).await?;
+    let useful = if has_body(msg) {
+        Some(
+            write_body(
+                tx,
+                id,
+                msg.text_plain.as_deref(),
+                msg.html.as_deref(),
+                msg.has_attachments,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    index_message(tx, id, msg, useful.as_deref()).await?;
 
     Ok(touched)
 }
 
-/// Texte du corps : la partie texte brut, sinon le HTML grossièrement converti.
-fn body_text(msg: &IncomingMessage) -> Option<String> {
-    msg.text_plain
-        .clone()
-        .or_else(|| msg.html.as_deref().map(html_to_text))
+fn has_body(msg: &IncomingMessage) -> bool {
+    msg.text_plain.is_some() || msg.html.is_some()
 }
 
-/// Enregistre le corps d'un message et en déduit son aperçu.
+/// Enregistre le corps d'un message, découpé en partie utile, citation et signature, et en déduit son aperçu. Renvoie la partie utile, seule indexée. Le statut « dans le fil » de la citation est calculé avec le fil ([`refresh_quotes`]).
 async fn write_body(
     tx: &mut Transaction<'static, Sqlite>,
     id: i64,
-    msg: &IncomingMessage,
-    body: &str,
-) -> Result<()> {
+    text_plain: Option<&str>,
+    html: Option<&str>,
+    has_attachments: bool,
+) -> Result<String> {
+    let split = split_message(text_plain, html);
     sqlx::query("UPDATE messages SET snippet = ?1, fetch_state = 'full', has_attachments = ?2 WHERE id = ?3")
-        .bind(snippet_of(body))
-        .bind(msg.has_attachments)
+        .bind(snippet_of(preview_of(&split)))
+        .bind(has_attachments)
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    // Les champs useful_text / quoted_text seront remplis par la détection des citations (jalon 3).
     sqlx::query(
-        "INSERT INTO message_bodies (message_id, text_plain, html_raw, useful_text) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (message_id) DO UPDATE SET text_plain = excluded.text_plain,
-             html_raw = excluded.html_raw, useful_text = excluded.useful_text",
+        "INSERT INTO message_bodies (message_id, text_plain, html_raw, useful_text, quoted_text, quote_kind, quote_in_thread, signature_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
+         ON CONFLICT (message_id) DO UPDATE SET text_plain = excluded.text_plain, html_raw = excluded.html_raw,
+             useful_text = excluded.useful_text, quoted_text = excluded.quoted_text, quote_kind = excluded.quote_kind,
+             quote_in_thread = NULL, signature_text = excluded.signature_text",
     )
     .bind(id)
-    .bind(&msg.text_plain)
-    .bind(&msg.html)
-    .bind(body)
+    .bind(text_plain)
+    .bind(html)
+    .bind(&split.useful)
+    .bind(split.quote.as_ref().map(|(_, text)| text))
+    .bind(split.quote.as_ref().map(|(kind, _)| kind_name(*kind)))
+    .bind(&split.signature)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(split.useful)
+}
+
+/// Texte de l'aperçu : ce que le message apporte, sinon ce qu'il transfère.
+fn preview_of(split: &Split) -> &str {
+    if split.useful.is_empty() {
+        split.quote.as_ref().map_or("", |(_, text)| text)
+    } else {
+        &split.useful
+    }
+}
+
+pub(crate) fn kind_name(kind: QuoteKind) -> &'static str {
+    match kind {
+        QuoteKind::Reply => "reply",
+        QuoteKind::Forward => "forward",
+    }
 }
 
 /// (Ré)indexe un message pour la recherche plein texte.
@@ -579,6 +670,7 @@ pub(crate) async fn refresh_threads(
     threads: &BTreeSet<ThreadId>,
 ) -> Result<()> {
     for &thread in threads {
+        refresh_quotes(tx, thread).await?;
         let rows = sqlx::query(concat!(
             "SELECT m.subject, m.from_name, m.from_addr, m.is_from_me, m.is_unread, m.date, m.snippet
              FROM messages m WHERE m.thread_id = ?1 AND ",
@@ -628,6 +720,70 @@ pub(crate) fn sender_label(name: Option<String>, addr: String, is_from_me: bool)
 }
 
 /// Aperçu : le début du texte, sans les adresses seules (images et liens des lettres d'information).
+/// Compare les citations du fil à ses messages précédents : combien en reprennent-elles (statut « dans le fil »), et lesquels cachent une citation sans marqueur.
+async fn refresh_quotes(tx: &mut Transaction<'static, Sqlite>, thread: ThreadId) -> Result<()> {
+    // Les seuls messages affichés dans le fil, comme `Store::thread` : un original en Corbeille n'y est plus.
+    let mut rows = sqlx::query(concat!(
+        "SELECT m.id, m.subject, m.from_name, m.from_addr, b.useful_text, b.quoted_text, b.quote_in_thread
+         FROM messages m JOIN message_bodies b ON b.message_id = m.id
+         WHERE m.thread_id = ?1 AND ",
+        visible_message!(),
+        " ORDER BY m.date DESC, m.id DESC LIMIT ?2"
+    ))
+    .bind(thread)
+    .bind(QUOTE_WINDOW)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.reverse();
+    let mut earlier: Vec<String> = Vec::new();
+    for r in rows {
+        let id: i64 = r.get("id");
+        let mut useful: String = r.get::<Option<String>, _>("useful_text").unwrap_or_default();
+        let recent: Vec<&str> = earlier[earlier.len().saturating_sub(QUOTE_LOOKBACK)..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if let Some(quoted) = r.get::<Option<String>, _>("quoted_text") {
+            let count = quoted_messages(&quoted, &recent) as i64;
+            if r.get::<Option<i64>, _>("quote_in_thread") != Some(count) {
+                sqlx::query("UPDATE message_bodies SET quote_in_thread = ?1 WHERE message_id = ?2")
+                    .bind(count)
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        } else if let Some(split) = unmarked_quote(&useful, &recent)
+            && let Some((kind, quoted)) = &split.quote
+        {
+            sqlx::query(
+                "UPDATE message_bodies SET useful_text = ?1, quoted_text = ?2, quote_kind = ?3, quote_in_thread = ?4
+                 WHERE message_id = ?5",
+            )
+            .bind(&split.useful)
+            .bind(quoted)
+            .bind(kind_name(*kind))
+            .bind(quoted_messages(quoted, &recent) as i64)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("UPDATE messages SET snippet = ?1 WHERE id = ?2")
+                .bind(snippet_of(&split.useful))
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            let sender = format!(
+                "{} {}",
+                r.get::<Option<String>, _>("from_name").unwrap_or_default(),
+                r.get::<String, _>("from_addr")
+            );
+            index(tx, id, r.get("subject"), sender.trim(), &split.useful).await?;
+            useful = split.useful;
+        }
+        earlier.push(useful);
+    }
+    Ok(())
+}
+
 fn snippet_of(text: &str) -> String {
     text.split_whitespace()
         .filter(|word| !is_link(word))
@@ -643,11 +799,6 @@ fn is_link(word: &str) -> bool {
     bare.starts_with("http://") || bare.starts_with("https://") || bare.starts_with("mailto:")
 }
 
-/// Texte d'un corps HTML : sans `<head>`, `<style>` ni `<script>`, entités décodées.
-fn html_to_text(html: &str) -> String {
-    mail_parser::decoders::html::html_to_text(html)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,7 +806,7 @@ mod tests {
     #[test]
     fn strips_tags_for_snippets() {
         assert_eq!(
-            snippet_of(&html_to_text("<p>Bonjour&nbsp;<b>Thomas</b></p>")),
+            snippet_of(&thoda_html::to_text("<p>Bonjour&nbsp;<b>Thomas</b></p>")),
             "Bonjour Thomas"
         );
     }

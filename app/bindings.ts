@@ -29,6 +29,16 @@ export const commands = {
 	syncStates: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in number]: SyncState_Serialize }>("sync_states", undefined, options),
 	/** Synchronise tout de suite les comptes donnés (tous si `None`). Un compte dont la synchro n'a pas pu démarrer (trousseau…) est relancé. */
 	syncNow: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("sync_now", { accounts }, options),
+	/** Les messages visibles d'un fil, du plus ancien au plus récent. */
+	openThread: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<ThreadView_Serialize>("open_thread", { id }, options),
+	/** Fil actuel d'un message : le drawer suit ainsi un fil que la synchro a réuni à un autre. */
+	messageThread: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("message_thread", { id }, options),
+	/** Contenu d'un message dans le mode choisi. Un message synchronisé sans son corps (gros message) est d'abord téléchargé. */
+	messageContent: (id: number, mode: ViewMode, remoteImages: boolean, options?: InvokeOptions) => __TAURI_INVOKE<MessageContent_Serialize>("message_content", { id, mode, remoteImages }, options),
+	/** Marque le fil lu dans le cache, puis sur le serveur en tâche de fond. Un marquage que le serveur ne reçoit pas reste en attente et repart à chaque passe. */
+	markThreadRead: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_thread_read", { id }, options),
+	/** Mode d'affichage par défaut des messages d'un compte. */
+	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
@@ -132,6 +142,18 @@ export type Account_Serialize = {
 /**  La liste des comptes ou des groupes a changé. */
 export type AccountsChanged = null;
 
+export type Address = Address_Serialize | Address_Deserialize;
+
+export type Address_Deserialize = {
+	name?: string | null,
+	email: string,
+};
+
+export type Address_Serialize = {
+	name: string | null,
+	email: string,
+};
+
 /**  Résultat de la recherche. */
 export type Discovery = Discovery_Serialize | Discovery_Deserialize;
 
@@ -148,6 +170,11 @@ export type Discovery_Serialize = { kind: "found"; config: ImapAccountConfig_Ser
 { kind: "oauthOnly"; providerName: string } | 
 /**  Rien trouvé : formulaire manuel. */
 { kind: "notFound" };
+
+export type ForwardHeader = {
+	name: string,
+	value: string,
+};
 
 /**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
 export type ImapAccountConfig = ImapAccountConfig_Serialize | ImapAccountConfig_Deserialize;
@@ -242,6 +269,73 @@ export type MailChanged = {
 	threadIds: number[],
 };
 
+/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
+export type MessageContent = MessageContent_Serialize | MessageContent_Deserialize;
+
+/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
+export type MessageContent_Deserialize = {
+	text?: string | null,
+	html?: string | null,
+	/**  Images distantes remplacées par un emplacement, citation et signature comprises : le drawer propose de les charger. */
+	blockedImages: number,
+	/**  Fonds distants bloqués, chargés avec les images. */
+	blockedBackgrounds: number,
+	/**  Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer. */
+	incomplete?: string | null,
+	quote?: QuoteContent_Deserialize | null,
+	signature?: Part_Deserialize | null,
+};
+
+/**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
+export type MessageContent_Serialize = {
+	text: string | null,
+	html: string | null,
+	/**  Images distantes remplacées par un emplacement, citation et signature comprises : le drawer propose de les charger. */
+	blockedImages: number,
+	/**  Fonds distants bloqués, chargés avec les images. */
+	blockedBackgrounds: number,
+	/**  Corps du cache affiché faute d'avoir pu télécharger le complet, avec la raison : le drawer propose de réessayer. */
+	incomplete: string | null,
+	quote: QuoteContent_Serialize | null,
+	signature: Part_Serialize | null,
+};
+
+export type MessageSummary = MessageSummary_Serialize | MessageSummary_Deserialize;
+
+export type MessageSummary_Deserialize = {
+	id: number,
+	from: Address_Deserialize,
+	to: Address_Deserialize[],
+	cc: Address_Deserialize[],
+	/**  Secondes Unix. */
+	date: number,
+	unread: boolean,
+	fromMe: boolean,
+	hasAttachments: boolean,
+	snippet: string,
+	/**  Badges de dossier. */
+	folders: string[],
+	/**  Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux. */
+	quoteInThread?: number | null,
+};
+
+export type MessageSummary_Serialize = {
+	id: number,
+	from: Address_Serialize,
+	to: Address_Serialize[],
+	cc: Address_Serialize[],
+	/**  Secondes Unix. */
+	date: number,
+	unread: boolean,
+	fromMe: boolean,
+	hasAttachments: boolean,
+	snippet: string,
+	/**  Badges de dossier. */
+	folders: string[],
+	/**  Messages du fil que sa citation reprend (`None` : rien de cité). Relu avec le fil, il suit l'arrivée ou le départ des originaux. */
+	quoteInThread: number | null,
+};
+
 export type NewImapAccount = NewImapAccount_Serialize | NewImapAccount_Deserialize;
 
 export type NewImapAccount_Deserialize = {
@@ -256,6 +350,21 @@ export type NewImapAccount_Serialize = {
 	password: string,
 	displayName: string | null,
 	config: ImapAccountConfig_Serialize,
+};
+
+/**  Une partie repliable : en texte, ou en document HTML. */
+export type Part = Part_Serialize | Part_Deserialize;
+
+/**  Une partie repliable : en texte, ou en document HTML. */
+export type Part_Deserialize = {
+	text?: string | null,
+	html?: string | null,
+};
+
+/**  Une partie repliable : en texte, ou en document HTML. */
+export type Part_Serialize = {
+	text: string | null,
+	html: string | null,
 };
 
 export type Prefs = Prefs_Serialize | Prefs_Deserialize;
@@ -279,6 +388,34 @@ export type Prefs_Serialize = {
 	drawerPinned: boolean,
 	updateChannel: UpdateChannel,
 };
+
+/**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */
+export type QuoteContent = QuoteContent_Serialize | QuoteContent_Deserialize;
+
+/**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */
+export type QuoteContent_Deserialize = {
+	kind: QuoteKind,
+	/**  Messages du fil qu'elle reprend. */
+	inThread: number,
+	text?: string | null,
+	html?: string | null,
+	/**  En-têtes d'un message transféré affiché en texte, à montrer en carte. */
+	headers: ForwardHeader[],
+};
+
+/**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */
+export type QuoteContent_Serialize = {
+	kind: QuoteKind,
+	/**  Messages du fil qu'elle reprend. */
+	inThread: number,
+	text: string | null,
+	html: string | null,
+	/**  En-têtes d'un message transféré affiché en texte, à montrer en carte. */
+	headers: ForwardHeader[],
+};
+
+/**  Nature d'une citation. */
+export type QuoteKind = "reply" | "forward";
 
 /**  Chiffrement de la connexion. */
 export type Security = 
@@ -335,6 +472,27 @@ export type SyncStatus_Serialize = {
 	accountId: number,
 	syncing: boolean,
 	error: string | null,
+};
+
+/**  Une conversation ouverte dans le drawer. */
+export type ThreadView = ThreadView_Serialize | ThreadView_Deserialize;
+
+/**  Une conversation ouverte dans le drawer. */
+export type ThreadView_Deserialize = {
+	id: number,
+	accountId: number,
+	subject: string,
+	/**  Du plus ancien au plus récent. */
+	messages: MessageSummary_Deserialize[],
+};
+
+/**  Une conversation ouverte dans le drawer. */
+export type ThreadView_Serialize = {
+	id: number,
+	accountId: number,
+	subject: string,
+	/**  Du plus ancien au plus récent. */
+	messages: MessageSummary_Serialize[],
 };
 
 export type UpdateChannel = "stable" | "beta";

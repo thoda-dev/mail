@@ -1,0 +1,298 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { useMailStore } from '../app/stores/mail'
+import { useReaderStore } from '../app/stores/reader'
+
+type Thread = { id: number, accountId: number, subject: string, messages: { id: number, unread: boolean }[] }
+
+const backend = vi.hoisted(() => ({
+  threads: new Map<number, Thread>(),
+  /** Retient l'ouverture d'un fil jusqu'à sa résolution. */
+  gates: new Map<number, Promise<void>>(),
+  marked: [] as number[],
+  keptThreads: [] as (number | null)[],
+  viewModes: [] as [number, string][],
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+}))
+
+vi.mock('~/bindings', () => {
+  const event = (name: string) => ({
+    listen: async (cb: (event: { payload: unknown }) => void) => {
+      backend.listeners.set(name, cb)
+      return () => backend.listeners.delete(name)
+    },
+  })
+  return {
+    commands: {
+      getPrefs: async () => ({ accounts: null, filter: 'unread', mode: 'threads', drawerWidth: 560, drawerPinned: false, updateChannel: 'stable' }),
+      setPrefs: async () => null,
+      listAccounts: async () => [{ id: 1, viewMode: 'clean' }],
+      listGroups: async () => [],
+      unreadByAccount: async () => ({}),
+      unreadCount: async () => 0,
+      syncStates: async () => ({}),
+      listRows: async (query: { keepThread: number | null }) => {
+        backend.keptThreads.push(query.keepThread)
+        return []
+      },
+      openThread: async (id: number) => {
+        // Le fil est lu à l'appel : une réponse retenue renvoie son état d'alors.
+        const thread = backend.threads.get(id)
+        const snapshot = thread && structuredClone(thread)
+        await backend.gates.get(id)
+        if (!snapshot) throw new Error('introuvable : fil')
+        return snapshot
+      },
+      messageThread: async (id: number) =>
+        [...backend.threads.values()].find(t => t.messages.some(m => m.id === id))?.id ?? null,
+      markThreadRead: async (id: number) => {
+        backend.marked.push(id)
+        backend.threads.get(id)!.messages.forEach(m => (m.unread = false))
+        return null
+      },
+      setViewMode: async (account: number, mode: string) => {
+        backend.viewModes.push([account, mode])
+        return null
+      },
+    },
+    events: {
+      mailChanged: event('mailChanged'),
+      accountsChanged: event('accountsChanged'),
+      syncStatus: event('syncStatus'),
+    },
+  }
+})
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
+function thread(id: number, unread: boolean[]): Thread {
+  return { id, accountId: 1, subject: `Fil ${id}`, messages: unread.map((u, i) => ({ id: id * 10 + i, unread: u })) }
+}
+
+describe('useReaderStore', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    backend.threads = new Map([[1, thread(1, [false, true])], [2, thread(2, [false])]])
+    backend.gates = new Map()
+    backend.marked = []
+    backend.keptThreads = []
+    backend.viewModes = []
+    backend.listeners.clear()
+    // Comptes déjà chargés, comme dans l'appli au moment d'ouvrir un fil.
+    useMailStore().accounts = [{ id: 1, viewMode: 'clean' }] as never
+  })
+
+  it('ouvre un fil sur son dernier message, le marque lu et le garde dans la liste', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+
+    await reader.open(1)
+    expect(reader.thread?.id).toBe(1)
+    expect(reader.focusId).toBe(11)
+    expect(backend.marked).toEqual([1])
+    await mail.refresh()
+    expect(backend.keptThreads.at(-1)).toBe(1)
+  })
+
+  it('compte chaque demande de mise en avant, même du message déjà ciblé', async () => {
+    const reader = useReaderStore()
+    await reader.open(1, 10)
+    const first = reader.focusRequests
+    await reader.open(1, 10)
+    expect(reader.focusId).toBe(10)
+    expect(reader.focusRequests).toBe(first + 1)
+  })
+
+  it('cible le message demandé', async () => {
+    const reader = useReaderStore()
+    await reader.open(1, 10)
+    expect(reader.focusId).toBe(10)
+  })
+
+  it('ne marque rien quand tout est déjà lu', async () => {
+    const reader = useReaderStore()
+    await reader.open(2)
+    expect(backend.marked).toEqual([])
+  })
+
+  it('à la fermeture, relit la liste sans garder le fil', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.open(1)
+    await reader.close()
+    expect(reader.thread).toBeNull()
+    expect(backend.keptThreads.at(-1)).toBeNull()
+  })
+
+  it('ignore l’ouverture d’un fil remplacé entre-temps', async () => {
+    const reader = useReaderStore()
+    let release!: () => void
+    backend.gates.set(1, new Promise(resolve => (release = resolve)))
+    const first = reader.open(1)
+    await reader.open(2)
+    release()
+    await first
+    expect(reader.thread?.id).toBe(2)
+    expect(backend.marked).toEqual([])
+  })
+
+  it('recharge le fil ouvert quand il change, et marque lu ce qui arrive', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(2)
+    backend.threads.get(2)!.messages.push({ id: 29, unread: true })
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [2] } })
+    await tick()
+    await tick()
+    expect(reader.thread?.messages.map(m => m.id)).toEqual([20, 29])
+    expect(backend.marked).toEqual([2])
+  })
+
+  it('n’écrase pas un rechargement récent par un plus ancien', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(2)
+    const changed = () => backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [2] } })
+
+    // Le premier rechargement lit le fil avant l'arrivée d'un message, et répond après le second.
+    backend.gates.set(2, new Promise(resolve => setTimeout(resolve, 10)))
+    changed()
+    backend.gates.delete(2)
+    backend.threads.get(2)!.messages.push({ id: 29, unread: false })
+    changed()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(reader.thread?.messages.map(m => m.id)).toEqual([20, 29])
+  })
+
+  it('suit le fil ouvert quand la synchro le réunit à un autre', async () => {
+    const mail = useMailStore()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(2)
+
+    // Le fil 2 rejoint le fil 1 et disparaît : seul le fil conservé est signalé.
+    backend.threads.get(1)!.messages.push(...backend.threads.get(2)!.messages)
+    backend.threads.delete(2)
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [1] } })
+    await tick()
+    await tick()
+    await tick()
+    expect(reader.thread?.id).toBe(1)
+    expect(reader.thread?.messages.map(m => m.id)).toEqual([10, 11, 20])
+    expect(reader.focusId).toBe(20)
+    expect(mail.keepThread).toBe(1)
+    expect(backend.marked).toEqual([1])
+  })
+
+  it('suit le fil fusionné même quand l’événement cite aussi le fil disparu', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(2)
+
+    // Le même lot touche le fil 2 puis le réunit au fil 1 : l'événement cite les deux.
+    backend.threads.get(1)!.messages.push(...backend.threads.get(2)!.messages)
+    backend.threads.delete(2)
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [1, 2] } })
+    await tick()
+    await tick()
+    await tick()
+    expect(reader.thread?.id).toBe(1)
+    expect(reader.thread?.messages.map(m => m.id)).toEqual([10, 11, 20])
+  })
+
+  it('change le mode d’affichage du compte du fil', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.open(2)
+    expect(reader.viewMode).toBe('clean')
+    await reader.setViewMode('text')
+    expect(backend.viewModes).toEqual([[1, 'text']])
+    expect(reader.viewMode).toBe('text')
+  })
+
+  it('se ferme quand le compte du fil disparaît', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    let release!: () => void
+    backend.gates.set(1, new Promise(resolve => (release = resolve)))
+    await reader.open(2)
+    const loading = reader.open(1)
+
+    // Le compte est retiré pendant le chargement d'un fil.
+    mail.accounts = []
+    await tick()
+    release()
+    await loading
+    expect(reader.thread).toBeNull()
+    expect(mail.keepThread).toBeNull()
+  })
+
+  it('n’affiche pas un fil dont le compte est retiré pendant sa première ouverture', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    let release!: () => void
+    backend.gates.set(1, new Promise(resolve => (release = resolve)))
+    const loading = reader.open(1)
+
+    mail.accounts = []
+    await tick()
+    release()
+    await loading
+    expect(reader.thread).toBeNull()
+    expect(reader.error).toBeNull()
+    expect(mail.keepThread).toBeNull()
+    expect(backend.marked).toEqual([])
+  })
+
+  it('n’affiche pas le rechargement d’un fil quitté pendant l’ouverture d’un autre', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(2)
+    let release!: () => void
+    backend.gates.set(1, new Promise(resolve => (release = resolve)))
+    const opening = reader.open(1)
+
+    // Le fil 2, encore affiché, change pendant que le fil 1 s'ouvre : son rechargement répond après.
+    backend.gates.set(2, new Promise(resolve => setTimeout(resolve, 5)))
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [2] } })
+    release()
+    await opening
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(reader.thread?.id).toBe(1)
+  })
+
+  it('signale un fil disparu, sans rien laisser derrière', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.open(99)
+    expect(reader.thread).toBeNull()
+    expect(reader.error).toContain('introuvable')
+    expect(mail.keepThread).toBeNull()
+  })
+
+  it('garde le fil affiché quand l’ouverture d’un autre échoue', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.open(2)
+    await reader.open(99)
+    expect(reader.thread?.id).toBe(2)
+    expect(reader.error).toContain('introuvable')
+    expect(mail.keepThread).toBe(2)
+
+    // Le fil affiché se recharge encore normalement.
+    await reader.init()
+    backend.threads.get(2)!.messages.push({ id: 29, unread: false })
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [2] } })
+    await tick()
+    await tick()
+    expect(reader.thread?.messages.map(m => m.id)).toEqual([20, 29])
+  })
+})

@@ -19,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 thoda-core = { workspace = true, features = ["demo"] }
 thoda-store.workspace = true
 thoda-imap.workspace = true
+thoda-html.workspace = true
 thoda-sync.workspace = true
 
 serde.workspace = true
