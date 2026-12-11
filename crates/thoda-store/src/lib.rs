@@ -3,6 +3,7 @@
 mod accounts;
 mod ingest;
 mod list;
+mod moves;
 mod read;
 mod reply;
 mod settings;
@@ -19,6 +20,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use thoda_core::AccountId;
 
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
+pub use moves::{MAX_MOVE_BATCH, MoveBatch};
 pub use read::{MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadView};
 pub use reply::ReplyTarget;
 
@@ -150,6 +152,28 @@ macro_rules! visible_message {
     };
 }
 pub(crate) use visible_message;
+
+/// Fil `t` archivé : aucun de ses messages dans la boîte de réception, et au moins un dans les archives. Chez Gmail, un message archivé n'est plus que dans « Tous les messages », avec ses éventuels libellés ; ceux de Envoyés et Brouillons n'en sont pas, ni ceux masqués par le spam ou la corbeille.
+macro_rules! archived_thread {
+    () => {
+        "(NOT EXISTS (SELECT 1 FROM messages am JOIN message_locations al ON al.message_id = am.id JOIN folders af ON af.id = al.folder_id WHERE am.thread_id = t.id AND af.role = 'inbox')
+          AND EXISTS (SELECT 1 FROM messages am JOIN message_locations al ON al.message_id = am.id JOIN folders af ON af.id = al.folder_id WHERE am.thread_id = t.id AND (af.role = 'archive' OR (af.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations bl JOIN folders bf ON bf.id = bl.folder_id WHERE bl.message_id = am.id AND bf.role IN ('sent', 'drafts'))))
+              AND NOT EXISTS (SELECT 1 FROM message_locations hl JOIN folders hf ON hf.id = hl.folder_id WHERE hl.message_id = am.id AND hf.role IN ('trash', 'junk'))))"
+    };
+}
+pub(crate) use archived_thread;
+
+/// Message `m` archivé, au sens de [`archived_thread`].
+macro_rules! archived_message {
+    () => {
+        "(NOT EXISTS (SELECT 1 FROM message_locations al JOIN folders af ON af.id = al.folder_id WHERE al.message_id = m.id AND af.role = 'inbox')
+          AND (EXISTS (SELECT 1 FROM message_locations al JOIN folders af ON af.id = al.folder_id WHERE al.message_id = m.id AND af.role = 'archive')
+               OR (EXISTS (SELECT 1 FROM message_locations al JOIN folders af ON af.id = al.folder_id WHERE al.message_id = m.id AND af.role = 'all')
+                   AND NOT EXISTS (SELECT 1 FROM message_locations al JOIN folders af ON af.id = al.folder_id WHERE al.message_id = m.id AND af.role IN ('sent', 'drafts'))))
+          AND NOT EXISTS (SELECT 1 FROM message_locations al JOIN folders af ON af.id = al.folder_id WHERE al.message_id = m.id AND af.role IN ('trash', 'junk')))"
+    };
+}
+pub(crate) use archived_message;
 
 #[cfg(test)]
 mod tests;

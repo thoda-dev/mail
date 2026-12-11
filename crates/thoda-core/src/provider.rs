@@ -55,12 +55,14 @@ pub trait MailProvider: Send + Sync {
         validity: Option<i64>,
     ) -> Result<(), ProviderError>;
 
+    /// Déplace des messages de `folder` vers le dossier de rôle `target` (créé s'il manque), et le renvoie. `validity` comme pour [`MailProvider::set_flags`].
     async fn move_to(
         &self,
         folder: &RemoteFolder,
         remote_ids: &[String],
         target: FolderRole,
-    ) -> Result<(), ProviderError>;
+        validity: Option<i64>,
+    ) -> Result<RemoteFolder, ProviderError>;
 
     async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError>;
 

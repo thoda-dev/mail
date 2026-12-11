@@ -331,3 +331,44 @@ async fn live_a_message_too_heavy_is_not_downloaded() {
     let refused = limited.fetch_raw(&inbox, "1", None).await.unwrap_err();
     assert!(refused.to_string().contains("trop lourd"), "{refused}");
 }
+
+async fn count(admin: &mut Session, mailbox: &str) -> u32 {
+    admin.select(mailbox).await.unwrap().exists
+}
+
+/// Archiver crée le dossier des archives s'il manque ; désarchiver et signaler comme spam déplacent aussi.
+#[tokio::test]
+async fn live_messages_move_between_inbox_archive_and_junk() {
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    append(&mut admin, "INBOX", 2).await;
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+    let inbox = inbox(&provider).await;
+    let has_archive = |folders: &[RemoteFolder]| folders.iter().any(|f| f.role == Some(FolderRole::Archive));
+    assert!(!has_archive(&provider.list_folders().await.unwrap()));
+
+    let archive = provider
+        .move_to(&inbox, &["1".into()], FolderRole::Archive, None)
+        .await
+        .unwrap();
+    assert_eq!(archive.role, Some(FolderRole::Archive));
+    assert!(has_archive(&provider.list_folders().await.unwrap()));
+    assert_eq!(count(&mut admin, "INBOX").await, 1);
+    assert_eq!(count(&mut admin, &archive.remote_name).await, 1);
+
+    let junk = provider
+        .move_to(&inbox, &["2".into()], FolderRole::Junk, None)
+        .await
+        .unwrap();
+    assert_eq!(junk.role, Some(FolderRole::Junk));
+    assert_eq!(count(&mut admin, "INBOX").await, 0);
+    assert_eq!(count(&mut admin, &junk.remote_name).await, 1);
+
+    let back = provider
+        .move_to(&archive, &["1".into()], FolderRole::Inbox, None)
+        .await
+        .unwrap();
+    assert_eq!(back.role, Some(FolderRole::Inbox));
+    assert_eq!(count(&mut admin, "INBOX").await, 1);
+    assert_eq!(count(&mut admin, &archive.remote_name).await, 0);
+}

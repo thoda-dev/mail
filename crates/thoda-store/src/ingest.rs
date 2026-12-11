@@ -194,19 +194,21 @@ impl Store {
         Ok(touched)
     }
 
-    /// Supprime les messages sans emplacement. En fin de passe seulement, pour qu'un déplacement entre deux dossiers ne perde pas le cache.
+    /// Supprime les messages sans emplacement. En fin de passe seulement, pour qu'un déplacement entre deux dossiers ne perde pas le cache. Un message déplacé depuis l'appli est gardé jusqu'à [`Store::end_transit`].
     pub async fn gc_orphans(&self, account: &Account) -> Result<()> {
         let mut tx = self.write_tx().await?;
         sqlx::query(
             "DELETE FROM messages_fts WHERE rowid IN (SELECT m.id FROM messages m WHERE m.account_id = ?1
-             AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = m.id))",
+             AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = m.id)
+             AND NOT EXISTS (SELECT 1 FROM messages_in_transit t WHERE t.message_id = m.id))",
         )
         .bind(account.id)
         .execute(&mut **tx)
         .await?;
         sqlx::query(
             "DELETE FROM messages WHERE account_id = ?1
-             AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = messages.id)",
+             AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = messages.id)
+             AND NOT EXISTS (SELECT 1 FROM messages_in_transit t WHERE t.message_id = messages.id)",
         )
         .bind(account.id)
         .execute(&mut **tx)
@@ -263,6 +265,11 @@ async fn forget_synthetic_ids(
     .bind(&prefix)
     .execute(&mut **tx)
     .await?;
+    sqlx::query("DELETE FROM synthetic_aliases WHERE account_id = ?1 AND substr(alias, 1, length(?2)) = ?2")
+        .bind(account.id)
+        .bind(&prefix)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -346,7 +353,8 @@ async fn ingest_one(
 
     // Déjà connu (même message dans un autre dossier, ou flags modifiés) ?
     if let Some(row) = sqlx::query(
-        "SELECT id, thread_id, fetch_state FROM messages WHERE account_id = ?1 AND message_id_hdr = ?2",
+        "SELECT id, thread_id, fetch_state FROM messages WHERE account_id = ?1
+         AND (message_id_hdr = ?2 OR id = (SELECT message_id FROM synthetic_aliases WHERE account_id = ?1 AND alias = ?2))",
     )
     .bind(account.id)
     .bind(&message_id)

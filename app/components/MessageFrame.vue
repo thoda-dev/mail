@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * HTML d'un message dans une iframe sandboxée : aucun script n'y tourne (pas d'`allow-scripts`), la CSP du document fixe ce qui peut se charger.
- * `allow-same-origin` sert seulement à mesurer sa hauteur et à ouvrir ses liens dans le navigateur.
+ * `allow-same-origin` sert seulement à mesurer sa hauteur. Un lien demande une nouvelle fenêtre (`allow-popups`, `<base target="_blank">`) : l'appli la refuse et ouvre l'adresse dans le navigateur.
+ * WebKit ne déclenche pas les écouteurs posés sur un document sans scripts : un clic ne peut pas être intercepté ici.
  */
 const props = defineProps<{ html: string }>()
 
@@ -27,13 +28,6 @@ function onLoad() {
   observer = new ResizeObserver(fit)
   observer.observe(doc.body)
   relayKeys(doc, document)
-  doc.addEventListener('click', (event) => {
-    const link = (event.target as Element | null)?.closest('a[href]')
-    if (!link) return
-    event.preventDefault()
-    const url = externalUrl(link.getAttribute('href') ?? '')
-    if (url) void openExternal(url)
-  })
 }
 
 watch(() => props.html, () => {
@@ -47,7 +41,7 @@ onBeforeUnmount(() => observer?.disconnect())
   <iframe
     ref="frame"
     :srcdoc="html"
-    sandbox="allow-same-origin"
+    sandbox="allow-same-origin allow-popups"
     referrerpolicy="no-referrer"
     title="Contenu du message"
     class="block w-full rounded-md border-0 bg-white"

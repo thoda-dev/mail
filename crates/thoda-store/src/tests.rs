@@ -874,17 +874,20 @@ async fn all_mail_keeps_archived_messages_without_duplicating_badges() {
         .await
         .unwrap();
 
-    let rows = store.list_rows(&all_threads()).await.unwrap();
-    let summary: Vec<_> = rows
-        .iter()
-        .map(|r| (r.subject.as_str(), r.folders.clone()))
-        .collect();
+    let summary = |rows: Vec<crate::ListRow>| -> Vec<(String, Vec<String>)> {
+        rows.into_iter().map(|r| (r.subject, r.folders)).collect()
+    };
     assert_eq!(
-        summary,
-        vec![
-            ("Reçu", vec!["INBOX".to_owned()]),
-            ("Archivé", vec!["Tous les messages".to_owned()])
-        ]
+        summary(store.list_rows(&all_threads()).await.unwrap()),
+        vec![("Reçu".to_owned(), vec!["INBOX".to_owned()])]
+    );
+    let archived = ListQuery {
+        filter: ListFilter::Archived,
+        ..all_threads()
+    };
+    assert_eq!(
+        summary(store.list_rows(&archived).await.unwrap()),
+        vec![("Archivé".to_owned(), vec!["Tous les messages".to_owned()])]
     );
 }
 
@@ -1768,4 +1771,648 @@ async fn a_downloaded_source_is_checked_against_the_message() {
         renumbered.identity(),
         "après un changement d'UIDVALIDITY, le même UID désigne un autre message"
     );
+}
+
+fn subjects(rows: &[crate::ListRow]) -> Vec<String> {
+    let mut out: Vec<String> = rows.iter().map(|r| r.subject.clone()).collect();
+    out.sort();
+    out
+}
+
+/// Archivé : plus dans la boîte de réception, rangé dans les archives (ou, chez Gmail, seulement dans « Tous les messages »).
+#[tokio::test]
+async fn archived_threads_have_their_own_filter() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    let all = folder(&store, &account, "All", Some(FolderRole::All)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Reçu", &[], 100)])
+        .await
+        .unwrap();
+    let mut b = msg("b", "Archivé", &[], 200);
+    b.is_unread = true;
+    store.ingest(&account, archive, &[b]).await.unwrap();
+    let mut c = msg("c", "Envoyé seul", &[], 300);
+    c.from = Address::new("Moi", ME);
+    store.ingest(&account, sent, &[c.clone()]).await.unwrap();
+    store
+        .ingest(&account, all, &[c, msg("d", "Gmail archivé", &[], 400)])
+        .await
+        .unwrap();
+    // Gmail : archivé, un message garde ses libellés.
+    let label = folder(&store, &account, "Projets", None).await;
+    for f in [label, all] {
+        store
+            .ingest(&account, f, &[msg("l", "Libellé archivé", &[], 450)])
+            .await
+            .unwrap();
+    }
+    store
+        .ingest(&account, archive, &[msg("e1", "Repris", &[], 500)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("e2", "Re: Repris", &["e1"], 600)])
+        .await
+        .unwrap();
+
+    let shown = store.list_rows(&all_threads()).await.unwrap();
+    assert_eq!(subjects(&shown), ["Envoyé seul", "Repris", "Reçu"]);
+    let archived = ListQuery {
+        filter: ListFilter::Archived,
+        ..all_threads()
+    };
+    assert_eq!(
+        subjects(&store.list_rows(&archived).await.unwrap()),
+        ["Archivé", "Gmail archivé", "Libellé archivé"]
+    );
+    let lines = ListQuery {
+        mode: ListMode::Lines,
+        ..archived.clone()
+    };
+    assert_eq!(
+        subjects(&store.list_rows(&lines).await.unwrap()),
+        ["Archivé", "Gmail archivé", "Libellé archivé", "Repris"]
+    );
+    let thread_of_subject = |rows: &[crate::ListRow], subject: &str| {
+        rows.iter().find(|r| r.subject == subject).unwrap().thread_id
+    };
+    let archived_rows = store.list_rows(&archived).await.unwrap();
+    let view = store
+        .thread(thread_of_subject(&archived_rows, "Archivé"))
+        .await
+        .unwrap();
+    assert!(view.archived && view.messages[0].archived);
+    assert!(!view.in_inbox && !view.messages[0].in_inbox);
+    // Ni dans la boîte de réception ni archivé : rien à archiver ni à remettre.
+    let view = store
+        .thread(thread_of_subject(&shown, "Envoyé seul"))
+        .await
+        .unwrap();
+    assert!(!view.archived && !view.in_inbox);
+    let view = store.thread(thread_of_subject(&shown, "Repris")).await.unwrap();
+    assert!(
+        !view.archived,
+        "une réponse est revenue dans la boîte de réception"
+    );
+    assert_eq!(
+        view.messages.iter().map(|m| m.archived).collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert!(view.in_inbox);
+    assert_eq!(
+        view.messages.iter().map(|m| m.in_inbox).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(
+        store.unread_thread_count(None).await.unwrap(),
+        0,
+        "un archivé non lu ne compte pas"
+    );
+    assert!(store.unread_by_account().await.unwrap().is_empty());
+}
+
+async fn message_with(store: &Store, subject: &str) -> MessageId {
+    sqlx::query_scalar("SELECT id FROM messages WHERE subject = ?1")
+        .bind(subject)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+}
+
+/// Archiver quitte la boîte de réception ; désarchiver quitte les archives ; le spam quitte tout sauf Envoyés.
+#[tokio::test]
+async fn moves_leave_the_right_folders() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let projets = folder(&store, &account, "Projets", None).await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    let all = folder(&store, &account, "All", Some(FolderRole::All)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Reçu", &[], 100)])
+        .await
+        .unwrap();
+    store
+        .ingest(
+            &account,
+            all,
+            &[
+                msg("a", "Reçu", &[], 100),
+                msg("g", "Gmail archivé", &[], 150),
+                msg("l", "Libellé archivé", &[], 160),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, archive, &[msg("b", "Archivé", &[], 200)])
+        .await
+        .unwrap();
+    store
+        .ingest(
+            &account,
+            projets,
+            &[
+                msg("p", "Classé", &[], 300),
+                msg("l", "Libellé archivé", &[], 160),
+            ],
+        )
+        .await
+        .unwrap();
+    let mut mine = msg("m", "Re: Reçu", &["a"], 400);
+    mine.from = Address::new("Moi", ME);
+    store.ingest(&account, sent, &[mine]).await.unwrap();
+
+    let names = |batches: Vec<crate::MoveBatch>| -> Vec<(String, Vec<String>)> {
+        batches
+            .into_iter()
+            .map(|b| (b.folder.remote_name, b.remote_ids))
+            .collect()
+    };
+    let (a, b, g, p, m) = (
+        message_with(&store, "Reçu").await,
+        message_with(&store, "Archivé").await,
+        message_with(&store, "Gmail archivé").await,
+        message_with(&store, "Classé").await,
+        message_with(&store, "Re: Reçu").await,
+    );
+    let l = message_with(&store, "Libellé archivé").await;
+    assert_eq!(
+        names(store.move_sources(&[a, m], FolderRole::Archive).await.unwrap()),
+        [("INBOX".to_owned(), vec!["a".to_owned()])]
+    );
+    assert_eq!(
+        names(store.move_sources(&[b, g, l], FolderRole::Inbox).await.unwrap()),
+        [
+            ("Archive".to_owned(), vec!["b".to_owned()]),
+            ("All".to_owned(), vec!["g".to_owned(), "l".to_owned()])
+        ]
+    );
+    assert_eq!(
+        names(store.move_sources(&[a, p, m], FolderRole::Junk).await.unwrap()),
+        [
+            ("INBOX".to_owned(), vec!["a".to_owned()]),
+            ("Projets".to_owned(), vec!["p".to_owned()])
+        ]
+    );
+}
+
+/// Signaler un fil comme spam n'emporte que les messages reçus : ma réponse reste où elle est, même classée hors d'Envoyés.
+#[tokio::test]
+async fn reporting_a_thread_as_spam_leaves_my_messages() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let projets = folder(&store, &account, "Projets", None).await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Reçu", &[], 100)])
+        .await
+        .unwrap();
+    let mut mine = msg("m", "Re: Reçu", &["a"], 400);
+    mine.from = Address::new("Moi", ME);
+    store
+        .ingest(&account, sent, std::slice::from_ref(&mine))
+        .await
+        .unwrap();
+    store.ingest(&account, projets, &[mine]).await.unwrap();
+
+    let (a, m) = (
+        message_with(&store, "Reçu").await,
+        message_with(&store, "Re: Reçu").await,
+    );
+    let batches = store.move_sources(&[a, m], FolderRole::Junk).await.unwrap();
+    let moved: Vec<_> = batches
+        .iter()
+        .map(|b| (b.folder.remote_name.as_str(), b.messages.clone()))
+        .collect();
+    assert_eq!(moved, [("INBOX", vec![a])]);
+}
+
+/// Chez Gmail, un message signalé peut rester un temps dans « Tous les messages » en plus du spam, ou de la corbeille : remettre son fil dans la boîte de réception ne l'en sort pas.
+#[tokio::test]
+async fn restoring_a_thread_leaves_its_spam_and_trash() {
+    let (store, account) = setup().await;
+    let all = folder(&store, &account, "All", Some(FolderRole::All)).await;
+    let junk = folder(&store, &account, "Spam", Some(FolderRole::Junk)).await;
+    let trash = folder(&store, &account, "Trash", Some(FolderRole::Trash)).await;
+    store
+        .ingest(
+            &account,
+            all,
+            &[
+                msg("a", "Archivé", &[], 100),
+                msg("s", "Re: Archivé", &["a"], 200),
+                msg("t", "Re: Re: Archivé", &["s"], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, junk, &[msg("s", "Re: Archivé", &["a"], 200)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, trash, &[msg("t", "Re: Re: Archivé", &["s"], 300)])
+        .await
+        .unwrap();
+
+    let ids = [
+        message_with(&store, "Archivé").await,
+        message_with(&store, "Re: Archivé").await,
+        message_with(&store, "Re: Re: Archivé").await,
+    ];
+    let batches = store.move_sources(&ids, FolderRole::Inbox).await.unwrap();
+    let moved: Vec<_> = batches.iter().map(|b| b.remote_ids.clone()).collect();
+    assert_eq!(moved, [vec!["a".to_owned()]]);
+}
+
+#[tokio::test]
+async fn blocked_senders_are_swept_from_every_folder_but_junk() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    let mut spam = msg("s", "Promo", &[], 100);
+    spam.from = Address::new("Pub", "Promo@Pub.example");
+    let mut old = msg("o", "Ancienne promo", &[], 50);
+    old.from = Address::new("Pub", "promo@pub.example");
+    store
+        .ingest(&account, inbox, &[spam, msg("a", "Reçu", &[], 200)])
+        .await
+        .unwrap();
+    store.ingest(&account, junk, &[old]).await.unwrap();
+
+    assert!(store.blocked_sources(account.id).await.unwrap().is_empty());
+    store.block_sender(" promo@PUB.example ").await.unwrap();
+    assert_eq!(store.blocked_senders().await.unwrap(), ["promo@pub.example"]);
+    let batches = store.blocked_sources(account.id).await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].folder.remote_name, "INBOX");
+    assert_eq!(batches[0].remote_ids, ["s"]);
+
+    store.unblock_sender("Promo@pub.example").await.unwrap();
+    assert!(store.blocked_senders().await.unwrap().is_empty());
+}
+
+/// Un expéditeur bloqué peut avoir des milliers de messages : ils partent par lots bornés, chacun déplacé dans le délai d'une opération, pour que le balayage progresse même si le suivant échoue.
+#[tokio::test]
+async fn moves_are_split_into_bounded_batches() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let total = crate::MAX_MOVE_BATCH * 2 + 1;
+    let spam: Vec<_> = (0..total)
+        .map(|i| {
+            let mut m = msg(&format!("s{i}"), &format!("Promo {i}"), &[], 100 + i as i64);
+            m.from = Address::new("Pub", "promo@pub.example");
+            m
+        })
+        .collect();
+    store.ingest(&account, inbox, &spam).await.unwrap();
+    store.block_sender("promo@pub.example").await.unwrap();
+
+    let batches = store.blocked_sources(account.id).await.unwrap();
+    assert_eq!(batches.len(), 3);
+    assert!(
+        batches
+            .iter()
+            .all(|b| b.remote_ids.len() <= crate::MAX_MOVE_BATCH && b.remote_ids.len() == b.messages.len())
+    );
+    assert_eq!(batches.iter().map(|b| b.remote_ids.len()).sum::<usize>(), total);
+
+    let ids: Vec<MessageId> = batches.iter().flat_map(|b| b.messages.clone()).collect();
+    let moving = store.move_sources(&ids, FolderRole::Junk).await.unwrap();
+    assert_eq!(moving.len(), 3);
+}
+
+/// Un message déplacé n'a plus d'emplacement jusqu'à la lecture du dossier d'arrivée, qui peut échouer : le nettoyage le garde, avec son cache, jusqu'à la fin d'une passe complète commencée après le déplacement.
+#[tokio::test]
+async fn messages_in_transit_survive_cleaning() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Reçu", &[], 100)])
+        .await
+        .unwrap();
+    let id = message_with(&store, "Reçu").await;
+    store.mark_in_transit(&[id]).await.unwrap();
+    store.remove_locations(inbox, &["a".into()]).await.unwrap();
+
+    store.gc_orphans(&account).await.unwrap();
+    assert!(
+        store.message_thread(id).await.unwrap().is_some(),
+        "gardé pendant le déplacement"
+    );
+    // Une passe commencée avant le déplacement n'a pas forcément lu le dossier d'arrivée.
+    store.end_transit(account.id, 0).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+    assert!(store.message_thread(id).await.unwrap().is_some());
+
+    store.end_transit(account.id, i64::MAX).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+    assert!(
+        store.message_thread(id).await.unwrap().is_none(),
+        "disparu partout après une passe complète"
+    );
+}
+
+/// Juste après un signalement chez Gmail, le message est encore dans « Tous les messages » en plus du spam : il est masqué, et mon envoi du même fil reste visible, non archivé.
+#[tokio::test]
+async fn a_message_hidden_in_spam_does_not_archive_its_thread() {
+    let (store, account) = setup().await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    let all = folder(&store, &account, "All", Some(FolderRole::All)).await;
+    let junk = folder(&store, &account, "Spam", Some(FolderRole::Junk)).await;
+    let mut mine = msg("m", "Re: Promo", &["s"], 200);
+    mine.from = Address::new("Moi", ME);
+    for f in [sent, all] {
+        store.ingest(&account, f, &[mine.clone()]).await.unwrap();
+    }
+    for f in [all, junk] {
+        store
+            .ingest(&account, f, &[msg("s", "Promo", &[], 100)])
+            .await
+            .unwrap();
+    }
+    let archived = ListQuery {
+        filter: ListFilter::Archived,
+        ..all_threads()
+    };
+    assert_eq!(
+        subjects(&store.list_rows(&all_threads()).await.unwrap()),
+        ["Re: Promo"]
+    );
+    assert!(store.list_rows(&archived).await.unwrap().is_empty());
+}
+
+/// Sans `Message-ID`, un message est reconnu par son emplacement, qui change en le déplaçant : sa copie lue à l'arrivée est rattachée au message d'origine, qui garde son identifiant, son cache et ses marquages en attente.
+#[tokio::test]
+async fn a_moved_message_without_message_id_keeps_its_identity() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let mut bare = msg("7", "Sans identifiant", &[], 100);
+    bare.message_id = String::new();
+    let mut twin = bare.clone();
+    twin.remote_id = "8".into();
+    twin.date = 200;
+    store
+        .ingest(&account, inbox, &[bare.clone(), twin])
+        .await
+        .unwrap();
+    let ids: Vec<MessageId> = sqlx::query_scalar("SELECT id FROM messages ORDER BY date")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    let (moved, other) = (ids[0], ids[1]);
+    store.mark_in_transit(&[moved]).await.unwrap();
+    store.remove_locations(inbox, &["7".into()]).await.unwrap();
+
+    let mut arrived = bare;
+    arrived.remote_id = "1".into();
+    store.ingest(&account, archive, &[arrived]).await.unwrap();
+    store
+        .reattach_moved(account.id, &[moved], Some(archive))
+        .await
+        .unwrap();
+    store.arrived(&[moved]).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let left: Vec<MessageId> = sqlx::query_scalar("SELECT id FROM messages ORDER BY date")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [moved, other], "pas de doublon, le message d'origine reste");
+    let source = store.message_location(moved).await.unwrap().unwrap();
+    assert_eq!(
+        (source.folder.remote_name.as_str(), source.remote_id.as_str()),
+        ("Archive", "1")
+    );
+    // La passe suivante du dossier d'arrivée retrouve le même message.
+    let mut again = msg("1", "Sans identifiant", &[], 100);
+    again.message_id = String::new();
+    store.ingest(&account, archive, &[again]).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+/// Le dossier d'arrivée n'a pas pu être lu juste après le déplacement : la passe complète suivante cherche la copie partout.
+#[tokio::test]
+async fn a_moved_message_without_message_id_is_found_by_the_next_pass() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let mut bare = msg("7", "Sans identifiant", &[], 100);
+    bare.message_id = String::new();
+    store.ingest(&account, inbox, &[bare.clone()]).await.unwrap();
+    let moved = message_with(&store, "Sans identifiant").await;
+    store.mark_in_transit(&[moved]).await.unwrap();
+    store.remove_locations(inbox, &["7".into()]).await.unwrap();
+    bare.remote_id = "1".into();
+    store.ingest(&account, archive, &[bare]).await.unwrap();
+
+    let transit = store.in_transit(account.id).await.unwrap();
+    assert_eq!(transit, [moved]);
+    store.reattach_moved(account.id, &transit, None).await.unwrap();
+    store.end_transit(account.id, i64::MAX).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+    assert_eq!(message_with(&store, "Sans identifiant").await, moved);
+}
+
+/// Un message identique (même expéditeur, objet, date), sans `Message-ID`, était déjà dans les archives : seule la copie arrivée avec le déplacement est rattachée, et en cas de doute rien ne l'est.
+#[tokio::test]
+async fn only_the_copy_brought_by_the_move_is_reattached() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let bare = |remote: &str, body: &str| {
+        let mut m = msg(remote, "Relance", &[], 100);
+        m.message_id = String::new();
+        m.text_plain = Some(body.into());
+        m
+    };
+    store
+        .ingest(&account, archive, &[bare("1", "ancienne relance")])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[bare("7", "nouvelle relance")])
+        .await
+        .unwrap();
+    let id_of = async |folder: FolderId, remote: &str| -> MessageId {
+        sqlx::query_scalar("SELECT message_id FROM message_locations WHERE folder_id = ?1 AND remote_id = ?2")
+            .bind(folder)
+            .bind(remote)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    };
+    let (old, moved) = (id_of(archive, "1").await, id_of(inbox, "7").await);
+    store.mark_in_transit(&[moved]).await.unwrap();
+    store.remove_locations(inbox, &["7".into()]).await.unwrap();
+    store
+        .ingest(&account, archive, &[bare("2", "nouvelle relance")])
+        .await
+        .unwrap();
+
+    let touched = store
+        .reattach_moved(account.id, &[moved], Some(archive))
+        .await
+        .unwrap();
+    assert!(
+        !touched.is_empty(),
+        "les fils touchés sont rendus, pour prévenir l'interface"
+    );
+    assert_eq!(
+        id_of(archive, "1").await,
+        old,
+        "le message déjà archivé n'est pas touché"
+    );
+    assert_eq!(
+        id_of(archive, "2").await,
+        moved,
+        "la copie arrivée revient au message déplacé"
+    );
+
+    // Deux copies arrivées en même temps : impossible de savoir laquelle est la bonne.
+    store.mark_in_transit(&[moved]).await.unwrap();
+    store.remove_locations(archive, &["2".into()]).await.unwrap();
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[bare("8", "nouvelle relance"), bare("9", "autre relance")],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .reattach_moved(account.id, &[moved], Some(inbox))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_ne!(id_of(inbox, "8").await, moved);
+    assert_ne!(id_of(inbox, "9").await, moved);
+}
+
+/// Ranger, bloquer et suivre les déplacements attendent une longue écriture (un import dans un autre compte) au lieu d'échouer sur « database is locked ».
+#[tokio::test]
+async fn filing_writes_wait_for_a_long_write_transaction() {
+    let path = std::env::temp_dir().join(format!("thoda-test-filing-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = Store::open_with(&path, std::time::Duration::from_millis(50))
+        .await
+        .unwrap();
+    let id = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "A".into(),
+            email: "a@exemple.fr".into(),
+            display_name: None,
+            color: "#000".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let account = store.account(id).await.unwrap();
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Sujet", &[], 1)])
+        .await
+        .unwrap();
+    let message = message_with(&store, "Sujet").await;
+
+    let long = store.write_tx().await.unwrap();
+    let writer = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store.mark_in_transit(&[message]).await?;
+            store.arrived(&[message]).await?;
+            store.end_transit(id, 0).await?;
+            store.block_sender("pub@exemple.fr").await?;
+            store.unblock_sender("pub@exemple.fr").await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    long.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+
+    store.close().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Gmail : remis dans la boîte de réception, un message archivé y est copié et reste dans « Tous les messages ». Sans `Message-ID`, sa copie est rattachée à l'original, qui n'est plus archivé.
+#[tokio::test]
+async fn a_message_copied_out_of_all_mail_keeps_its_identity() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let all = folder(&store, &account, "All", Some(FolderRole::All)).await;
+    let mut bare = msg("3", "Sans identifiant", &[], 100);
+    bare.message_id = String::new();
+    store.ingest(&account, all, &[bare.clone()]).await.unwrap();
+    let original = message_with(&store, "Sans identifiant").await;
+    store.mark_in_transit(&[original]).await.unwrap();
+
+    bare.remote_id = "9".into();
+    store.ingest(&account, inbox, &[bare]).await.unwrap();
+    let touched = store
+        .reattach_moved(account.id, &[original], Some(inbox))
+        .await
+        .unwrap();
+    assert!(!touched.is_empty());
+    store.arrived(&[original]).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let ids: Vec<MessageId> = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [original], "pas de doublon");
+    let thread = store.message_thread(original).await.unwrap().unwrap();
+    let view = store.thread(thread).await.unwrap();
+    assert!(!view.archived && view.in_inbox);
+
+    // La boîte de réception relue en entier retrouve l'original par l'emplacement rattaché.
+    let mut again = msg("9", "Sans identifiant", &[], 100);
+    again.message_id = String::new();
+    store.ingest(&account, inbox, &[again]).await.unwrap();
+    let ids: Vec<MessageId> = sqlx::query_scalar("SELECT id FROM messages")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [original], "relu, il reste le même message");
+}
+
+/// Une migration déjà appliquée à une base ne change plus : sqlx compare son empreinte à chaque ouverture, et une base qui l'a appliquée avant la modification refuserait de s'ouvrir. Toute évolution passe par une nouvelle migration ; ajouter ici celles qui ont été appliquées quelque part.
+#[test]
+fn applied_migrations_never_change() {
+    const APPLIED: [(i64, &str); 9] = [
+        (1, "5210cb5ccf676a6dcbd6d1e55761839b"),
+        (2, "30e0d1abd2672c61cdc30d8007f8d1ce"),
+        (3, "67fec694fdd66426ec56b99a566d76e4"),
+        (4, "b2a27c40b142f7ed9fda60f23cd4b596"),
+        (5, "24486d589b1e2077ad84f361ad573868"),
+        (6, "7296b23072326ff27845640ab084c3e2"),
+        (7, "abf65332e51fe6344e619e05640c8f03"),
+        (8, "a5f6d8642e71d444eb7d561857250bea"),
+        (9, "6bb3b1c4c39b0acdc31b24a3f9b45b13"),
+    ];
+    for (version, prefix) in APPLIED {
+        let migration = crate::MIGRATOR
+            .migrations
+            .iter()
+            .find(|m| m.version == version)
+            .unwrap_or_else(|| panic!("migration {version} disparue"));
+        let checksum: String = migration.checksum.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(
+            checksum.starts_with(prefix),
+            "migration {version} ({}) modifiée après avoir été appliquée",
+            migration.description
+        );
+    }
 }

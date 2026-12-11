@@ -29,13 +29,26 @@ const recipients = computed(() =>
 )
 const now = useNow()
 const date = computed(() => formatMessageDate(props.message.date, now.value))
+
+const filing = useFiling()
+const menu = computed(() => {
+  const m = props.message
+  const items = []
+  if (m.archived) items.push({ label: 'Remettre dans la boîte de réception', icon: 'i-lucide-inbox', onSelect: () => filing.restoreMessage(m) })
+  else if (m.inInbox) items.push({ label: 'Archiver ce message', icon: 'i-lucide-archive', onSelect: () => filing.archiveMessage(m) })
+  if (!m.fromMe) {
+    items.push({ label: 'Signaler comme spam', icon: 'i-lucide-shield-alert', onSelect: () => filing.spamMessage(m) })
+    items.push({ label: `Bloquer ${m.from.email}`, icon: 'i-lucide-ban', onSelect: () => filing.blockSender(m.from.email) })
+  }
+  return items
+})
 </script>
 
 <template>
   <article
     class="rounded-[10px] border bg-default px-4 py-3.5"
     :class="[
-      message.fromMe ? 'ml-8' : 'mr-8',
+      message.fromMe ? 'ml-14' : 'mr-14',
       focused ? 'border-primary ring-3 ring-primary/15' : 'border-default',
     ]"
   >
@@ -59,6 +72,19 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
         title="Pièces jointes"
       />
       <span class="shrink-0 text-xs text-muted">{{ date }}</span>
+      <UDropdownMenu
+        v-if="menu.length"
+        :items="menu"
+        :content="{ align: 'end' }"
+      >
+        <UButton
+          icon="i-lucide-ellipsis"
+          color="neutral"
+          variant="ghost"
+          size="xs"
+          aria-label="Actions sur ce message"
+        />
+      </UDropdownMenu>
     </header>
 
     <div

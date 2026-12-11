@@ -1,5 +1,6 @@
 //! Fournisseur de démonstration : les fils de la maquette, sans serveur (développement, captures d'écran).
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -257,6 +258,18 @@ pub struct DemoProvider {
     now: i64,
     /// Envois faits pendant la démonstration, livrés dans Envoyés à la passe suivante.
     sent: std::sync::Mutex<Vec<IncomingMessage>>,
+    moves: std::sync::Mutex<Moves>,
+}
+
+/// Déplacements faits pendant la démonstration, livrés à la passe suivante de chaque dossier.
+#[derive(Default)]
+struct Moves {
+    /// Dossier actuel d'un message déplacé.
+    placed: HashMap<String, String>,
+    /// Messages arrivés dans un dossier.
+    arrived: Vec<(String, IncomingMessage)>,
+    /// Messages partis d'un dossier.
+    left: Vec<(String, String)>,
 }
 
 impl DemoProvider {
@@ -269,6 +282,7 @@ impl DemoProvider {
             account,
             now,
             sent: std::sync::Mutex::default(),
+            moves: std::sync::Mutex::default(),
         })
     }
 
@@ -329,8 +343,30 @@ impl DemoProvider {
         out
     }
 
+    /// Tous les messages de la démonstration, avec leur dossier d'origine.
+    fn originals(&self) -> Vec<(String, IncomingMessage)> {
+        self.folders()
+            .into_iter()
+            .flat_map(|f| {
+                self.messages_in(&f.remote_name)
+                    .into_iter()
+                    .map(move |m| (f.remote_name.clone(), m))
+            })
+            .collect()
+    }
+
+    /// Messages de `folder`, déplacements compris.
+    fn placed_in(&self, folder: &str) -> Vec<IncomingMessage> {
+        let moves = self.moves.lock().expect("verrou des déplacements");
+        self.originals()
+            .into_iter()
+            .filter(|(origin, m)| moves.placed.get(&m.remote_id).unwrap_or(origin) == folder)
+            .map(|(_, m)| m)
+            .collect()
+    }
+
     fn folders(&self) -> Vec<RemoteFolder> {
-        let mut names: Vec<&str> = vec!["Inbox", "Envoyés"];
+        let mut names: Vec<&str> = vec!["Inbox", "Envoyés", "Archives", "Spam"];
         for t in THREADS.iter().filter(|t| t.account == self.account.key) {
             if !names.contains(&t.folder) {
                 names.push(t.folder);
@@ -344,6 +380,8 @@ impl DemoProvider {
                 role: match n {
                     "Inbox" => Some(FolderRole::Inbox),
                     "Envoyés" => Some(FolderRole::Sent),
+                    "Archives" => Some(FolderRole::Archive),
+                    "Spam" => Some(FolderRole::Junk),
                     _ => None,
                 },
             })
@@ -371,21 +409,32 @@ impl MailProvider for DemoProvider {
         folder: &RemoteFolder,
         cursor: &SyncCursor,
     ) -> Result<FolderDelta, ProviderError> {
-        // Données figées : tout est livré à la première passe, puis seulement les envois.
+        // Données figées : tout est livré à la première passe, puis seulement les envois et les déplacements.
         if cursor.token.is_some() {
-            let upserts = if folder.role == Some(FolderRole::Sent) {
+            let mut upserts = if folder.role == Some(FolderRole::Sent) {
                 std::mem::take(&mut *self.sent.lock().expect("verrou des envois"))
             } else {
                 vec![]
             };
+            let mut moves = self.moves.lock().expect("verrou des déplacements");
+            let (here, elsewhere) = std::mem::take(&mut moves.arrived)
+                .into_iter()
+                .partition(|(name, _)| *name == folder.remote_name);
+            moves.arrived = elsewhere;
+            upserts.extend(here.into_iter().map(|(_, m)| m));
+            let (gone, elsewhere): (Vec<_>, Vec<_>) = std::mem::take(&mut moves.left)
+                .into_iter()
+                .partition(|(name, _)| *name == folder.remote_name);
+            moves.left = elsewhere;
             return Ok(FolderDelta {
                 upserts,
+                removed: gone.into_iter().map(|(_, id)| id).collect(),
                 cursor: cursor.clone(),
                 ..Default::default()
             });
         }
         Ok(FolderDelta {
-            upserts: self.messages_in(&folder.remote_name),
+            upserts: self.placed_in(&folder.remote_name),
             cursor: SyncCursor {
                 token: Some("done".into()),
                 ..Default::default()
@@ -408,8 +457,31 @@ impl MailProvider for DemoProvider {
         Ok(())
     }
 
-    async fn move_to(&self, _: &RemoteFolder, _: &[String], _: FolderRole) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+    async fn move_to(
+        &self,
+        folder: &RemoteFolder,
+        remote_ids: &[String],
+        target: FolderRole,
+        _: Option<i64>,
+    ) -> Result<RemoteFolder, ProviderError> {
+        let destination = self
+            .folders()
+            .into_iter()
+            .find(|f| f.role == Some(target))
+            .ok_or(ProviderError::Unsupported)?;
+        let messages = self.placed_in(&folder.remote_name);
+        let mut moves = self.moves.lock().expect("verrou des déplacements");
+        for id in remote_ids {
+            let Some(message) = messages.iter().find(|m| &m.remote_id == id) else {
+                continue;
+            };
+            moves.placed.insert(id.clone(), destination.remote_name.clone());
+            moves.left.push((folder.remote_name.clone(), id.clone()));
+            moves
+                .arrived
+                .push((destination.remote_name.clone(), message.clone()));
+        }
+        Ok(destination)
     }
 
     async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError> {
