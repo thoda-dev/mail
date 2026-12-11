@@ -6,6 +6,8 @@ const reader = useReaderStore()
 const composer = useComposerStore()
 const signaturesOpen = ref(false)
 const blockedOpen = ref(false)
+const groupsOpen = ref(false)
+const shortcutsOpen = ref(false)
 const paletteOpen = ref(false)
 const aboutOpen = ref(false)
 const addAccountOpen = ref(false)
@@ -22,16 +24,45 @@ useUpdates()
 
 const overlays = useOverlay().overlays
 /** Une fenêtre ouverte (confirmations comprises) garde ses touches : Échap la ferme sans fermer la lecture. */
-const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || overlays.some(o => o.isOpen))
+const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || overlays.some(o => o.isOpen))
+
+const filing = useFiling()
+
+/** Fil suivant ou précédent de la liste, ouvert à la place de l'actuel. */
+function openNeighbour(delta: 1 | -1) {
+  const open = reader.thread ? { threadId: reader.thread.id, messageId: reader.focusId } : null
+  const row = neighbourRow(mail.rows, open, delta)
+  if (row) void reader.open(row.threadId, row.messageId)
+}
+
+function showGroup(key: number) {
+  const selection = hotkeySelection(key, mail.groups, mail.accounts)
+  if (selection !== undefined) void mail.setAccounts(selection)
+}
+
+/** Touches de la liste et de la lecture : sans effet quand une fenêtre est ouverte. */
+function whenFree(action: () => unknown) {
+  return () => {
+    if (!dialogOpen.value) action()
+  }
+}
 
 defineShortcuts({
-  meta_k: () => { paletteOpen.value = !paletteOpen.value },
-  c: () => {
-    if (!dialogOpen.value && mail.hasAccounts) composer.openNew()
-  },
-  r: () => {
-    if (!dialogOpen.value && reader.thread && !composer.composingNew) composer.replyRequests++
-  },
+  'meta_k': () => { paletteOpen.value = !paletteOpen.value },
+  '/': whenFree(() => { paletteOpen.value = true }),
+  '?': whenFree(() => { shortcutsOpen.value = true }),
+  'c': whenFree(() => {
+    if (mail.hasAccounts) composer.openNew()
+  }),
+  'r': whenFree(() => {
+    if (reader.thread && !composer.composingNew) composer.replyRequests++
+  }),
+  'e': whenFree(() => {
+    if (reader.thread?.inInbox && !reader.thread.archived) void filing.archiveThread(reader.thread)
+  }),
+  'j': whenFree(() => openNeighbour(1)),
+  'k': whenFree(() => openNeighbour(-1)),
+  ...Object.fromEntries(Array.from({ length: 10 }, (_, key) => [String(key), whenFree(() => showGroup(key))])),
 })
 
 // Hors de defineShortcuts, qui annule l'événement : un menu ou une fenêtre ouverte doit pouvoir le recevoir et se fermer seul.
@@ -81,9 +112,13 @@ onBeforeUnmount(() => {
       @remove-account="askRemove"
       @signatures="signaturesOpen = true"
       @blocked="blockedOpen = true"
+      @groups="groupsOpen = true"
+      @shortcuts="shortcutsOpen = true"
     />
     <SignatureDialog v-model:open="signaturesOpen" />
     <BlockedSendersDialog v-model:open="blockedOpen" />
+    <GroupsDialog v-model:open="groupsOpen" />
+    <ShortcutsDialog v-model:open="shortcutsOpen" />
     <AboutDialog v-model:open="aboutOpen" />
     <AddAccountDialog v-model:open="addAccountOpen" />
     <RemoveAccountDialog

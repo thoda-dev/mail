@@ -127,6 +127,11 @@ pub struct StoredQuote {
 
 impl Store {
     pub async fn thread(&self, id: ThreadId) -> Result<ThreadView> {
+        self.thread_revealing(id, None).await
+    }
+
+    /// Fil avec ses messages visibles, plus `reveal` s'il en fait partie : un message du spam ou de la corbeille trouvé par la recherche.
+    pub async fn thread_revealing(&self, id: ThreadId, reveal: Option<MessageId>) -> Result<ThreadView> {
         let thread = sqlx::query(concat!(
             "SELECT t.account_id, t.subject, ",
             archived_thread!(),
@@ -148,11 +153,12 @@ impl Store {
                  EXISTS (SELECT 1 FROM message_locations il JOIN folders inf ON inf.id = il.folder_id WHERE il.message_id = m.id AND inf.role = 'inbox') AS in_inbox, ",
             folders_of!("fm.id = m.id"),
             " AS folders_json FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
-             WHERE m.thread_id = ?1 AND ",
+             WHERE m.thread_id = ?1 AND (m.id IS ?2 OR ",
             visible_message!(),
-            " ORDER BY m.date, m.id"
+            ") ORDER BY m.date, m.id"
         ))
         .bind(id)
+        .bind(reveal)
         .fetch_all(&self.pool)
         .await?;
         let messages = rows

@@ -13,7 +13,7 @@ A clean, keyboard-first desktop mail client. Open source, for macOS, Linux and W
 
 Built with [Tauri 2](https://tauri.app), [Nuxt 4](https://nuxt.com) and [Nuxt UI](https://ui.nuxt.com). The interface is in French for now.
 
-> **Status: milestone 4 (writing).** Add an IMAP account from its address and password; the app finds the server settings and keeps your mail in sync (IDLE, CONDSTORE). Read whole conversations, with quoted history folded away, and reply in the thread or write a new message in Markdown, with attachments and a signature per account. Archive a thread or a single message, report spam and block senders. Filters, search and keyboard navigation come with milestone 5. See [ROADMAP.md](ROADMAP.md).
+> **Status: milestone 5 (filters and navigation).** Add an IMAP account from its address and password; the app finds the server settings and keeps your mail in sync (IDLE, CONDSTORE). Read whole conversations, with quoted history folded away, and reply in the thread or write a new message in Markdown, with attachments and a signature per account. Archive a thread or a single message, report spam and block senders. Search every account from the command palette, with `de:`, `dans:` and `compte:` to narrow it down, group your accounts and switch between groups with `1`–`9`, and move through the list with `j` / `k` (`?` lists every shortcut). See [ROADMAP.md](ROADMAP.md).
 
 ---
 

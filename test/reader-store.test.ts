@@ -13,6 +13,7 @@ const backend = vi.hoisted(() => ({
   marked: [] as number[],
   keptThreads: [] as (number | null)[],
   viewModes: [] as [number, string][],
+  reveals: [] as [number, number | null][],
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }))
 
@@ -36,7 +37,8 @@ vi.mock('~/bindings', () => {
         backend.keptThreads.push(query.keepThread)
         return []
       },
-      openThread: async (id: number) => {
+      openThread: async (id: number, reveal: number | null) => {
+        backend.reveals.push([id, reveal])
         // Le fil est lu à l'appel : une réponse retenue renvoie son état d'alors.
         const thread = backend.threads.get(id)
         const snapshot = thread && structuredClone(thread)
@@ -78,6 +80,7 @@ describe('useReaderStore', () => {
     backend.marked = []
     backend.keptThreads = []
     backend.viewModes = []
+    backend.reveals = []
     backend.listeners.clear()
     // Comptes déjà chargés, comme dans l'appli au moment d'ouvrir un fil.
     useMailStore().accounts = [{ id: 1, viewMode: 'clean' }] as never
@@ -95,6 +98,16 @@ describe('useReaderStore', () => {
     expect(backend.marked).toEqual([1])
     await mail.refresh()
     expect(backend.keptThreads.at(-1)).toBe(1)
+  })
+
+  it('demande le message ciblé même s\'il est masqué (spam, corbeille), y compris aux relectures du fil', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1, 99)
+    backend.listeners.get('mailChanged')!({ payload: { accountId: 1, threadIds: [1] } })
+    await tick()
+    await reader.open(2)
+    expect(backend.reveals).toEqual([[1, 99], [1, 99], [2, null]])
   })
 
   it('compte chaque demande de mise en avant, même du message déjà ciblé', async () => {

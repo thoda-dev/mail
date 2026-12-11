@@ -137,6 +137,27 @@ impl Store {
         Ok(id)
     }
 
+    /// Crée un groupe avec la première touche libre (1 à 9), choisie dans la même transaction : deux créations simultanées n'en prennent pas la même.
+    pub async fn add_group(&self, label: &str) -> Result<GroupId> {
+        let mut tx = self.write_tx().await?;
+        let taken: Vec<i64> =
+            sqlx::query_scalar("SELECT hotkey FROM account_groups WHERE hotkey IS NOT NULL")
+                .fetch_all(&mut **tx)
+                .await?;
+        let hotkey = (1..=9).find(|key| !taken.contains(key));
+        let id = sqlx::query_scalar(
+            "INSERT INTO account_groups (label, hotkey, position)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM account_groups))
+             RETURNING id",
+        )
+        .bind(label)
+        .bind(hotkey)
+        .fetch_one(&mut **tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
     pub async fn groups(&self) -> Result<Vec<AccountGroup>> {
         let rows =
             sqlx::query("SELECT id, label, position, hotkey FROM account_groups ORDER BY position, id")
@@ -151,6 +172,50 @@ impl Store {
                 hotkey: r.get("hotkey"),
             })
             .collect())
+    }
+
+    /// Renomme un groupe et lui donne son raccourci, retiré au groupe qui l'avait.
+    pub async fn update_group(&self, id: GroupId, label: &str, hotkey: Option<u8>) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        if hotkey.is_some() {
+            sqlx::query("UPDATE account_groups SET hotkey = NULL WHERE hotkey = ?1 AND id <> ?2")
+                .bind(hotkey)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("UPDATE account_groups SET label = ?1, hotkey = ?2 WHERE id = ?3")
+            .bind(label)
+            .bind(hotkey)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Range les groupes dans l'ordre donné.
+    pub async fn reorder_groups(&self, ids: &[GroupId]) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        for (position, id) in ids.iter().enumerate() {
+            sqlx::query("UPDATE account_groups SET position = ?1 WHERE id = ?2")
+                .bind(position as i64)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Supprime un groupe ; ses comptes restent, sans groupe.
+    pub async fn delete_group(&self, id: GroupId) -> Result<()> {
+        let _turn = self.write_turn().await;
+        sqlx::query("DELETE FROM account_groups WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_account_group(&self, account: AccountId, group: Option<GroupId>) -> Result<()> {

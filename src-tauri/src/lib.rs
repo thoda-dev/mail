@@ -5,6 +5,7 @@ mod compose;
 mod credentials;
 mod events;
 mod filing;
+mod groups;
 mod prefs;
 mod reading;
 mod state;
@@ -24,6 +25,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             commands::list_rows,
+            commands::search_messages,
+            groups::create_group,
+            groups::update_group,
+            groups::reorder_groups,
+            groups::delete_group,
+            groups::set_account_group,
             commands::unread_count,
             commands::unread_by_account,
             commands::list_accounts,

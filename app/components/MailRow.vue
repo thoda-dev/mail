@@ -16,10 +16,18 @@ const messages = useThreadMessages(() => props.row, () => props.expanded)
 function open(messageId: number | null = props.row.messageId) {
   void reader.open(props.row.threadId, messageId)
 }
+
+const root = ref<HTMLElement>()
+/** Ligne ouverte au clavier (j / k) : elle reste visible dans la liste. */
+const current = computed(() => isOpen.value && (props.row.messageId === null || props.row.messageId === reader.focusId))
+watch(current, (now) => {
+  if (now) root.value?.scrollIntoView({ block: 'nearest' })
+})
 </script>
 
 <template>
   <div
+    ref="root"
     class="border-b border-muted"
     :class="isOpen ? 'bg-elevated' : row.unread ? 'bg-default' : 'bg-muted'"
   >

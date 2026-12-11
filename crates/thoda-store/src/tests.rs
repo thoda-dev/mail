@@ -2416,3 +2416,294 @@ fn applied_migrations_never_change() {
         );
     }
 }
+
+/// Boîte de réception, archives, spam et un dossier personnel, sur deux comptes.
+async fn search_fixture() -> (Store, Account, Account) {
+    let (store, account) = setup().await;
+    let perso_id = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "Perso".into(),
+            email: "moi@perso.fr".into(),
+            display_name: None,
+            color: "#16A34A".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let perso = store.account(perso_id).await.unwrap();
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    let projets = folder(&store, &account, "Projets", None).await;
+    let perso_inbox = folder(&store, &perso, "INBOX", Some(FolderRole::Inbox)).await;
+
+    let mut facture = msg("f1", "Facture d'électricité", &[], 100);
+    facture.text_plain = Some("Votre facture du mois est disponible.".into());
+    let mut relance = msg("f2", "Re: Facture d'électricité", &["f1"], 300);
+    relance.text_plain = Some("Petite relance pour la facture.".into());
+    let mut prod = msg("p1", "Mise en prod", &[], 200);
+    prod.from = Address::new("Claire", "claire@equipe.fr");
+    prod.text_plain = Some("La mise en production est prévue jeudi.".into());
+    let mut promo = msg("s1", "Facture gratuite", &[], 400);
+    promo.from = Address::new("Pub", "promo@pub.example");
+    let mut voyage = msg("v1", "Billets de train", &[], 250);
+    voyage.from = Address::new("SNCF", "billets@sncf.fr");
+    voyage.text_plain = Some("Votre facture de voyage.".into());
+
+    store.ingest(&account, inbox, &[facture, prod]).await.unwrap();
+    store.ingest(&account, archive, &[relance]).await.unwrap();
+    store.ingest(&account, junk, &[promo]).await.unwrap();
+    store
+        .ingest(&account, projets, &[msg("x1", "Cahier des charges", &[], 50)])
+        .await
+        .unwrap();
+    store.ingest(&perso, perso_inbox, &[voyage]).await.unwrap();
+    (store, account, perso)
+}
+
+async fn found(store: &Store, query: &str) -> Vec<String> {
+    store
+        .search(query, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.subject)
+        .collect()
+}
+
+/// Le texte libre cherche dans l'objet, l'expéditeur et le corps, sans tenir compte des accents ni de la fin des mots ; un fil ne sort qu'une fois, par son message le plus récent.
+#[tokio::test]
+async fn free_text_finds_each_thread_once() {
+    let (store, _, _) = search_fixture().await;
+    assert_eq!(
+        found(&store, "facture").await,
+        ["Re: Facture d'électricité", "Billets de train"],
+        "le spam reste caché, le fil sort une fois"
+    );
+    assert_eq!(found(&store, "electricite").await, ["Re: Facture d'électricité"]);
+    assert_eq!(found(&store, "produc").await, ["Mise en prod"]);
+    assert_eq!(found(&store, "claire").await, ["Mise en prod"]);
+    assert_eq!(found(&store, "\"prévue jeudi\"").await, ["Mise en prod"]);
+    assert!(found(&store, "").await.is_empty());
+    assert!(found(&store, "introuvable").await.is_empty());
+}
+
+#[tokio::test]
+async fn operators_narrow_the_search() {
+    let (store, _, _) = search_fixture().await;
+    assert_eq!(found(&store, "de:claire").await, ["Mise en prod"]);
+    assert_eq!(found(&store, "de:sncf.fr facture").await, ["Billets de train"]);
+    assert_eq!(found(&store, "facture compte:perso").await, ["Billets de train"]);
+    assert_eq!(
+        found(&store, "compte:travail facture").await,
+        ["Re: Facture d'électricité"]
+    );
+    assert_eq!(
+        found(&store, "dans:archives").await,
+        ["Re: Facture d'électricité"]
+    );
+    assert_eq!(found(&store, "dans:projets").await, ["Cahier des charges"]);
+    assert_eq!(
+        found(&store, "dans:réception facture").await,
+        ["Billets de train", "Facture d'électricité"]
+    );
+    assert_eq!(
+        found(&store, "dans:spam").await,
+        ["Facture gratuite"],
+        "le spam se cherche quand on le demande"
+    );
+}
+
+/// Chez Gmail, un message archivé n'est plus que dans « Tous les messages » : `dans:archives` le trouve.
+#[tokio::test]
+async fn gmail_archives_are_searched_in_all_mail() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let all = folder(&store, &account, "[Gmail]/All Mail", Some(FolderRole::All)).await;
+    store
+        .ingest(
+            &account,
+            all,
+            &[msg("a", "Archivé", &[], 100), msg("b", "Reçu", &[], 200)],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("b", "Reçu", &[], 200)])
+        .await
+        .unwrap();
+    assert_eq!(found(&store, "dans:archives").await, ["Archivé"]);
+}
+
+/// La saisie part telle quelle dans l'index : sa syntaxe (`AND`, `*`, parenthèses, deux-points…) ne doit pas faire échouer la recherche.
+#[tokio::test]
+async fn any_typed_text_is_a_valid_search() {
+    let (store, _, _) = search_fixture().await;
+    for typed in [
+        "AND",
+        "OR NOT",
+        "(facture",
+        "fact*",
+        "^prod",
+        "- : \"",
+        "sujet:prod",
+        "NEAR(a b)",
+        "l'électricité",
+    ] {
+        assert!(store.search(typed, 50).await.is_ok(), "{typed}");
+    }
+    assert_eq!(
+        found(&store, "l'électricité").await,
+        ["Re: Facture d'électricité"]
+    );
+}
+
+/// Un raccourci appartient à un seul groupe : le donner à un groupe le retire à l'autre. Supprimer un groupe laisse ses comptes sans groupe.
+#[tokio::test]
+async fn groups_are_renamed_reordered_and_deleted() {
+    let (store, account) = setup().await;
+    let work = store.create_group("Travail", Some(1)).await.unwrap();
+    let home = store.create_group("Perso", None).await.unwrap();
+    let other = store.create_group("Autres", Some(3)).await.unwrap();
+    store.set_account_group(account.id, Some(work)).await.unwrap();
+
+    store.update_group(home, "Maison", Some(1)).await.unwrap();
+    let hotkeys = |groups: Vec<thoda_core::AccountGroup>| -> Vec<(String, Option<u8>)> {
+        groups.into_iter().map(|g| (g.label, g.hotkey)).collect()
+    };
+    assert_eq!(
+        hotkeys(store.groups().await.unwrap()),
+        [
+            ("Travail".to_owned(), None),
+            ("Maison".to_owned(), Some(1)),
+            ("Autres".to_owned(), Some(3))
+        ]
+    );
+
+    store.reorder_groups(&[other, work, home]).await.unwrap();
+    let order: Vec<_> = store.groups().await.unwrap().into_iter().map(|g| g.id).collect();
+    assert_eq!(order, [other, work, home]);
+
+    store.delete_group(work).await.unwrap();
+    assert_eq!(store.groups().await.unwrap().len(), 2);
+    assert_eq!(store.account(account.id).await.unwrap().group_id, None);
+}
+
+/// Trouvé par `dans:spam`, un message masqué s'ouvre quand même : le fil le montre quand on le demande, et seulement lui.
+#[tokio::test]
+async fn a_hidden_message_found_by_search_can_be_read() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Promo", &[], 100)])
+        .await
+        .unwrap();
+    store
+        .ingest(
+            &account,
+            junk,
+            &[
+                msg("b", "Re: Promo", &["a"], 200),
+                msg("c", "Re: Re: Promo", &["b"], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    let hidden = message_with(&store, "Re: Promo").await;
+    let thread = store.message_thread(hidden).await.unwrap().unwrap();
+
+    let ids = |view: ThreadView| -> Vec<i64> { view.messages.iter().map(|m| m.id).collect() };
+    let visible = message_with(&store, "Promo").await;
+    assert_eq!(ids(store.thread(thread).await.unwrap()), [visible]);
+    assert_eq!(
+        ids(store.thread_revealing(thread, Some(hidden)).await.unwrap()),
+        [visible, hidden]
+    );
+}
+
+/// SQLite ne met en minuscules que l'ASCII : `Élodie`, un compte `Équipe` et un dossier `Été` se trouvent quand même, avec ou sans accents.
+#[tokio::test]
+async fn accented_capitals_are_found_by_operators() {
+    let (store, _) = setup().await;
+    let id = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "Équipe".into(),
+            email: "equipe@exemple.fr".into(),
+            display_name: None,
+            color: "#16A34A".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let team = store.account(id).await.unwrap();
+    let summer = folder(&store, &team, "Été 2026", None).await;
+    let mut note = msg("e1", "Planning", &[], 100);
+    note.from = Address::new("Élodie Œuvray", "elodie@exemple.fr");
+    store.ingest(&team, summer, &[note]).await.unwrap();
+
+    for query in [
+        "de:Élodie",
+        "de:élodie",
+        "de:elodie",
+        "de:\"Élodie Œuvray\"",
+        "compte:Équipe",
+        "compte:equipe",
+        "dans:Été",
+        "dans:ete",
+    ] {
+        assert_eq!(found(&store, query).await, ["Planning"], "{query}");
+    }
+    assert!(found(&store, "de:claire").await.is_empty());
+}
+
+/// `dans:archives` suit le filtre Archivés : un message encore dans la boîte de réception, ou masqué par le spam, n'en est pas, même s'il a aussi un emplacement dans les archives.
+#[tokio::test]
+async fn archive_search_follows_the_archived_filter() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    store
+        .ingest(
+            &account,
+            archive,
+            &[
+                msg("a", "Archivé", &[], 100),
+                msg("i", "Encore reçu", &[], 200),
+                msg("s", "Spam archivé", &[], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("i", "Encore reçu", &[], 200)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, junk, &[msg("s", "Spam archivé", &[], 300)])
+        .await
+        .unwrap();
+    assert_eq!(found(&store, "dans:archives").await, ["Archivé"]);
+}
+
+/// Deux groupes créés en même temps prennent chacun une touche libre, sans conflit.
+#[tokio::test]
+async fn groups_created_together_get_distinct_hotkeys() {
+    let (store, _) = setup().await;
+    store.create_group("Existant", Some(1)).await.unwrap();
+    let (a, b) = tokio::join!(store.add_group("A"), store.add_group("B"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let keys: std::collections::HashMap<_, _> = store
+        .groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| (g.id, g.hotkey))
+        .collect();
+    let mut taken = vec![keys[&a], keys[&b]];
+    taken.sort();
+    assert_eq!(taken, [Some(2), Some(3)]);
+}

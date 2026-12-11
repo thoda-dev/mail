@@ -167,10 +167,18 @@ fn as_text(body: &StoredBody) -> MessageContent {
     }
 }
 
-/// Les messages visibles d'un fil, du plus ancien au plus récent.
+/// Les messages visibles d'un fil, du plus ancien au plus récent, plus `reveal` : un message du spam ou de la corbeille ouvert depuis la recherche.
 #[tauri::command]
-pub async fn open_thread(state: State<'_, AppState>, id: ThreadId) -> CmdResult<ThreadView> {
-    state.store.thread(id).await.map_err(|e| e.to_string())
+pub async fn open_thread(
+    state: State<'_, AppState>,
+    id: ThreadId,
+    reveal: Option<MessageId>,
+) -> CmdResult<ThreadView> {
+    state
+        .store
+        .thread_revealing(id, reveal)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Fil actuel d'un message : le drawer suit ainsi un fil que la synchro a réuni à un autre.
