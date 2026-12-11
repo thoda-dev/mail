@@ -3,7 +3,7 @@ import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
-const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [], blocked: [] }>()
+const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [], blocked: [], groups: [], shortcuts: [] }>()
 
 const mail = useMailStore()
 const composer = useComposerStore()
@@ -11,6 +11,25 @@ const reader = useReaderStore()
 const filing = useFiling()
 const colorMode = useColorMode()
 const updates = useUpdates()
+const search = useSearchStore()
+const searchTerm = ref('')
+
+watch(searchTerm, term => search.setTerm(term))
+// Rouverte, la palette repart d'une saisie vide.
+watch(open, (isOpen) => {
+  if (!isOpen) searchTerm.value = ''
+})
+
+/** Mails trouvés : le fil s'ouvre sur le message qui correspond. */
+const mailItems = computed<CommandPaletteItem[]>(() => {
+  const severalAccounts = mail.accounts.length > 1
+  return search.hits.map(hit => ({
+    label: hit.subject || '(sans objet)',
+    suffix: [hit.sender, severalAccounts ? hit.accountLabel : null, formatListDate(hit.date)].filter(Boolean).join(' · '),
+    icon: hit.unread ? 'i-lucide-mail' : 'i-lucide-mail-open',
+    onSelect: run(() => reader.open(hit.threadId, hit.messageId)),
+  }))
+})
 
 function run(action: () => unknown) {
   return () => {
@@ -28,7 +47,7 @@ const threadItems = computed<CommandPaletteItem[]>(() => {
   const archiving = thread.archived
     ? [{ label: 'Remettre le fil dans la boîte de réception', icon: 'i-lucide-inbox', onSelect: run(() => filing.restoreThread(thread)) }]
     : thread.inInbox
-      ? [{ label: 'Archiver le fil', icon: 'i-lucide-archive', onSelect: run(() => filing.archiveThread(thread)) }]
+      ? [{ label: 'Archiver le fil', icon: 'i-lucide-archive', kbds: ['E'], onSelect: run(() => filing.archiveThread(thread)) }]
       : []
   return [
     ...archiving,
@@ -37,8 +56,14 @@ const threadItems = computed<CommandPaletteItem[]>(() => {
   ]
 })
 
-// La recherche de mails (FTS5, opérateurs de:, dans:, compte:) arrive au jalon 5.
 const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
+  {
+    id: 'mails',
+    label: 'Mails',
+    // Déjà filtrés par la recherche plein texte.
+    ignoreFilter: true,
+    items: mailItems.value,
+  },
   {
     id: 'actions',
     label: 'Actions',
@@ -55,6 +80,7 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
     items: [
       ...(mail.hasAccounts ? [{ label: 'Synchroniser maintenant', icon: 'i-lucide-refresh-cw', onSelect: run(() => mail.syncNow()) }] : []),
       { label: 'Ajouter un compte', icon: 'i-lucide-user-plus', onSelect: run(() => emit('addAccount')) },
+      ...(mail.hasAccounts ? [{ label: 'Groupes de comptes', icon: 'i-lucide-folders', onSelect: run(() => emit('groups')) }] : []),
       ...(mail.hasAccounts ? [{ label: 'Signatures des comptes', icon: 'i-lucide-signature', onSelect: run(() => emit('signatures')) }] : []),
       ...(mail.hasAccounts ? [{ label: 'Expéditeurs bloqués', icon: 'i-lucide-ban', onSelect: run(() => emit('blocked')) }] : []),
       ...mail.accounts
@@ -80,6 +106,7 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
     id: 'app',
     label: 'Application',
     items: [
+      { label: 'Raccourcis clavier', icon: 'i-lucide-keyboard', kbds: ['?'], onSelect: run(() => emit('shortcuts')) },
       { label: 'Rechercher des mises à jour', icon: 'i-lucide-refresh-cw', onSelect: run(updates.check) },
       { label: 'À propos de Thoda Mail', icon: 'i-lucide-info', onSelect: run(() => emit('about')) },
       mail.prefs.updateChannel === 'stable'
@@ -102,15 +129,25 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
     v-model:open="open"
     :ui="{ content: 'top-24 translate-y-0 sm:max-w-[560px]' }"
     title="Palette de commandes"
-    description="Rechercher une commande"
+    description="Rechercher un mail ou une commande"
   >
     <template #content>
       <UCommandPalette
+        v-model:search-term="searchTerm"
         :groups="groups"
-        placeholder="Rechercher une commande…"
+        :loading="search.loading"
+        preserve-group-order
+        placeholder="Rechercher un mail ou une commande…"
         class="max-h-[520px]"
         @update:open="open = $event"
-      />
+      >
+        <template #empty>
+          <div class="flex flex-col gap-1 px-4 py-6 text-center text-sm text-muted">
+            <span>{{ search.loading ? 'Recherche…' : 'Aucun résultat.' }}</span>
+            <span class="text-xs">Affine avec <code>de:</code>, <code>dans:</code> (réception, archives, envoyés, spam…) ou <code>compte:</code>.</span>
+          </div>
+        </template>
+      </UCommandPalette>
     </template>
   </UModal>
 </template>

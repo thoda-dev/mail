@@ -6,6 +6,7 @@ mod list;
 mod moves;
 mod read;
 mod reply;
+mod search;
 mod settings;
 
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ pub use list::{ListFilter, ListMode, ListQuery, ListRow};
 pub use moves::{MAX_MOVE_BATCH, MoveBatch};
 pub use read::{MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadView};
 pub use reply::ReplyTarget;
+pub use search::{SearchHit, SearchQuery};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

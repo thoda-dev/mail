@@ -7,6 +7,15 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	listRows: (query: ListQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListRow_Serialize[]>("list_rows", { query }, options),
+	/** Recherche de la palette, dans tous les comptes : texte libre et opérateurs `de:`, `dans:`, `compte:`. */
+	searchMessages: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<SearchHit[]>("search_messages", { query }, options),
+	createGroup: (label: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("create_group", { label }, options),
+	/** Renomme un groupe et lui donne son raccourci (repris au groupe qui l'avait). */
+	updateGroup: (id: number, label: string, hotkey: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_group", { id, label, hotkey }, options),
+	reorderGroups: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<null>("reorder_groups", { ids }, options),
+	/** Supprime un groupe ; ses comptes restent, sans groupe. */
+	deleteGroup: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_group", { id }, options),
+	setAccountGroup: (account: number, group: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_account_group", { account, group }, options),
 	/** Nombre de fils non lus dans les comptes donnés (None : tous). */
 	unreadCount: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("unread_count", { accounts }, options),
 	/** Fils non lus de chaque compte, pour le filtre des comptes. */
@@ -29,8 +38,8 @@ export const commands = {
 	syncStates: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in number]: SyncState_Serialize }>("sync_states", undefined, options),
 	/** Synchronise tout de suite les comptes donnés (tous si `None`). Un compte dont la synchro n'a pas pu démarrer (trousseau…) est relancé. */
 	syncNow: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("sync_now", { accounts }, options),
-	/** Les messages visibles d'un fil, du plus ancien au plus récent. */
-	openThread: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<ThreadView_Serialize>("open_thread", { id }, options),
+	/** Les messages visibles d'un fil, du plus ancien au plus récent, plus `reveal` : un message du spam ou de la corbeille ouvert depuis la recherche. */
+	openThread: (id: number, reveal: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ThreadView_Serialize>("open_thread", { id, reveal }, options),
 	/** Fil actuel d'un message : le drawer suit ainsi un fil que la synchro a réuni à un autre. */
 	messageThread: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("message_thread", { id }, options),
 	/** Contenu d'un message dans le mode choisi. Un message synchronisé sans son corps (gros message) est d'abord téléchargé. */
@@ -553,6 +562,21 @@ export type ReplyDraft_Serialize = {
 	to: Address_Serialize[],
 	cc: Address_Serialize[],
 	subject: string,
+};
+
+/**  Un fil trouvé, représenté par son message le plus récent qui correspond. */
+export type SearchHit = {
+	threadId: number,
+	messageId: number,
+	accountId: number,
+	accountLabel: string,
+	accountColor: string,
+	sender: string,
+	subject: string,
+	snippet: string,
+	/**  Secondes Unix. */
+	date: number,
+	unread: boolean,
 };
 
 /**  Chiffrement de la connexion. */

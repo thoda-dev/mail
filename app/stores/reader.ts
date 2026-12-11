@@ -26,11 +26,13 @@ export const useReaderStore = defineStore('reader', () => {
   /** Numéro du dernier chargement lancé, et du plus récent affiché : une réponse plus ancienne que celle affichée est périmée. */
   let loads = 0
   let shown = 0
+  /** Message demandé à l'ouverture : affiché même s'il est masqué (spam, corbeille), comme un résultat de recherche. */
+  let revealed: number | null = null
 
   async function load(id: number) {
     const current = generation
     const seq = ++loads
-    const loaded = await commands.openThread(id)
+    const loaded = await commands.openThread(id, revealed)
     if (current !== generation || id !== requested) return null
     if (!mail.accounts.some(a => a.id === loaded.accountId)) {
       // Compte retiré pendant le chargement : le fil affiché, s'il y en a un, reste le fil ouvert.
@@ -50,6 +52,7 @@ export const useReaderStore = defineStore('reader', () => {
     useComposerStore().closeNew()
     const current = ++generation
     requested = id
+    revealed = messageId
     mail.keepThread = id
     error.value = null
     try {
@@ -70,6 +73,7 @@ export const useReaderStore = defineStore('reader', () => {
   async function close() {
     generation++
     requested = null
+    revealed = null
     thread.value = null
     focusId.value = null
     error.value = null

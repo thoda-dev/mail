@@ -14,7 +14,7 @@ export function useThreadMessages(row: () => ThreadRow, expanded: () => boolean)
   async function reload() {
     const current = ++generation
     if (!expanded()) return
-    const thread = await commands.openThread(row().threadId).catch(() => null)
+    const thread = await commands.openThread(row().threadId, null).catch(() => null)
     if (thread && current === generation) messages.value = thread.messages
   }
 

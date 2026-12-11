@@ -34,7 +34,7 @@ const { reserveTrafficLights } = useWindowChrome()
         name="i-lucide-search"
         class="size-4"
       />
-      <span class="flex-1">Rechercher, aller à un dossier, lancer une action…</span>
+      <span class="flex-1">Rechercher un mail ou lancer une action…</span>
       <UKbd value="meta" />
       <UKbd value="K" />
     </button>

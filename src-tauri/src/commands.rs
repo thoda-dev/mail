@@ -6,7 +6,7 @@ use tauri::{AppHandle, State};
 use tauri_specta::Event;
 use thoda_core::demo::{ACCOUNTS, GROUPS};
 use thoda_core::{Account, AccountGroup, AccountId, AccountKind, NewAccount};
-use thoda_store::{ListQuery, ListRow};
+use thoda_store::{ListQuery, ListRow, SearchHit};
 
 use crate::events::AccountsChanged;
 use crate::prefs::Prefs;
@@ -21,6 +21,12 @@ fn err(e: impl std::fmt::Display) -> String {
 #[tauri::command]
 pub async fn list_rows(state: State<'_, AppState>, query: ListQuery) -> CmdResult<Vec<ListRow>> {
     state.store.list_rows(&query).await.map_err(err)
+}
+
+/// Recherche de la palette, dans tous les comptes : texte libre et opérateurs `de:`, `dans:`, `compte:`.
+#[tauri::command]
+pub async fn search_messages(state: State<'_, AppState>, query: String) -> CmdResult<Vec<SearchHit>> {
+    state.store.search(&query, 50).await.map_err(err)
 }
 
 /// Nombre de fils non lus dans les comptes donnés (None : tous).
