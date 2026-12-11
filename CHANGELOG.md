@@ -1,3 +1,22 @@
 # Changelog
 
 Notable changes per release. Versions follow [semver](https://semver.org); a version with a suffix (`0.2.0-beta.1`) is a beta and only reaches the beta update channel. See [scripts/release.mjs](scripts/release.mjs) for how a release is cut.
+
+## v0.1.0
+
+
+### 🚀 Enhancements
+
+- Scaffold the app with local cache, sync engine and auto-updates ([3d34159](https://github.com/thoda-dev/mail/commit/3d34159))
+- **imap:** Add IMAP accounts with discovery, push sync and status bar ([#7](https://github.com/thoda-dev/mail/pull/7))
+- **reader:** Add reading drawer with quote folding and safe HTML ([#10](https://github.com/thoda-dev/mail/pull/10))
+- **compose:** Add Markdown composer with SMTP sending and attachments ([#11](https://github.com/thoda-dev/mail/pull/11))
+- **filing:** Add archiving, spam reporting and sender blocking ([#13](https://github.com/thoda-dev/mail/pull/13))
+
+### 🩹 Fixes
+
+- **accounts:** Clean up sync state and credentials on removal and shutdown ([#9](https://github.com/thoda-dev/mail/pull/9))
+
+### ❤️ Contributors
+
+- Thomas ([@thoda-dev](https://github.com/thoda-dev))
