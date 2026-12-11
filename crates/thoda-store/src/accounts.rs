@@ -137,6 +137,27 @@ impl Store {
         Ok(id)
     }
 
+    /// Crée un groupe avec la première touche libre (1 à 9), choisie dans la même transaction : deux créations simultanées n'en prennent pas la même.
+    pub async fn add_group(&self, label: &str) -> Result<GroupId> {
+        let mut tx = self.write_tx().await?;
+        let taken: Vec<i64> =
+            sqlx::query_scalar("SELECT hotkey FROM account_groups WHERE hotkey IS NOT NULL")
+                .fetch_all(&mut **tx)
+                .await?;
+        let hotkey = (1..=9).find(|key| !taken.contains(key));
+        let id = sqlx::query_scalar(
+            "INSERT INTO account_groups (label, hotkey, position)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM account_groups))
+             RETURNING id",
+        )
+        .bind(label)
+        .bind(hotkey)
+        .fetch_one(&mut **tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
     pub async fn groups(&self) -> Result<Vec<AccountGroup>> {
         let rows =
             sqlx::query("SELECT id, label, position, hotkey FROM account_groups ORDER BY position, id")

@@ -34,27 +34,11 @@ fn check_hotkey(hotkey: Option<u8>) -> CmdResult<Option<u8>> {
     }
 }
 
-/// Premier raccourci libre, pour qu'un nouveau groupe en ait un d'office.
-fn free_hotkey(taken: &[Option<u8>]) -> Option<u8> {
-    (1..=9).find(|key| !taken.contains(&Some(*key)))
-}
-
 #[tauri::command]
 pub async fn create_group(app: AppHandle, state: State<'_, AppState>, label: String) -> CmdResult<GroupId> {
     let label = group_label(&label)?;
-    let taken: Vec<_> = state
-        .store
-        .groups()
-        .await
-        .map_err(err)?
-        .iter()
-        .map(|g| g.hotkey)
-        .collect();
-    let id = state
-        .store
-        .create_group(&label, free_hotkey(&taken))
-        .await
-        .map_err(err)?;
+    // La première touche libre lui revient d'office.
+    let id = state.store.add_group(&label).await.map_err(err)?;
     AccountsChanged.emit(&app).map_err(err)?;
     Ok(id)
 }
@@ -119,13 +103,5 @@ mod tests {
         assert_eq!(check_hotkey(Some(9)).unwrap(), Some(9));
         assert!(check_hotkey(Some(0)).is_err());
         assert!(check_hotkey(Some(10)).is_err());
-    }
-
-    #[test]
-    fn a_new_group_takes_the_first_free_hotkey() {
-        assert_eq!(free_hotkey(&[]), Some(1));
-        assert_eq!(free_hotkey(&[Some(1), None, Some(3)]), Some(2));
-        let all: Vec<_> = (1..=9).map(Some).collect();
-        assert_eq!(free_hotkey(&all), None);
     }
 }

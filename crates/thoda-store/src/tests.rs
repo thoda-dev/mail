@@ -2658,3 +2658,52 @@ async fn accented_capitals_are_found_by_operators() {
     }
     assert!(found(&store, "de:claire").await.is_empty());
 }
+
+/// `dans:archives` suit le filtre Archivés : un message encore dans la boîte de réception, ou masqué par le spam, n'en est pas, même s'il a aussi un emplacement dans les archives.
+#[tokio::test]
+async fn archive_search_follows_the_archived_filter() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let archive = folder(&store, &account, "Archive", Some(FolderRole::Archive)).await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    store
+        .ingest(
+            &account,
+            archive,
+            &[
+                msg("a", "Archivé", &[], 100),
+                msg("i", "Encore reçu", &[], 200),
+                msg("s", "Spam archivé", &[], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("i", "Encore reçu", &[], 200)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, junk, &[msg("s", "Spam archivé", &[], 300)])
+        .await
+        .unwrap();
+    assert_eq!(found(&store, "dans:archives").await, ["Archivé"]);
+}
+
+/// Deux groupes créés en même temps prennent chacun une touche libre, sans conflit.
+#[tokio::test]
+async fn groups_created_together_get_distinct_hotkeys() {
+    let (store, _) = setup().await;
+    store.create_group("Existant", Some(1)).await.unwrap();
+    let (a, b) = tokio::join!(store.add_group("A"), store.add_group("B"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let keys: std::collections::HashMap<_, _> = store
+        .groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| (g.id, g.hotkey))
+        .collect();
+    let mut taken = vec![keys[&a], keys[&b]];
+    taken.sort();
+    assert_eq!(taken, [Some(2), Some(3)]);
+}

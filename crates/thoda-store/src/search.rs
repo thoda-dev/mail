@@ -296,14 +296,19 @@ impl Store {
         for word in words {
             let role = role_named(word);
             let name = fold(word);
-            let ids: Vec<i64> = folders
-                .iter()
-                .filter(|(_, display, folder_role)| {
-                    (role.is_some() && *folder_role == role) || display.contains(name.as_str())
-                })
-                .map(|(id, _, _)| *id)
-                .collect();
             let archive = role == Some(FolderRole::Archive);
+            // Les archives suivent le filtre Archivés : un emplacement dans un dossier d'archives ne suffit pas (le message peut être encore dans la boîte de réception, ou masqué par le spam).
+            let ids: Vec<i64> = if archive {
+                vec![]
+            } else {
+                folders
+                    .iter()
+                    .filter(|(_, display, folder_role)| {
+                        (role.is_some() && *folder_role == role) || display.contains(name.as_str())
+                    })
+                    .map(|(id, _, _)| *id)
+                    .collect()
+            };
             if ids.is_empty() && !archive {
                 return Ok(None);
             }
