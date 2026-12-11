@@ -3,6 +3,8 @@ const uiIcons = [
   'arrow-down', 'arrow-left', 'arrow-right', 'arrow-up', 'check', 'chevron-down', 'chevron-left',
   'chevron-right', 'chevron-up', 'circle-alert', 'circle-check', 'circle-x', 'info', 'loader-circle',
   'minus', 'monitor', 'moon', 'search', 'sun', 'triangle-alert', 'x',
+  // Choisies à l'exécution (type de pièce jointe) : invisibles pour le scan.
+  'file', 'file-image', 'file-video', 'file-audio', 'file-text', 'file-archive', 'file-spreadsheet', 'mail',
 ].map(name => `lucide:${name}`)
 
 export default defineNuxtConfig({

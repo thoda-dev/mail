@@ -629,6 +629,7 @@ mod tests {
                     references: vec![],
                     subject: format!("Message {n} de {}", folder.remote_name),
                     from: thoda_core::Address::new("Julien", "julien@exemple.fr"),
+                    reply_to: vec![],
                     to: vec![],
                     cc: vec![],
                     date: 1_796_900_000 + n as i64,
@@ -636,6 +637,7 @@ mod tests {
                     has_attachments: false,
                     text_plain: Some("Bonjour".into()),
                     html: None,
+                    attachments: vec![],
                 }],
                 has_more: n < batches,
                 cursor: thoda_core::SyncCursor {

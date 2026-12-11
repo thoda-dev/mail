@@ -47,6 +47,8 @@ struct Conn {
 
 pub struct ImapProvider {
     server: ServerConfig,
+    /// Serveur d'envoi, avec le même mot de passe.
+    smtp: Option<ServerConfig>,
     password: String,
     conn: Mutex<Option<Conn>>,
     timeout: Duration,
@@ -78,12 +80,52 @@ impl ImapProvider {
     pub fn new(server: ServerConfig, password: String) -> Self {
         Self {
             server,
+            smtp: None,
             password,
             conn: Mutex::new(None),
             timeout: OPERATION_TIMEOUT,
             revalidate_after: REVALIDATE_AFTER,
             inventories: std::sync::Mutex::default(),
         }
+    }
+
+    pub fn with_smtp(mut self, smtp: Option<ServerConfig>) -> Self {
+        self.smtp = smtp;
+        self
+    }
+
+    /// Gmail range lui-même une copie de chaque envoi dans ses Messages envoyés.
+    fn server_saves_sent(&self) -> bool {
+        let host = self.server.host.to_ascii_lowercase();
+        host == "imap.gmail.com" || host == "imap.googlemail.com"
+    }
+
+    /// Range une copie de l'envoi dans Envoyés, sauf si elle y est déjà (serveur qui le fait lui-même).
+    async fn save_sent(&self, message_id: &str, raw: &[u8]) -> Result<(), ProviderError> {
+        let folders = self.list_folders().await?;
+        let Some(sent) = folders.iter().find(|f| f.role == Some(FolderRole::Sent)) else {
+            tracing::info!("pas de dossier Envoyés : copie de l'envoi non rangée");
+            return Ok(());
+        };
+        self.with_conn(async |conn| {
+            conn.session
+                .select(&sent.remote_name)
+                .await
+                .map_err(command_error)?;
+            let found = conn
+                .session
+                .uid_search(format!("HEADER Message-ID \"<{message_id}>\""))
+                .await
+                .map_err(command_error)?;
+            if found.is_empty() {
+                conn.session
+                    .append(&sent.remote_name, Some("(\\Seen)"), None, raw)
+                    .await
+                    .map_err(command_error)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -411,8 +453,7 @@ impl MailProvider for ImapProvider {
         Capabilities {
             remote_folders: true,
             remote_flags: true,
-            // La plupart des serveurs ne rangent pas eux-mêmes une copie de l'envoi (Gmail si) : à affiner au jalon 4.
-            server_saves_sent: false,
+            server_saves_sent: self.server_saves_sent(),
             push: true,
         }
     }
@@ -523,9 +564,23 @@ impl MailProvider for ImapProvider {
         Err(ProviderError::Unsupported)
     }
 
-    async fn send(&self, _: &OutgoingMessage) -> Result<(), ProviderError> {
-        // Jalon 4 (SMTP).
-        Err(ProviderError::Unsupported)
+    async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError> {
+        let Some(smtp) = &self.smtp else {
+            return Err(ProviderError::Other(
+                "aucun serveur d'envoi configuré pour ce compte".into(),
+            ));
+        };
+        let mime = crate::smtp::build(message)?;
+        crate::smtp::send(smtp, &self.password, &mime).await?;
+        // Le message est parti : une copie manquée dans Envoyés ne doit pas le faire renvoyer.
+        if !self.server_saves_sent()
+            && let Err(e) = self
+                .save_sent(&message.message_id, &crate::smtp::archive(message)?)
+                .await
+        {
+            tracing::warn!(error = %e, "copie de l'envoi non rangée dans Envoyés");
+        }
+        Ok(())
     }
 
     fn watch(&self) -> BoxStream<'static, WatchHint> {

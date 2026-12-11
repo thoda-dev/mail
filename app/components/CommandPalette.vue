@@ -3,9 +3,10 @@ import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
-const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize] }>()
+const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [] }>()
 
 const mail = useMailStore()
+const composer = useComposerStore()
 const colorMode = useColorMode()
 const updates = useUpdates()
 
@@ -19,11 +20,17 @@ function run(action: () => unknown) {
 // La recherche de mails (FTS5, opérateurs de:, dans:, compte:) arrive au jalon 5.
 const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
   {
+    id: 'actions',
+    label: 'Actions',
+    items: mail.hasAccounts ? [{ label: 'Nouveau message', icon: 'i-lucide-square-pen', kbds: ['C'], onSelect: run(composer.openNew) }] : [],
+  },
+  {
     id: 'accounts',
     label: 'Comptes',
     items: [
       ...(mail.hasAccounts ? [{ label: 'Synchroniser maintenant', icon: 'i-lucide-refresh-cw', onSelect: run(() => mail.syncNow()) }] : []),
       { label: 'Ajouter un compte', icon: 'i-lucide-user-plus', onSelect: run(() => emit('addAccount')) },
+      ...(mail.hasAccounts ? [{ label: 'Signatures des comptes', icon: 'i-lucide-signature', onSelect: run(() => emit('signatures')) }] : []),
       ...mail.accounts
         .filter(account => account.kind !== 'demo')
         .map(account => ({

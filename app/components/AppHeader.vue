@@ -1,5 +1,7 @@
 <script setup lang="ts">
-defineEmits<{ openPalette: [] }>()
+defineEmits<{ openPalette: [], compose: [] }>()
+
+const mail = useMailStore()
 
 const { reserveTrafficLights } = useWindowChrome()
 </script>
@@ -39,14 +41,13 @@ const { reserveTrafficLights } = useWindowChrome()
 
     <div class="ml-auto flex items-center gap-4">
       <ThemeSwitch />
-      <UTooltip text="La rédaction arrive au jalon 4">
-        <UButton
-          label="Nouveau"
-          size="lg"
-          disabled
-          class="font-semibold"
-        />
-      </UTooltip>
+      <UButton
+        label="Nouveau"
+        size="lg"
+        :disabled="!mail.hasAccounts"
+        class="font-semibold"
+        @click="$emit('compose')"
+      />
     </div>
   </header>
 </template>

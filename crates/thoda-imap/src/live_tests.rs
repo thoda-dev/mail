@@ -290,3 +290,29 @@ async fn live_account_sync_end_to_end() {
         .unwrap();
     assert_eq!(store.unread_thread_count(None).await.unwrap(), 0);
 }
+
+/// Un envoi est rangé une fois dans Envoyés, lu, même quand la copie y est déjà.
+#[tokio::test]
+async fn live_a_sent_message_is_kept_once_in_sent() {
+    use crate::smtp::tests::{fake_smtp, outgoing};
+
+    let Some(server) = server() else { return };
+    let message = outgoing();
+    for _ in 0..2 {
+        let (smtp, _) = fake_smtp("235 ok\r\n").await;
+        let provider = ImapProvider::new(server.clone(), PASSWORD.into()).with_smtp(Some(smtp));
+        provider.send(&message).await.unwrap();
+    }
+
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    admin.select("Sent").await.unwrap();
+    let all = admin.uid_search("ALL").await.unwrap();
+    assert_eq!(all.len(), 1, "une seule copie");
+    let seen = admin
+        .uid_search("SEEN HEADER Message-ID \"<abc@exemple.fr>\"")
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 1, "la copie est marquée lue");
+    let with_bcc = admin.uid_search("HEADER Bcc \"cache@exemple.fr\"").await.unwrap();
+    assert_eq!(with_bcc.len(), 1, "la copie garde la copie cachée");
+}

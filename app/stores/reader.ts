@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { commands, events } from '~/bindings'
 import type { ThreadView_Serialize, ViewMode } from '~/bindings'
+import { useComposerStore } from './composer'
 import { useMailStore } from './mail'
 
 /** Fil ouvert dans le drawer de lecture. */
@@ -46,6 +47,7 @@ export const useReaderStore = defineStore('reader', () => {
   }
 
   async function open(id: number, messageId: number | null = null) {
+    useComposerStore().closeNew()
     const current = ++generation
     requested = id
     mail.keepThread = id

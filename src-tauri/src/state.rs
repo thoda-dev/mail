@@ -22,6 +22,7 @@ pub struct AppState {
     pub account_locks: crate::accounts::AccountLocks,
     /// Création et retrait de comptes, un à la fois : un identifiant libéré n'est réattribué qu'une fois sa synchro arrêtée et son état oublié.
     pub account_ids: tokio::sync::Mutex<()>,
+    pub picked_files: crate::attachments::PickedFiles,
 }
 
 impl AppState {
@@ -66,7 +67,9 @@ async fn imap_provider(store: &Store, account: &Account) -> Result<Arc<dyn MailP
     let config: ImapAccountConfig =
         serde_json::from_str(&json).map_err(|e| format!("configuration du compte illisible : {e}"))?;
     let password = credentials::load(AccountKind::Imap, &account.email).await?;
-    Ok(Arc::new(ImapProvider::new(config.imap, password)))
+    Ok(Arc::new(
+        ImapProvider::new(config.imap, password).with_smtp(config.smtp),
+    ))
 }
 
 /// Relaie les changements du moteur de synchro en événements Tauri.

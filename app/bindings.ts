@@ -39,6 +39,21 @@ export const commands = {
 	markThreadRead: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_thread_read", { id }, options),
 	/** Mode d'affichage par défaut des messages d'un compte. */
 	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
+	/** Prépare la réponse à un message : à qui, sous quel objet. */
+	replyDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ReplyDraft_Serialize>("reply_draft", { message }, options),
+	/** Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. */
+	sendMessage: (draft: Draft_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("send_message", { draft }, options),
+	/** Signature HTML du compte, telle que saisie. */
+	accountSignature: (account: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("account_signature", { account }, options),
+	setAccountSignature: (account: number, html: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_account_signature", { account, html }, options),
+	/** Aperçu d'une signature, assainie comme à l'envoi, dans un document pour l'iframe. Ses images s'affichent : c'est la nôtre. */
+	signaturePreview: (html: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("signature_preview", { html }, options),
+	/** Ouvre une pièce jointe avec l'application du système. Un type qui lancerait un programme est refusé, sous son nom d'origine comme sous celui écrit sur le disque : il faut l'enregistrer. */
+	openAttachment: (message: number, index: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_attachment", { message, index }, options),
+	/** Enregistre une pièce jointe dans Téléchargements et la montre dans le Finder. Renvoie son chemin. */
+	saveAttachment: (message: number, index: number, options?: InvokeOptions) => __TAURI_INVOKE<string>("save_attachment", { message, index }, options),
+	/** Ouvre le sélecteur de fichiers. Rien si l'utilisateur annule. */
+	pickAttachments: (options?: InvokeOptions) => __TAURI_INVOKE<PickedFile[]>("pick_attachments", undefined, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
@@ -154,6 +169,35 @@ export type Address_Serialize = {
 	email: string,
 };
 
+/**  Pièce jointe d'un message reçu, sans son contenu : il est relu dans la source à l'ouverture. */
+export type Attachment = Attachment_Serialize | Attachment_Deserialize;
+
+/**  Pièce jointe d'un message reçu, sans son contenu : il est relu dans la source à l'ouverture. */
+export type Attachment_Deserialize = {
+	/**  Rang parmi les pièces jointes de la source. */
+	index: number,
+	filename: string,
+	mime: string,
+	/**  Taille décodée, en octets. */
+	size: number,
+	contentId?: string | null,
+	/**  Image affichée dans le corps HTML (`cid:`) : pas une pièce jointe pour l'utilisateur. */
+	inline: boolean,
+};
+
+/**  Pièce jointe d'un message reçu, sans son contenu : il est relu dans la source à l'ouverture. */
+export type Attachment_Serialize = {
+	/**  Rang parmi les pièces jointes de la source. */
+	index: number,
+	filename: string,
+	mime: string,
+	/**  Taille décodée, en octets. */
+	size: number,
+	contentId: string | null,
+	/**  Image affichée dans le corps HTML (`cid:`) : pas une pièce jointe pour l'utilisateur. */
+	inline: boolean,
+};
+
 /**  Résultat de la recherche. */
 export type Discovery = Discovery_Serialize | Discovery_Deserialize;
 
@@ -170,6 +214,43 @@ export type Discovery_Serialize = { kind: "found"; config: ImapAccountConfig_Ser
 { kind: "oauthOnly"; providerName: string } | 
 /**  Rien trouvé : formulaire manuel. */
 { kind: "notFound" };
+
+/**  Message à envoyer. Les adresses sont telles que saisies : « Julien <julien@exemple.fr> » ou « julien@exemple.fr ». */
+export type Draft = Draft_Serialize | Draft_Deserialize;
+
+/**  Message à envoyer. Les adresses sont telles que saisies : « Julien <julien@exemple.fr> » ou « julien@exemple.fr ». */
+export type Draft_Deserialize = {
+	accountId: number,
+	to: string[],
+	cc: string[],
+	bcc: string[],
+	subject: string,
+	/**  Corps en Markdown. */
+	body: string,
+	/**  Message auquel on répond. */
+	replyTo?: number | null,
+	/**  Son `Message-ID`, tel que l'interface l'a vu : l'identifiant SQLite peut désigner un autre message depuis. */
+	replyToHeader?: string | null,
+	/**  Fichiers à joindre, choisis avec [`crate::attachments::pick_attachments`]. */
+	attachments: string[],
+};
+
+/**  Message à envoyer. Les adresses sont telles que saisies : « Julien <julien@exemple.fr> » ou « julien@exemple.fr ». */
+export type Draft_Serialize = {
+	accountId: number,
+	to: string[],
+	cc: string[],
+	bcc: string[],
+	subject: string,
+	/**  Corps en Markdown. */
+	body: string,
+	/**  Message auquel on répond. */
+	replyTo: number | null,
+	/**  Son `Message-ID`, tel que l'interface l'a vu : l'identifiant SQLite peut désigner un autre message depuis. */
+	replyToHeader: string | null,
+	/**  Fichiers à joindre, choisis avec [`crate::attachments::pick_attachments`]. */
+	attachments: string[],
+};
 
 export type ForwardHeader = {
 	name: string,
@@ -242,6 +323,8 @@ export type ListRow_Deserialize = {
 	date: number,
 	unread: boolean,
 	fromMe: boolean,
+	/**  Le message, ou un message visible du fil, a des pièces jointes. */
+	hasAttachments: boolean,
 };
 
 export type ListRow_Serialize = {
@@ -261,6 +344,8 @@ export type ListRow_Serialize = {
 	date: number,
 	unread: boolean,
 	fromMe: boolean,
+	/**  Le message, ou un message visible du fil, a des pièces jointes. */
+	hasAttachments: boolean,
 };
 
 /**  Des fils ont changé dans le cache local. */
@@ -284,6 +369,8 @@ export type MessageContent_Deserialize = {
 	incomplete?: string | null,
 	quote?: QuoteContent_Deserialize | null,
 	signature?: Part_Deserialize | null,
+	/**  Hors images affichées dans le corps. */
+	attachments: Attachment_Deserialize[],
 };
 
 /**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
@@ -298,12 +385,16 @@ export type MessageContent_Serialize = {
 	incomplete: string | null,
 	quote: QuoteContent_Serialize | null,
 	signature: Part_Serialize | null,
+	/**  Hors images affichées dans le corps. */
+	attachments: Attachment_Serialize[],
 };
 
 export type MessageSummary = MessageSummary_Serialize | MessageSummary_Deserialize;
 
 export type MessageSummary_Deserialize = {
 	id: number,
+	/**  En-tête `Message-ID` (ou identifiant tiré de l'emplacement) : stable, contrairement à `id` que SQLite peut réattribuer. */
+	messageId: string,
 	from: Address_Deserialize,
 	to: Address_Deserialize[],
 	cc: Address_Deserialize[],
@@ -321,6 +412,8 @@ export type MessageSummary_Deserialize = {
 
 export type MessageSummary_Serialize = {
 	id: number,
+	/**  En-tête `Message-ID` (ou identifiant tiré de l'emplacement) : stable, contrairement à `id` que SQLite peut réattribuer. */
+	messageId: string,
 	from: Address_Serialize,
 	to: Address_Serialize[],
 	cc: Address_Serialize[],
@@ -365,6 +458,13 @@ export type Part_Deserialize = {
 export type Part_Serialize = {
 	text: string | null,
 	html: string | null,
+};
+
+/**  Fichier choisi pour être joint. */
+export type PickedFile = {
+	path: string,
+	name: string,
+	size: number,
 };
 
 export type Prefs = Prefs_Serialize | Prefs_Deserialize;
@@ -416,6 +516,25 @@ export type QuoteContent_Serialize = {
 
 /**  Nature d'une citation. */
 export type QuoteKind = "reply" | "forward";
+
+/**  Champs d'une réponse, à relire avant l'envoi. */
+export type ReplyDraft = ReplyDraft_Serialize | ReplyDraft_Deserialize;
+
+/**  Champs d'une réponse, à relire avant l'envoi. */
+export type ReplyDraft_Deserialize = {
+	accountId: number,
+	to: Address_Deserialize[],
+	cc: Address_Deserialize[],
+	subject: string,
+};
+
+/**  Champs d'une réponse, à relire avant l'envoi. */
+export type ReplyDraft_Serialize = {
+	accountId: number,
+	to: Address_Serialize[],
+	cc: Address_Serialize[],
+	subject: string,
+};
 
 /**  Chiffrement de la connexion. */
 export type Security = 

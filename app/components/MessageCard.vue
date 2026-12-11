@@ -202,5 +202,10 @@ const date = computed(() => formatMessageDate(props.message.date, now.value))
         </div>
       </div>
     </template>
+    <AttachmentList
+      v-if="content?.attachments.length"
+      :message-id="message.id"
+      :attachments="content.attachments"
+    />
   </article>
 </template>

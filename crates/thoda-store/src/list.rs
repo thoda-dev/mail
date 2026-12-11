@@ -71,6 +71,8 @@ pub struct ListRow {
     pub date: i64,
     pub unread: bool,
     pub from_me: bool,
+    /// Le message, ou un message visible du fil, a des pièces jointes.
+    pub has_attachments: bool,
 }
 
 /// Badges de dossier (tableau JSON) des messages `fm` qui vérifient `$scope` : la boîte de réception d'abord, puis l'ordre alphabétique.
@@ -108,7 +110,10 @@ impl Store {
     ) -> Result<Vec<ListRow>> {
         let sql = concat!(
             "SELECT t.id, t.account_id, a.label, a.color, t.participants_json, t.message_count, t.subject,
-                 t.snippet, t.last_date, t.unread_count, ",
+                 t.snippet, t.last_date, t.unread_count,
+                 EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.has_attachments = 1 AND ",
+            visible_message!(),
+            ") AS has_attachments, ",
             folders_of!("fm.thread_id = t.id"),
             " AS folders_json
              FROM threads t JOIN accounts a ON a.id = t.account_id
@@ -144,6 +149,7 @@ impl Store {
                     date: r.get("last_date"),
                     unread: r.get::<i64, _>("unread_count") > 0,
                     from_me: false,
+                    has_attachments: r.get("has_attachments"),
                 })
             })
             .collect()
@@ -152,7 +158,7 @@ impl Store {
     async fn list_lines(&self, q: &ListQuery, accounts: Option<String>, limit: u32) -> Result<Vec<ListRow>> {
         let sql = concat!(
             "SELECT m.id, m.thread_id, m.account_id, a.label, a.color, m.from_name, m.from_addr, m.is_from_me,
-                 m.subject, m.snippet, m.date, m.is_unread, ",
+                 m.subject, m.snippet, m.date, m.is_unread, m.has_attachments, ",
             folders_of!("fm.id = m.id"),
             " AS folders_json
              FROM messages m JOIN accounts a ON a.id = m.account_id
@@ -188,6 +194,7 @@ impl Store {
                     date: r.get("date"),
                     unread: r.get("is_unread"),
                     from_me,
+                    has_attachments: r.get("has_attachments"),
                 })
             })
             .collect()

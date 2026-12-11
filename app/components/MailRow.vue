@@ -72,6 +72,13 @@ function open(messageId: number | null = props.row.messageId) {
             class="text-muted"
           > — {{ row.snippet }}</span>
         </span>
+        <UIcon
+          v-if="row.hasAttachments"
+          name="i-lucide-paperclip"
+          class="size-3.5 shrink-0 text-muted"
+          title="Pièces jointes"
+          aria-label="Pièces jointes"
+        />
         <span class="flex shrink-0 gap-1">
           <span
             v-for="folder in row.folders"
@@ -99,6 +106,13 @@ function open(messageId: number | null = props.row.messageId) {
           :class="message.fromMe ? 'text-primary' : 'text-toned'"
         >{{ message.fromMe ? 'moi' : (message.from.name?.trim() || message.from.email) }}</span>
         <span class="min-w-0 flex-1 truncate">{{ message.snippet }}</span>
+        <UIcon
+          v-if="message.hasAttachments"
+          name="i-lucide-paperclip"
+          class="size-3 shrink-0"
+          title="Pièces jointes"
+          aria-label="Pièces jointes"
+        />
         <span class="shrink-0">{{ formatListDate(message.date, now) }}</span>
       </button>
     </div>

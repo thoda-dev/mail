@@ -38,3 +38,7 @@ tauri-plugin-updater = "2"
 log = "0.4"
 tauri-plugin-opener = "2"
 keyring = "4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+uuid = { version = "1", features = ["v4"] }
+tauri-plugin-dialog = "2"
+mime_guess = "2"

@@ -3,6 +3,26 @@ import type { ViewMode } from '~/bindings'
 
 const mail = useMailStore()
 const reader = useReaderStore()
+const composer = useComposerStore()
+/** Nouveau message plutôt que le fil : le fil ouvert, s'il y en a un, revient à sa fermeture. */
+const composing = computed(() => composer.composingNew && composer.fresh !== null)
+
+function close() {
+  if (composer.composingNew) composer.closeNew()
+  else void reader.close()
+}
+
+/** Réponse en cours dans le fil affiché, retrouvée par les messages du fil à chaque rechargement (fusion, nouveau message). */
+const replyKey = ref<string | null>(null)
+watch(() => reader.thread, (thread) => {
+  replyKey.value = thread ? composer.reply(thread) : null
+}, { immediate: true })
+const reply = computed(() => (replyKey.value ? composer.replies[replyKey.value] : undefined))
+
+function prepareReply() {
+  const last = reader.thread?.messages.at(-1)
+  return replyKey.value && last ? composer.prepareReply(replyKey.value, last) : Promise.resolve()
+}
 
 const root = ref<HTMLElement>()
 /** Largeur choisie, enregistrée ; celle affichée est bornée par la place disponible, qui change avec la fenêtre. */
@@ -112,7 +132,7 @@ function onScroll() {
     type="button"
     aria-label="Fermer la lecture"
     class="absolute inset-0 z-10 bg-black/15"
-    @click="reader.close()"
+    @click="close()"
   />
   <aside
     ref="root"
@@ -135,9 +155,12 @@ function onScroll() {
     <header class="flex items-start gap-3 border-b border-default bg-default px-5 pt-4 pb-3">
       <div class="min-w-0 flex-1">
         <h2 class="selectable mb-1.5 text-[17px] leading-snug font-semibold">
-          {{ reader.thread?.subject || '(sans objet)' }}
+          {{ composing ? 'Nouveau message' : reader.thread?.subject || '(sans objet)' }}
         </h2>
-        <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+        <div
+          v-if="!composing"
+          class="flex flex-wrap items-center gap-1.5 text-xs text-muted"
+        >
           <template v-if="account">
             <span
               class="size-2 rounded-[2px]"
@@ -168,11 +191,24 @@ function onScroll() {
         variant="outline"
         size="sm"
         aria-label="Fermer"
-        @click="reader.close()"
+        @click="close()"
       />
     </header>
 
-    <div class="flex items-center gap-2.5 border-b border-default bg-default px-5 py-2 text-xs text-muted">
+    <div
+      v-if="composing && composer.fresh"
+      class="min-h-0 flex-1 overflow-y-auto bg-default px-5 py-4"
+    >
+      <MessageComposer
+        mode="new"
+        @sent="composer.closeNew()"
+      />
+    </div>
+
+    <div
+      v-if="!composing"
+      class="flex items-center gap-2.5 border-b border-default bg-default px-5 py-2 text-xs text-muted"
+    >
       <span>Affichage</span>
       <SegmentedControl
         v-model="mode"
@@ -182,6 +218,7 @@ function onScroll() {
     </div>
 
     <div
+      v-if="!composing"
       ref="scroller"
       class="min-h-0 flex-1 overflow-y-auto px-5 py-4"
       @scroll.passive="onScroll"
@@ -205,6 +242,18 @@ function onScroll() {
           :focused="message.id === reader.focusId"
         />
       </div>
+    </div>
+
+    <div
+      v-if="!composing && reader.thread && reply && replyKey"
+      class="max-h-[60%] shrink-0 overflow-y-auto border-t border-default bg-default px-5 pt-3 pb-4"
+    >
+      <MessageComposer
+        :key="replyKey ?? ''"
+        mode="reply"
+        :draft-key="replyKey ?? undefined"
+        :prepare="prepareReply"
+      />
     </div>
   </aside>
 </template>

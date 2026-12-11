@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useMailStore } from '../app/stores/mail'
 import { useReaderStore } from '../app/stores/reader'
+import { useComposerStore } from '../app/stores/composer'
 
-type Thread = { id: number, accountId: number, subject: string, messages: { id: number, unread: boolean }[] }
+type Thread = { id: number, accountId: number, subject: string, messages: { id: number, messageId: string, unread: boolean }[] }
 
 const backend = vi.hoisted(() => ({
   threads: new Map<number, Thread>(),
@@ -66,7 +67,7 @@ vi.mock('~/bindings', () => {
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 function thread(id: number, unread: boolean[]): Thread {
-  return { id, accountId: 1, subject: `Fil ${id}`, messages: unread.map((u, i) => ({ id: id * 10 + i, unread: u })) }
+  return { id, accountId: 1, subject: `Fil ${id}`, messages: unread.map((u, i) => ({ id: id * 10 + i, messageId: `m${id * 10 + i}@exemple.fr`, unread: u })) }
 }
 
 describe('useReaderStore', () => {
@@ -185,6 +186,24 @@ describe('useReaderStore', () => {
     expect(reader.focusId).toBe(20)
     expect(mail.keepThread).toBe(1)
     expect(backend.marked).toEqual([1])
+  })
+
+  it('la réponse en cours suit le fil réuni à un autre', async () => {
+    useMailStore().accounts = [{ id: 1, kind: 'imap', email: 'moi@exemple.fr', viewMode: 'clean' }] as never
+    const reader = useReaderStore()
+    const composer = useComposerStore()
+    await reader.init()
+    await reader.open(2)
+    composer.replies[composer.reply(reader.thread!)!]!.body = 'Ma réponse en cours'
+
+    backend.threads.get(1)!.messages.push(...backend.threads.get(2)!.messages)
+    backend.threads.delete(2)
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [1] } })
+    await tick()
+    await tick()
+    await tick()
+    expect(reader.thread?.id).toBe(1)
+    expect(composer.replies[composer.reply(reader.thread!)!]?.body).toBe('Ma réponse en cours')
   })
 
   it('suit le fil fusionné même quand l’événement cite aussi le fil disparu', async () => {

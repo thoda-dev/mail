@@ -3,7 +3,7 @@
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
-use thoda_core::{AccountId, MessageId, ThreadId, ViewMode};
+use thoda_core::{AccountId, Attachment, MessageId, ThreadId, ViewMode};
 use thoda_store::{StoredBody, ThreadView};
 
 use crate::state::AppState;
@@ -24,6 +24,8 @@ pub struct MessageContent {
     pub incomplete: Option<String>,
     pub quote: Option<QuoteContent>,
     pub signature: Option<Part>,
+    /// Hors images affichées dans le corps.
+    pub attachments: Vec<Attachment>,
 }
 
 /// Nature d'une citation.
@@ -115,6 +117,7 @@ fn render(body: &StoredBody, mode: ViewMode, remote_images: bool) -> MessageCont
         incomplete: None,
         quote,
         signature,
+        attachments: vec![],
     }
 }
 
@@ -160,6 +163,7 @@ fn as_text(body: &StoredBody) -> MessageContent {
             text: Some(text),
             html: None,
         }),
+        attachments: vec![],
     }
 }
 
@@ -185,16 +189,19 @@ pub async fn message_content(
     remote_images: bool,
 ) -> CmdResult<MessageContent> {
     let mut body = state.store.message_body(id).await.map_err(|e| e.to_string())?;
+    let mut content = None;
     if !body.fetched {
         match fetch_body(&state, id, body.account_id).await {
             Ok(thread) => {
                 emit_changed(&app, body.account_id, thread);
                 body = state.store.message_body(id).await.map_err(|e| e.to_string())?;
             }
-            Err(e) => return or_cached(&body, e, mode, remote_images),
+            Err(e) => content = Some(or_cached(&body, e, mode, remote_images)?),
         }
     }
-    Ok(render(&body, mode, remote_images))
+    let mut content = content.unwrap_or_else(|| render(&body, mode, remote_images));
+    content.attachments = state.store.attachments(id).await.map_err(|e| e.to_string())?;
+    Ok(content)
 }
 
 /// Un corps déjà rangé mais à retélécharger (images intégrées d'avant leur prise en charge) reste lisible quand le téléchargement échoue, signalé incomplet.
@@ -232,7 +239,7 @@ async fn fetch_body(state: &AppState, id: MessageId, account: AccountId) -> CmdR
     let (text, html, attachments) = thoda_imap::body_of(&raw);
     state
         .store
-        .save_fetched_body(id, &source, text, html, attachments)
+        .save_fetched_body(id, &source, text, html, &attachments)
         .await
         .map_err(|e| e.to_string())
 }

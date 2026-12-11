@@ -255,6 +255,8 @@ const THREADS: &[Thread] = &[
 pub struct DemoProvider {
     account: &'static DemoAccount,
     now: i64,
+    /// Envois faits pendant la démonstration, livrés dans Envoyés à la passe suivante.
+    sent: std::sync::Mutex<Vec<IncomingMessage>>,
 }
 
 impl DemoProvider {
@@ -263,7 +265,11 @@ impl DemoProvider {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        Some(Self { account, now })
+        Some(Self {
+            account,
+            now,
+            sent: std::sync::Mutex::default(),
+        })
     }
 
     /// Retrouve le compte de démonstration à partir de son adresse.
@@ -306,6 +312,7 @@ impl DemoProvider {
                             format!("Re: {}", t.subject)
                         },
                         from,
+                        reply_to: vec![],
                         to,
                         cc: vec![],
                         date: self.now - m.minutes_ago * 60,
@@ -313,6 +320,7 @@ impl DemoProvider {
                         has_attachments: false,
                         text_plain: Some(m.body.to_owned()),
                         html: None,
+                        attachments: vec![],
                     });
                 }
                 refs.push(message_id);
@@ -363,9 +371,15 @@ impl MailProvider for DemoProvider {
         folder: &RemoteFolder,
         cursor: &SyncCursor,
     ) -> Result<FolderDelta, ProviderError> {
-        // Données figées : tout est livré à la première passe.
+        // Données figées : tout est livré à la première passe, puis seulement les envois.
         if cursor.token.is_some() {
+            let upserts = if folder.role == Some(FolderRole::Sent) {
+                std::mem::take(&mut *self.sent.lock().expect("verrou des envois"))
+            } else {
+                vec![]
+            };
             return Ok(FolderDelta {
+                upserts,
                 cursor: cursor.clone(),
                 ..Default::default()
             });
@@ -398,11 +412,138 @@ impl MailProvider for DemoProvider {
         Err(ProviderError::Unsupported)
     }
 
-    async fn send(&self, _: &OutgoingMessage) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+    async fn send(&self, message: &OutgoingMessage) -> Result<(), ProviderError> {
+        // Les envois de démonstration n'ont pas de source à relire : une pièce jointe ne pourrait plus s'ouvrir.
+        if !message.attachments.is_empty() {
+            return Err(ProviderError::Other(
+                "les comptes de démonstration n'envoient pas de pièces jointes".into(),
+            ));
+        }
+        let mut references = message.references.clone();
+        if let Some(parent) = &message.in_reply_to
+            && !references.contains(parent)
+        {
+            references.push(parent.clone());
+        }
+        self.sent
+            .lock()
+            .expect("verrou des envois")
+            .push(IncomingMessage {
+                remote_id: message.message_id.clone(),
+                message_id: message.message_id.clone(),
+                in_reply_to: message.in_reply_to.clone(),
+                references,
+                subject: message.subject.clone(),
+                from: message.from.clone(),
+                reply_to: vec![],
+                to: message.to.clone(),
+                cc: message.cc.clone(),
+                date: message.date,
+                is_unread: false,
+                has_attachments: false,
+                text_plain: Some(message.text.clone()),
+                html: Some(message.html.clone()),
+                attachments: vec![],
+            });
+        Ok(())
     }
 
     fn watch(&self) -> BoxStream<'static, WatchHint> {
         Box::pin(stream::pending())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_sent_in_the_demo_arrives_in_sent() {
+        futures::executor::block_on(async {
+            let provider = DemoProvider::new(ACCOUNTS[0].key).unwrap();
+            let sent = provider
+                .folders()
+                .into_iter()
+                .find(|f| f.role == Some(FolderRole::Sent))
+                .unwrap();
+            let synced = SyncCursor {
+                token: Some("done".into()),
+                ..Default::default()
+            };
+            provider
+                .send(&OutgoingMessage {
+                    message_id: "x@demo".into(),
+                    date: 1,
+                    from: provider.me(),
+                    to: vec![Address::new("Julien", "julien@exemple.fr")],
+                    cc: vec![],
+                    bcc: vec![],
+                    subject: "Re: Devis".into(),
+                    in_reply_to: Some("q@demo".into()),
+                    references: vec!["r@demo".into()],
+                    text: "Ok".into(),
+                    html: "<p>Ok</p>".into(),
+                    attachments: vec![],
+                })
+                .await
+                .unwrap();
+            let delta = provider.sync_folder(&sent, &synced).await.unwrap();
+            assert_eq!(delta.upserts.len(), 1);
+            assert_eq!(delta.upserts[0].references, vec!["r@demo", "q@demo"]);
+            assert!(
+                provider
+                    .sync_folder(&sent, &synced)
+                    .await
+                    .unwrap()
+                    .upserts
+                    .is_empty(),
+                "livré une fois"
+            );
+        });
+    }
+
+    #[test]
+    fn the_demo_refuses_attachments_it_could_not_open_again() {
+        futures::executor::block_on(async {
+            let provider = DemoProvider::new(ACCOUNTS[0].key).unwrap();
+            let sent = provider
+                .folders()
+                .into_iter()
+                .find(|f| f.role == Some(FolderRole::Sent))
+                .unwrap();
+            let result = provider
+                .send(&OutgoingMessage {
+                    message_id: "x@demo".into(),
+                    date: 1,
+                    from: provider.me(),
+                    to: vec![Address::new("Julien", "julien@exemple.fr")],
+                    cc: vec![],
+                    bcc: vec![],
+                    subject: "Devis".into(),
+                    in_reply_to: None,
+                    references: vec![],
+                    text: "Ci-joint".into(),
+                    html: "<p>Ci-joint</p>".into(),
+                    attachments: vec![OutgoingAttachment {
+                        filename: "devis.pdf".into(),
+                        mime: "application/pdf".into(),
+                        data: b"%PDF".to_vec(),
+                    }],
+                })
+                .await;
+            assert!(matches!(result, Err(ProviderError::Other(_))), "{result:?}");
+            let synced = SyncCursor {
+                token: Some("done".into()),
+                ..Default::default()
+            };
+            assert!(
+                provider
+                    .sync_folder(&sent, &synced)
+                    .await
+                    .unwrap()
+                    .upserts
+                    .is_empty()
+            );
+        });
     }
 }

@@ -1,0 +1,301 @@
+//! Envoi par SMTP : le message en MIME (`multipart/alternative`, texte et HTML), puis sa remise au serveur d'envoi.
+
+use std::time::{Duration, UNIX_EPOCH};
+
+use lettre::message::header::{ContentType, HeaderName, HeaderValue};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use thoda_core::{Address, OutgoingMessage, ProviderError};
+
+use crate::config::{Security, ServerConfig};
+
+const SMTP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Le message prêt à partir. Les destinataires en copie cachée sont dans l'enveloppe, pas dans les en-têtes.
+pub fn build(message: &OutgoingMessage) -> Result<Message, ProviderError> {
+    mime(message, false)
+}
+
+/// La copie rangée dans Envoyés : le même message, avec ses destinataires en copie cachée, que seul l'expéditeur voit.
+pub fn archive(message: &OutgoingMessage) -> Result<Vec<u8>, ProviderError> {
+    Ok(mime(message, true)?.formatted())
+}
+
+fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderError> {
+    let invalid = |e: &dyn std::fmt::Display| ProviderError::Other(format!("adresse invalide : {e}"));
+    let mailbox = |a: &Address| -> Result<Mailbox, ProviderError> {
+        let email = a
+            .email
+            .parse()
+            .map_err(|e| invalid(&format!("{} ({e})", a.email)))?;
+        Ok(Mailbox::new(
+            a.name.clone().filter(|n| !n.trim().is_empty()),
+            email,
+        ))
+    };
+    let mut builder = Message::builder()
+        .from(mailbox(&message.from)?)
+        .subject(&message.subject)
+        .date(UNIX_EPOCH + Duration::from_secs(message.date.max(0) as u64))
+        .message_id(Some(format!("<{}>", message.message_id)));
+    for a in &message.to {
+        builder = builder.to(mailbox(a)?);
+    }
+    for a in &message.cc {
+        builder = builder.cc(mailbox(a)?);
+    }
+    for a in &message.bcc {
+        builder = builder.bcc(mailbox(a)?);
+    }
+    if let Some(parent) = &message.in_reply_to {
+        builder = builder.in_reply_to(format!("<{parent}>"));
+    }
+    if !message.references.is_empty() {
+        let refs = message
+            .references
+            .iter()
+            .map(|r| format!("<{r}>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        builder = builder.references(refs);
+    }
+    builder = builder.raw_header(HeaderValue::new(
+        HeaderName::new_from_ascii_str("User-Agent"),
+        "Thoda Mail".into(),
+    ));
+    let body = MultiPart::alternative()
+        .singlepart(
+            SinglePart::builder()
+                .header(ContentType::TEXT_PLAIN)
+                .body(message.text.clone()),
+        )
+        .singlepart(
+            SinglePart::builder()
+                .header(ContentType::TEXT_HTML)
+                .body(message.html.clone()),
+        );
+    let body = if message.attachments.is_empty() {
+        body
+    } else {
+        let mut mixed = MultiPart::mixed().multipart(body);
+        for a in &message.attachments {
+            let mime = ContentType::parse(&a.mime).unwrap_or_else(|_| {
+                ContentType::parse("application/octet-stream").expect("type MIME valide")
+            });
+            mixed = mixed.singlepart(Attachment::new(a.filename.clone()).body(a.data.clone(), mime));
+        }
+        mixed
+    };
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
+    builder
+        .multipart(body)
+        .map_err(|e| ProviderError::Other(format!("message incomplet : {e}")))
+}
+
+/// Remet le message au serveur d'envoi.
+pub async fn send(server: &ServerConfig, password: &str, message: &Message) -> Result<(), ProviderError> {
+    let tls = || {
+        TlsParameters::new(server.host.clone())
+            .map_err(|e| ProviderError::Other(format!("configuration TLS : {e}")))
+    };
+    let builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server.host)
+        .port(server.port)
+        .timeout(Some(SMTP_TIMEOUT))
+        .credentials(Credentials::new(server.username.clone(), password.to_owned()));
+    let transport = match server.security {
+        Security::Tls => builder.tls(Tls::Wrapper(tls()?)),
+        Security::Starttls => builder.tls(Tls::Required(tls()?)),
+        Security::None => builder,
+    }
+    .build();
+    transport
+        .send(message.clone())
+        .await
+        .map(|_| ())
+        .map_err(|e| smtp_error(&server.host, &e))
+}
+
+fn smtp_error(host: &str, e: &lettre::transport::smtp::Error) -> ProviderError {
+    let code = e.status().map(|c| c.to_string());
+    if matches!(code.as_deref(), Some("535" | "534" | "530")) {
+        return ProviderError::Auth;
+    }
+    if e.is_permanent() {
+        return ProviderError::Other(format!("le serveur d'envoi a refusé le message ({e})"));
+    }
+    if e.is_timeout() {
+        return ProviderError::Network(format!("{host} ne répond plus"));
+    }
+    ProviderError::Network(format!("envoi impossible ({e})"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    pub(crate) fn outgoing() -> OutgoingMessage {
+        OutgoingMessage {
+            message_id: "abc@exemple.fr".into(),
+            date: 1_765_000_000,
+            from: Address::new("Thomas Dupré", "thomas@exemple.fr"),
+            to: vec![Address::new("Julien", "julien@exemple.fr")],
+            cc: vec![Address::new("", "marie@exemple.fr")],
+            bcc: vec![Address::new("", "cache@exemple.fr")],
+            subject: "Re: Mise en prod jeudi".into(),
+            in_reply_to: Some("b@exemple.fr".into()),
+            references: vec!["a@exemple.fr".into(), "b@exemple.fr".into()],
+            text: "**Oui**, à 10 h.\n".into(),
+            html: "<div dir=\"auto\"><p><strong>Oui</strong>, à 10 h.</p></div>".into(),
+            attachments: vec![],
+        }
+    }
+
+    fn formatted(message: &Message) -> String {
+        String::from_utf8(message.formatted()).unwrap()
+    }
+
+    #[test]
+    fn the_reply_carries_its_thread_headers() {
+        let raw = formatted(&build(&outgoing()).unwrap());
+        assert!(raw.contains("Message-ID: <abc@exemple.fr>"), "{raw}");
+        assert!(raw.contains("In-Reply-To: <b@exemple.fr>"), "{raw}");
+        assert!(raw.contains("References: <a@exemple.fr> <b@exemple.fr>"), "{raw}");
+        assert!(raw.contains("To: Julien <julien@exemple.fr>"), "{raw}");
+        assert!(raw.contains("Cc: marie@exemple.fr"), "{raw}");
+        assert!(raw.contains("multipart/alternative"), "{raw}");
+    }
+
+    #[test]
+    fn the_copy_kept_in_sent_remembers_blind_copies() {
+        let archived = String::from_utf8(archive(&outgoing()).unwrap()).unwrap();
+        assert!(archived.contains("Bcc: cache@exemple.fr"), "{archived}");
+        assert!(archived.contains("Message-ID: <abc@exemple.fr>"));
+    }
+
+    #[test]
+    fn blind_copies_stay_out_of_the_headers() {
+        let message = build(&outgoing()).unwrap();
+        assert!(!formatted(&message).contains("cache@exemple.fr"));
+        let recipients: Vec<String> = message.envelope().to().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            recipients,
+            ["julien@exemple.fr", "marie@exemple.fr", "cache@exemple.fr"]
+        );
+    }
+
+    #[test]
+    fn the_message_reads_back_as_sent() {
+        let raw = build(&outgoing()).unwrap().formatted();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.subject(), Some("Re: Mise en prod jeudi"));
+        assert_eq!(
+            parsed.from().unwrap().first().unwrap().name(),
+            Some("Thomas Dupré")
+        );
+        assert_eq!(parsed.body_text(0).unwrap().trim_end(), "**Oui**, à 10 h.");
+        assert!(parsed.body_html(0).unwrap().contains("<strong>Oui</strong>"));
+        assert_eq!(parsed.date().unwrap().to_timestamp(), 1_765_000_000);
+    }
+
+    #[test]
+    fn attachments_follow_the_text() {
+        let mut message = outgoing();
+        message.attachments = vec![thoda_core::OutgoingAttachment {
+            filename: "Devis été.pdf".into(),
+            mime: "application/pdf".into(),
+            data: b"%PDF-1.4\n".to_vec(),
+        }];
+        let raw = build(&message).unwrap().formatted();
+        assert!(String::from_utf8_lossy(&raw).contains("multipart/mixed"));
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.body_text(0).unwrap().trim_end(), "**Oui**, à 10 h.");
+        let part = parsed.attachments().next().unwrap();
+        assert_eq!(part.attachment_name(), Some("Devis été.pdf"));
+        assert!(part.is_content_type("application", "pdf"));
+        assert_eq!(part.decoded().as_ref(), b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn an_invalid_address_is_refused() {
+        let mut message = outgoing();
+        message.to = vec![Address::new("", "julien")];
+        assert!(matches!(build(&message), Err(ProviderError::Other(e)) if e.contains("julien")));
+    }
+
+    /// Serveur SMTP minimal : accepte tout et garde l'enveloppe et le message reçus.
+    pub(crate) async fn fake_smtp(auth_reply: &'static str) -> (ServerConfig, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"220 test\r\n").await.unwrap();
+            let mut in_data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen.lock().unwrap().push(line.clone());
+                let reply: &[u8] = if in_data {
+                    if line != "." {
+                        continue;
+                    }
+                    in_data = false;
+                    b"250 queued\r\n"
+                } else if line.starts_with("EHLO") {
+                    b"250-test\r\n250 AUTH PLAIN LOGIN\r\n"
+                } else if line.starts_with("AUTH") {
+                    auth_reply.as_bytes()
+                } else if line == "DATA" {
+                    in_data = true;
+                    b"354 go\r\n"
+                } else if line == "QUIT" {
+                    b"221 bye\r\n"
+                } else {
+                    b"250 ok\r\n"
+                };
+                write.write_all(reply).await.unwrap();
+            }
+        });
+        let server = ServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            security: Security::None,
+            username: "thomas".into(),
+        };
+        (server, log)
+    }
+
+    #[tokio::test]
+    async fn sends_to_every_recipient() {
+        let (server, log) = fake_smtp("235 ok\r\n").await;
+        send(&server, "secret", &build(&outgoing()).unwrap())
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert!(
+            log.iter().any(|l| l == "MAIL FROM:<thomas@exemple.fr>"),
+            "{log:?}"
+        );
+        for to in ["julien@exemple.fr", "marie@exemple.fr", "cache@exemple.fr"] {
+            assert!(log.iter().any(|l| *l == format!("RCPT TO:<{to}>")), "{log:?}");
+        }
+        assert!(log.iter().any(|l| l == "Message-ID: <abc@exemple.fr>"), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_password_is_an_auth_error() {
+        let (server, _) = fake_smtp("535 bad credentials\r\n").await;
+        let result = send(&server, "faux", &build(&outgoing()).unwrap()).await;
+        assert!(matches!(result, Err(ProviderError::Auth)), "{result:?}");
+    }
+}

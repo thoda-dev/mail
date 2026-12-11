@@ -7,11 +7,12 @@ mod folders;
 mod parse;
 mod plan;
 mod provider;
+mod smtp;
 mod utf7;
 
 pub use config::{ImapAccountConfig, Security, ServerConfig};
 pub use discover::{Discovery, Source, discover};
-pub use parse::body_of;
+pub use parse::{attachment_of, body_of, reply_to_of};
 pub use provider::{ImapProvider, check_login};
 
 #[cfg(test)]
