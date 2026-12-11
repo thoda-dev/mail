@@ -187,6 +187,27 @@ fn opens_in_browser(url: &tauri::Url) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// La fenêtre principale est créée dans `setup` : une configuration qui la crée aussi ferait planter l'appli au lancement.
+    #[test]
+    fn no_configuration_creates_the_main_window() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/");
+        for name in [
+            "tauri.conf.json",
+            "tauri.macos.conf.json",
+            "tauri.release.conf.json",
+        ] {
+            let Ok(text) = std::fs::read_to_string(format!("{dir}{name}")) else {
+                continue;
+            };
+            let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+            for window in config["app"]["windows"].as_array().into_iter().flatten() {
+                if window["label"] == "main" {
+                    assert_eq!(window["create"], false, "{name}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_web_and_mail_links_leave_for_the_browser() {
         for url in [

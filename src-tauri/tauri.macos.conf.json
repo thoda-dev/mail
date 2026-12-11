@@ -4,6 +4,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Thoda Mail",
         "width": 1280,
         "height": 820,
