@@ -49,7 +49,6 @@ vi.mock('~/bindings', () => {
       listAccounts: async () => [...backend.accounts],
       listGroups: async () => [],
       listAccountAddresses: async () => [],
-      listAccountAddresses: async () => [],
       unreadByAccount: async () => ({}),
       unreadCount: async () => 0,
       syncStates: async () => {
