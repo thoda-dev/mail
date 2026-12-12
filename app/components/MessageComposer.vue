@@ -25,13 +25,19 @@ const copies = computed(() => showCopies.value || draft.value.cc.length > 0 || d
 const error = ref<string | null>(null)
 
 const account = computed(() => mail.accounts.find(a => a.id === draft.value.accountId))
-const accountModel = computed({
-  get: () => draft.value.accountId ?? undefined,
-  set: (id: number | undefined) => {
-    draft.value.accountId = id ?? null
+/** « De » : le compte et l'adresse d'où le message part. */
+const senderModel = computed({
+  get: () => draft.value.accountId === null ? undefined : senderValue(draft.value.accountId, draft.value.from),
+  set: (value: string | undefined) => {
+    const chosen = value === undefined ? null : parseSenderValue(value)
+    draft.value.accountId = chosen?.accountId ?? null
+    draft.value.from = chosen?.from ?? null
   },
 })
-const accountItems = computed(() => mail.accounts.map(a => ({ label: `${a.label} — ${a.email}`, value: a.id })))
+const senderItems = computed(() => senderOptions(mail.accounts, mail.addresses))
+/** Une réponse part de son compte, mais peut choisir parmi ses adresses. */
+const replySenderItems = computed(() => senderOptions(account.value ? [account.value] : [], mail.addresses))
+const fromLabel = computed(() => draft.value.from ? `De ${draft.value.from}` : null)
 const invalid = computed(() => [...draft.value.to, ...draft.value.cc, ...draft.value.bcc].filter(a => !looksLikeAddress(a)))
 const hasRecipient = computed(() => draft.value.to.length + draft.value.cc.length + draft.value.bcc.length > 0)
 const attachedSize = computed(() => draft.value.attachments.reduce((sum, a) => sum + a.size, 0))
@@ -43,7 +49,7 @@ const hasContent = computed(() => draft.value.body.trim() !== '' || draft.value.
 const canSend = computed(() => draft.value.ready && draft.value.accountId !== null && hasRecipient.value && invalid.value.length === 0 && hasContent.value && !tooHeavy.value && !demoAttachments.value && !composer.sending)
 const summary = computed(() => {
   const names = (list: string[]) => list.map(a => a.replace(/^"?([^"<]+?)"?\s*<.*>$/, '$1')).join(', ')
-  const parts = [`À ${names(draft.value.to) || '—'}`]
+  const parts = [...(fromLabel.value ? [fromLabel.value] : []), `À ${names(draft.value.to) || '—'}`]
   if (draft.value.cc.length) parts.push(`Cc ${names(draft.value.cc)}`)
   if (draft.value.bcc.length) parts.push(`Cci ${names(draft.value.bcc)}`)
   return parts.join(' · ')
@@ -117,9 +123,9 @@ onMounted(() => {
         :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
       >
         <USelect
-          v-model="accountModel"
+          v-model="senderModel"
           :disabled="composer.sending"
-          :items="accountItems"
+          :items="senderItems"
           class="w-full"
         />
       </UFormField>
@@ -150,6 +156,19 @@ onMounted(() => {
     </div>
 
     <template v-if="editingRecipients && draft.ready">
+      <UFormField
+        v-if="mode === 'reply' && replySenderItems.length > 1"
+        label="De"
+        orientation="horizontal"
+        :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
+      >
+        <USelect
+          v-model="senderModel"
+          :disabled="composer.sending"
+          :items="replySenderItems"
+          class="w-full"
+        />
+      </UFormField>
       <UFormField
         label="À"
         orientation="horizontal"

@@ -18,6 +18,11 @@ export function looksLikeAddress(input: string): boolean {
   return /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;.]+$/.test(email.trim())
 }
 
+/** Adresse seule d'une saisie, en minuscules : « Julien <Julien@exemple.fr> » donne « julien@exemple.fr ». */
+export function emailOf(input: string): string {
+  return (input.match(/<([^<>]*)>\s*$/)?.[1] ?? input).trim().toLowerCase()
+}
+
 /** Positions des virgules et points-virgules qui séparent des adresses : hors guillemets et hors chevrons. */
 function separators(text: string): number[] {
   const out: number[] = []

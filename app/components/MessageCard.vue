@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { DropdownMenuItem } from '@nuxt/ui'
 import type { MessageSummary_Serialize, ViewMode } from '~/bindings'
 
 const props = defineProps<{ message: MessageSummary_Serialize, mode: ViewMode, focused: boolean }>()
@@ -31,14 +32,39 @@ const now = useNow()
 const date = computed(() => formatMessageDate(props.message.date, now.value))
 
 const filing = useFiling()
+const mail = useMailStore()
+const contacts = useContactsStore()
+const toast = useToast()
+
+async function saveContact(person: { name: string | null, email: string }) {
+  try {
+    await contacts.saveAddress(person.name, person.email)
+    toast.add({ title: `${person.name?.trim() || person.email} est dans tes contacts`, icon: 'i-lucide-contact' })
+  }
+  catch (e) {
+    toast.add({ title: 'Contact non enregistré', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+  }
+}
+
 const menu = computed(() => {
   const m = props.message
-  const items = []
+  const items: DropdownMenuItem[] = []
   if (m.archived) items.push({ label: 'Remettre dans la boîte de réception', icon: 'i-lucide-inbox', onSelect: () => filing.restoreMessage(m) })
   else if (m.inInbox) items.push({ label: 'Archiver ce message', icon: 'i-lucide-archive', onSelect: () => filing.archiveMessage(m) })
   if (!m.fromMe) {
     items.push({ label: 'Signaler comme spam', icon: 'i-lucide-shield-alert', onSelect: () => filing.spamMessage(m) })
     items.push({ label: `Bloquer ${m.from.email}`, icon: 'i-lucide-ban', onSelect: () => filing.blockSender(m.from.email) })
+  }
+  const people = peopleToSave(m, mail.myEmails, contacts.isSaved)
+  if (people.length) {
+    items.push({
+      label: 'Enregistrer dans les contacts',
+      icon: 'i-lucide-contact',
+      children: people.map(person => ({
+        label: person.name?.trim() ? `${person.name.trim()} · ${person.email}` : person.email,
+        onSelect: () => saveContact(person),
+      })),
+    })
   }
   return items
 })

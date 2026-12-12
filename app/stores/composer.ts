@@ -8,6 +8,8 @@ import { useMailStore } from './mail'
 /** Message en cours de rédaction. Les adresses sont telles que saisies, le corps en Markdown. */
 export type ComposeDraft = {
   accountId: number | null
+  /** Adresse d'envoi choisie parmi celles du compte ; `null` : sa principale. */
+  from: string | null
   to: string[]
   cc: string[]
   bcc: string[]
@@ -28,13 +30,14 @@ export type ComposeDraft = {
 export const MAX_ATTACHMENTS = 25 * 1024 * 1024
 
 export function emptyDraft(accountId: number | null): ComposeDraft {
-  return { accountId, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], thread: [] }
+  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], thread: [] }
 }
 
 /** Ce que le backend reçoit d'un brouillon, copié : il ne bouge plus pendant l'envoi. */
 function toSend(draft: ComposeDraft, accountId: number) {
   return {
     accountId,
+    from: draft.from,
     to: [...draft.to],
     cc: [...draft.cc],
     bcc: [...draft.bcc],
@@ -143,6 +146,7 @@ export const useComposerStore = defineStore('composer', () => {
     if (still?.id !== message.id) return
     Object.assign(current, {
       accountId: prepared.accountId,
+      from: prepared.from,
       to: prepared.to.map(formatAddress),
       cc: prepared.cc.map(formatAddress),
       subject: prepared.subject,
@@ -192,6 +196,14 @@ export const useComposerStore = defineStore('composer', () => {
     if (fresh.value && gone(fresh.value.accountId)) discardNew()
     identities = current
   }, { immediate: true })
+
+  // Une adresse d'envoi retirée du compte n'est plus acceptée à l'envoi : ses brouillons repartent de la principale.
+  watch(() => mail.addresses, (addresses) => {
+    const known = new Set(addresses.map(a => `${a.accountId}|${a.email.toLowerCase()}`))
+    for (const draft of [fresh.value, ...Object.values(replies.value)]) {
+      if (draft?.from && !known.has(`${draft.accountId}|${draft.from.toLowerCase()}`)) draft.from = null
+    }
+  })
 
   return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, reply, prepareReply, attach, send }
 })

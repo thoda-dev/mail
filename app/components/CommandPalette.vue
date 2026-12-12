@@ -3,7 +3,7 @@ import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
-const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [], blocked: [], groups: [], shortcuts: [] }>()
+const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [], blocked: [], groups: [], shortcuts: [], contacts: [], sendingAddresses: [] }>()
 
 const mail = useMailStore()
 const composer = useComposerStore()
@@ -80,6 +80,8 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
     items: [
       ...(mail.hasAccounts ? [{ label: 'Synchroniser maintenant', icon: 'i-lucide-refresh-cw', onSelect: run(() => mail.syncNow()) }] : []),
       { label: 'Ajouter un compte', icon: 'i-lucide-user-plus', onSelect: run(() => emit('addAccount')) },
+      { label: 'Contacts', icon: 'i-lucide-contact', onSelect: run(() => emit('contacts')) },
+      ...(mail.hasAccounts ? [{ label: 'Adresses d’envoi des comptes', icon: 'i-lucide-at-sign', onSelect: run(() => emit('sendingAddresses')) }] : []),
       ...(mail.hasAccounts ? [{ label: 'Groupes de comptes', icon: 'i-lucide-folders', onSelect: run(() => emit('groups')) }] : []),
       ...(mail.hasAccounts ? [{ label: 'Signatures des comptes', icon: 'i-lucide-signature', onSelect: run(() => emit('signatures')) }] : []),
       ...(mail.hasAccounts ? [{ label: 'Expéditeurs bloqués', icon: 'i-lucide-ban', onSelect: run(() => emit('blocked')) }] : []),

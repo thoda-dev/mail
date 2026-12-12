@@ -30,6 +30,7 @@ vi.mock('~/bindings', () => {
       setPrefs: async () => null,
       listAccounts: async () => [{ id: 1, viewMode: 'clean' }],
       listGroups: async () => [],
+      listAccountAddresses: async () => [],
       unreadByAccount: async () => ({}),
       unreadCount: async () => 0,
       syncStates: async () => ({}),

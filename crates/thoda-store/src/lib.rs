@@ -1,6 +1,8 @@
 //! Cache local de Thoda Mail : SQLite (WAL) + FTS5, seule source de vérité de l'interface. La synchro y écrit, le front le relit après chaque événement.
 
 mod accounts;
+mod addresses;
+mod contacts;
 mod ingest;
 mod list;
 mod moves;
@@ -20,6 +22,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use thoda_core::AccountId;
 
+pub use addresses::AccountAddress;
+pub use contacts::{Contact, ContactId, RecipientSuggestion};
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
 pub use moves::{MAX_MOVE_BATCH, MoveBatch};
 pub use read::{MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadView};
@@ -38,6 +42,9 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("introuvable : {0}")]
     NotFound(&'static str),
+    /// Refus à montrer tel quel.
+    #[error("{0}")]
+    Refused(String),
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
