@@ -2,6 +2,22 @@
 
 Notable changes per release. Versions follow [semver](https://semver.org); a version with a suffix (`0.2.0-beta.1`) is a beta and only reaches the beta update channel. See [scripts/release.mjs](scripts/release.mjs) for how a release is cut.
 
+## v0.2.0
+
+[compare changes](https://github.com/thoda-dev/mail/compare/v0.1.0...v0.2.0)
+
+### 🚀 Enhancements
+
+- **navigation:** Add palette search, account groups and keyboard shortcuts ([#17](https://github.com/thoda-dev/mail/pull/17))
+
+### 🤖 CI
+
+- **release:** Require Apple signing and publish once builds pass ([#15](https://github.com/thoda-dev/mail/pull/15))
+
+### ❤️ Contributors
+
+- Thomas ([@thoda-dev](https://github.com/thoda-dev))
+
 ## v0.1.0
 
 
