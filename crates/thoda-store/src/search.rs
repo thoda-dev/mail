@@ -104,7 +104,7 @@ fn unquote(value: &str) -> String {
 }
 
 /// Minuscules et sans accents, pour comparer des noms quelle que soit leur casse (SQLite ne met en minuscules que l'ASCII).
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .flat_map(|c| {

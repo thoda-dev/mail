@@ -406,7 +406,14 @@ async fn ingest_one(
 
     let thread = find_or_create_thread(tx, account, msg, &message_id, &refs, &subject_norm).await?;
 
-    let is_from_me = msg.from.email.eq_ignore_ascii_case(&account.email);
+    let is_from_me = msg.from.email.eq_ignore_ascii_case(&account.email)
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM account_addresses WHERE account_id = ?1 AND email = lower(?2))",
+        )
+        .bind(account.id)
+        .bind(msg.from.email.trim())
+        .fetch_one(&mut **tx)
+        .await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO messages (account_id, thread_id, message_id_hdr, in_reply_to, subject, subject_norm,
              from_name, from_addr, to_json, cc_json, date, is_unread, is_from_me, has_attachments, reply_to_json)

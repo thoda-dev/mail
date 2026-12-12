@@ -81,7 +81,10 @@ pub async fn block_sender(state: State<'_, AppState>, address: String) -> CmdRes
         return Err("Adresse invalide.".into());
     }
     let accounts = state.store.accounts().await.map_err(|e| e.to_string())?;
-    if accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&address)) {
+    let aliases = state.store.account_addresses().await.map_err(|e| e.to_string())?;
+    if accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&address))
+        || aliases.iter().any(|a| a.email == address)
+    {
         return Err("C'est l'adresse d'un de tes comptes.".into());
     }
     state

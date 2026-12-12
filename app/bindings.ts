@@ -16,6 +16,21 @@ export const commands = {
 	/** Supprime un groupe ; ses comptes restent, sans groupe. */
 	deleteGroup: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_group", { id }, options),
 	setAccountGroup: (account: number, group: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_account_group", { account, group }, options),
+	listAccountAddresses: (options?: InvokeOptions) => __TAURI_INVOKE<AccountAddress_Serialize[]>("list_account_addresses", undefined, options),
+	/** Ajoute une adresse d'envoi à un compte : ce qui en est parti devient à moi. */
+	addAccountAddress: (account: number, email: string, name: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_account_address", { account, email, name }, options),
+	renameAccountAddress: (id: number, name: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("rename_account_address", { id, name }, options),
+	removeAccountAddress: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_account_address", { id }, options),
+	/** Adresses d'où ce compte a envoyé du courrier (dossier Envoyés) sans qu'elles soient encore les siennes. */
+	sendingAddressSuggestions: (account: number, options?: InvokeOptions) => __TAURI_INVOKE<Address_Serialize[]>("sending_address_suggestions", { account }, options),
+	listContacts: (options?: InvokeOptions) => __TAURI_INVOKE<Contact[]>("list_contacts", undefined, options),
+	/** Crée (`id` vide) ou met à jour un contact. */
+	saveContact: (id: number | null, name: string, emails: string[], options?: InvokeOptions) => __TAURI_INVOKE<number>("save_contact", { id, name, emails }, options),
+	deleteContact: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_contact", { id }, options),
+	/** Enregistre une personne vue dans un message (expéditeur ou destinataire). */
+	saveContactAddress: (name: string | null, email: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("save_contact_address", { name, email }, options),
+	/** Destinataires proposés pendant la saisie, sans ceux déjà choisis (`chosen`, adresses nues). */
+	suggestRecipients: (query: string, chosen: string[], options?: InvokeOptions) => __TAURI_INVOKE<RecipientSuggestion_Serialize[]>("suggest_recipients", { query, chosen }, options),
 	/** Nombre de fils non lus dans les comptes donnés (None : tous). */
 	unreadCount: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("unread_count", { accounts }, options),
 	/** Fils non lus de chaque compte, pour le filtre des comptes. */
@@ -124,6 +139,26 @@ export const tauriEvents = {
 /* Types */
 export type Account = Account_Serialize | Account_Deserialize;
 
+export type AccountAddress = AccountAddress_Serialize | AccountAddress_Deserialize;
+
+export type AccountAddress_Deserialize = {
+	id: number,
+	accountId: number,
+	/**  En minuscules. */
+	email: string,
+	/**  Nom affiché pour cette adresse ; celui du compte à défaut. */
+	displayName?: string | null,
+};
+
+export type AccountAddress_Serialize = {
+	id: number,
+	accountId: number,
+	/**  En minuscules. */
+	email: string,
+	/**  Nom affiché pour cette adresse ; celui du compte à défaut. */
+	displayName: string | null,
+};
+
 export type AccountGroup = AccountGroup_Serialize | AccountGroup_Deserialize;
 
 export type AccountGroup_Deserialize = {
@@ -215,6 +250,13 @@ export type Attachment_Serialize = {
 	inline: boolean,
 };
 
+export type Contact = {
+	id: number,
+	name: string,
+	/**  En minuscules, dans l'ordre choisi. */
+	emails: string[],
+};
+
 /**  Où ranger des messages. */
 export type Destination = "archive" | "inbox" | "junk";
 
@@ -253,6 +295,8 @@ export type Draft_Deserialize = {
 	replyToHeader?: string | null,
 	/**  Fichiers à joindre, choisis avec [`crate::attachments::pick_attachments`]. */
 	attachments: string[],
+	/**  Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale. */
+	from?: string | null,
 };
 
 /**  Message à envoyer. Les adresses sont telles que saisies : « Julien <julien@exemple.fr> » ou « julien@exemple.fr ». */
@@ -270,6 +314,8 @@ export type Draft_Serialize = {
 	replyToHeader: string | null,
 	/**  Fichiers à joindre, choisis avec [`crate::attachments::pick_attachments`]. */
 	attachments: string[],
+	/**  Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale. */
+	from: string | null,
 };
 
 export type ForwardHeader = {
@@ -545,12 +591,33 @@ export type QuoteContent_Serialize = {
 /**  Nature d'une citation. */
 export type QuoteKind = "reply" | "forward";
 
+/**  Destinataire proposé pendant la saisie : un contact enregistré, ou quelqu'un à qui j'ai déjà écrit. */
+export type RecipientSuggestion = RecipientSuggestion_Serialize | RecipientSuggestion_Deserialize;
+
+/**  Destinataire proposé pendant la saisie : un contact enregistré, ou quelqu'un à qui j'ai déjà écrit. */
+export type RecipientSuggestion_Deserialize = {
+	name?: string | null,
+	email: string,
+	/**  Dans le carnet d'adresses. */
+	saved: boolean,
+};
+
+/**  Destinataire proposé pendant la saisie : un contact enregistré, ou quelqu'un à qui j'ai déjà écrit. */
+export type RecipientSuggestion_Serialize = {
+	name: string | null,
+	email: string,
+	/**  Dans le carnet d'adresses. */
+	saved: boolean,
+};
+
 /**  Champs d'une réponse, à relire avant l'envoi. */
 export type ReplyDraft = ReplyDraft_Serialize | ReplyDraft_Deserialize;
 
 /**  Champs d'une réponse, à relire avant l'envoi. */
 export type ReplyDraft_Deserialize = {
 	accountId: number,
+	/**  Adresse d'envoi du compte à laquelle le message a été écrit : la réponse en part. `None` : l'adresse principale. */
+	from?: string | null,
 	to: Address_Deserialize[],
 	cc: Address_Deserialize[],
 	subject: string,
@@ -559,6 +626,8 @@ export type ReplyDraft_Deserialize = {
 /**  Champs d'une réponse, à relire avant l'envoi. */
 export type ReplyDraft_Serialize = {
 	accountId: number,
+	/**  Adresse d'envoi du compte à laquelle le message a été écrit : la réponse en part. `None` : l'adresse principale. */
+	from: string | null,
 	to: Address_Serialize[],
 	cc: Address_Serialize[],
 	subject: string,

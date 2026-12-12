@@ -8,6 +8,8 @@ const signaturesOpen = ref(false)
 const blockedOpen = ref(false)
 const groupsOpen = ref(false)
 const shortcutsOpen = ref(false)
+const contactsOpen = ref(false)
+const sendingAddressesOpen = ref(false)
 const paletteOpen = ref(false)
 const aboutOpen = ref(false)
 const addAccountOpen = ref(false)
@@ -24,7 +26,7 @@ useUpdates()
 
 const overlays = useOverlay().overlays
 /** Une fenêtre ouverte (confirmations comprises) garde ses touches : Échap la ferme sans fermer la lecture. */
-const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || overlays.some(o => o.isOpen))
+const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || contactsOpen.value || sendingAddressesOpen.value || overlays.some(o => o.isOpen))
 
 const filing = useFiling()
 
@@ -76,6 +78,8 @@ onMounted(async () => {
   if (!inTauri) return
   await mail.init()
   await reader.init()
+  // Pour proposer d'enregistrer les inconnus d'un message ; sans le carnet, rien n'est perdu.
+  void useContactsStore().load().catch(() => {})
 })
 onBeforeUnmount(() => {
   reader.dispose()
@@ -114,11 +118,15 @@ onBeforeUnmount(() => {
       @blocked="blockedOpen = true"
       @groups="groupsOpen = true"
       @shortcuts="shortcutsOpen = true"
+      @contacts="contactsOpen = true"
+      @sending-addresses="sendingAddressesOpen = true"
     />
     <SignatureDialog v-model:open="signaturesOpen" />
     <BlockedSendersDialog v-model:open="blockedOpen" />
     <GroupsDialog v-model:open="groupsOpen" />
     <ShortcutsDialog v-model:open="shortcutsOpen" />
+    <ContactsDialog v-model:open="contactsOpen" />
+    <SendingAddressesDialog v-model:open="sendingAddressesOpen" />
     <AboutDialog v-model:open="aboutOpen" />
     <AddAccountDialog v-model:open="addAccountOpen" />
     <RemoveAccountDialog

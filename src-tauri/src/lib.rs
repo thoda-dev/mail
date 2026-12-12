@@ -6,6 +6,7 @@ mod credentials;
 mod events;
 mod filing;
 mod groups;
+mod people;
 mod prefs;
 mod reading;
 mod state;
@@ -31,6 +32,16 @@ fn specta_builder() -> Builder<tauri::Wry> {
             groups::reorder_groups,
             groups::delete_group,
             groups::set_account_group,
+            people::list_account_addresses,
+            people::add_account_address,
+            people::rename_account_address,
+            people::remove_account_address,
+            people::sending_address_suggestions,
+            people::list_contacts,
+            people::save_contact,
+            people::delete_contact,
+            people::save_contact_address,
+            people::suggest_recipients,
             commands::unread_count,
             commands::unread_by_account,
             commands::list_accounts,

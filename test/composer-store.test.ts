@@ -22,6 +22,7 @@ vi.mock('~/bindings', () => ({
       await new Promise(resolve => setTimeout(resolve, 0))
       return {
         accountId: 2,
+        from: 'hello@alex.example',
         to: [{ name: 'Julien', email: 'julien@exemple.fr' }],
         cc: [{ name: 'Martin, Marie', email: 'marie@exemple.fr' }],
         subject: `Re: message ${message}`,
@@ -91,6 +92,7 @@ describe('useComposerStore', () => {
     await composer.prepareReply(key, message(7))
     expect(composer.replies[key]).toMatchObject({
       accountId: 2,
+      from: 'hello@alex.example',
       to: ['Julien <julien@exemple.fr>'],
       cc: ['"Martin, Marie" <marie@exemple.fr>'],
       subject: 'Re: message 7',
@@ -106,6 +108,29 @@ describe('useComposerStore', () => {
     expect(backend.replyDrafts).toBe(1)
   })
 
+  it('le message part de l\'adresse choisie : la principale par défaut', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    expect(composer.fresh!.from).toBeNull()
+    Object.assign(composer.fresh!, { to: ['julien@exemple.fr'], body: 'Bonjour', from: 'hello@alex.example' })
+    await composer.send(composer.fresh!)
+    expect(backend.sent).toMatchObject([{ accountId: 2, from: 'hello@alex.example' }])
+  })
+
+  it('une adresse d\'envoi retirée du compte laisse ses brouillons repartir de la principale', async () => {
+    const composer = useComposerStore()
+    const mail = useMailStore()
+    mail.addresses = [{ id: 7, accountId: 2, email: 'hello@alex.example', displayName: null }, { id: 8, accountId: 2, email: 'contact@alex.example', displayName: null }]
+    const key = composer.reply(thread(2, 6, 7))!
+    await composer.prepareReply(key, message(7))
+    composer.openNew()
+    composer.fresh!.from = 'contact@alex.example'
+    mail.addresses = [{ id: 8, accountId: 2, email: 'contact@alex.example', displayName: null }]
+    await nextTick()
+    expect(composer.replies[key]!.from).toBeNull()
+    expect(composer.fresh!.from).toBe('contact@alex.example')
+  })
+
   it('une réponse envoyée laisse place à une nouvelle, vide', async () => {
     const composer = useComposerStore()
     const key = composer.reply(thread(2, 6, 7))!
@@ -114,6 +139,7 @@ describe('useComposerStore', () => {
     await composer.send(composer.replies[key]!)
     expect(backend.sent).toEqual([{
       accountId: 2,
+      from: 'hello@alex.example',
       to: ['Julien <julien@exemple.fr>'],
       cc: ['"Martin, Marie" <marie@exemple.fr>'],
       bcc: [],

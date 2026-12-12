@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { commands, events } from '~/bindings'
-import type { AccountGroup_Serialize, Account_Serialize, ListFilter, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
+import type { AccountAddress_Serialize, AccountGroup_Serialize, Account_Serialize, ListFilter, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
 
 /** État de l'écran principal. Le cache SQLite côté Rust fait foi : la liste est relue à chaque `mailChanged`, jamais par polling. */
 export const useMailStore = defineStore('mail', () => {
@@ -19,6 +19,8 @@ export const useMailStore = defineStore('mail', () => {
   })
   const accounts = ref<Account_Serialize[]>([])
   const groups = ref<AccountGroup_Serialize[]>([])
+  /** Adresses d'envoi des comptes, en plus de leur principale. */
+  const addresses = ref<AccountAddress_Serialize[]>([])
   const unreadByAccount = ref<Record<number, number>>({})
   const rows = ref<ListRow_Serialize[]>([])
   const unreadCount = ref(0)
@@ -31,6 +33,8 @@ export const useMailStore = defineStore('mail', () => {
   const lastSynced = ref<Record<number, number>>({})
 
   const hasAccounts = computed(() => accounts.value.length > 0)
+  /** Toutes mes adresses, principales et d'envoi, en minuscules. */
+  const myEmails = computed(() => new Set([...accounts.value.map(a => a.email), ...addresses.value.map(a => a.email)].map(e => e.toLowerCase())))
   const hasDemo = computed(() => accounts.value.some(a => a.kind === 'demo'))
   const selectedAccounts = computed(() => {
     const ids = prefs.value.accounts
@@ -70,9 +74,10 @@ export const useMailStore = defineStore('mail', () => {
   const refreshSoon = useDebounceFn(refresh, 80)
 
   async function refreshAccounts() {
-    const [list, groupList] = await Promise.all([commands.listAccounts(), commands.listGroups()])
+    const [list, groupList, addressList] = await Promise.all([commands.listAccounts(), commands.listGroups(), commands.listAccountAddresses()])
     accounts.value = list
     groups.value = groupList
+    addresses.value = addressList
   }
 
   // Sauvegardes en série : en parallèle, une ancienne pourrait finir après la nouvelle et l'écraser.
@@ -229,8 +234,8 @@ export const useMailStore = defineStore('mail', () => {
   }
 
   return {
-    ready, error, prefs, accounts, groups, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
-    hasAccounts, hasDemo, selectedAccounts,
+    ready, error, prefs, accounts, groups, addresses, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
+    hasAccounts, hasDemo, selectedAccounts, myEmails,
     init, dispose, refresh, setFilter, setAccounts, setMode, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
   }
 })

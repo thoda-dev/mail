@@ -2391,7 +2391,7 @@ async fn a_message_copied_out_of_all_mail_keeps_its_identity() {
 /// Une migration déjà appliquée à une base ne change plus : sqlx compare son empreinte à chaque ouverture, et une base qui l'a appliquée avant la modification refuserait de s'ouvrir. Toute évolution passe par une nouvelle migration ; ajouter ici celles qui ont été appliquées quelque part.
 #[test]
 fn applied_migrations_never_change() {
-    const APPLIED: [(i64, &str); 9] = [
+    const APPLIED: [(i64, &str); 11] = [
         (1, "5210cb5ccf676a6dcbd6d1e55761839b"),
         (2, "30e0d1abd2672c61cdc30d8007f8d1ce"),
         (3, "67fec694fdd66426ec56b99a566d76e4"),
@@ -2401,6 +2401,8 @@ fn applied_migrations_never_change() {
         (7, "abf65332e51fe6344e619e05640c8f03"),
         (8, "a5f6d8642e71d444eb7d561857250bea"),
         (9, "6bb3b1c4c39b0acdc31b24a3f9b45b13"),
+        (10, "71574b0c8dc7d22fe5fa09cc7f15909d"),
+        (11, "4e129685b15f32cdc9edad1138b0555c"),
     ];
     for (version, prefix) in APPLIED {
         let migration = crate::MIGRATOR
@@ -2706,4 +2708,299 @@ async fn groups_created_together_get_distinct_hotkeys() {
     let mut taken = vec![keys[&a], keys[&b]];
     taken.sort();
     assert_eq!(taken, [Some(2), Some(3)]);
+}
+
+fn sent_by(id: &str, subject: &str, from: &str, to: &[(&str, &str)], date: i64) -> IncomingMessage {
+    let mut m = msg(id, subject, &[], date);
+    m.from = Address::new("Alex", from);
+    m.to = to
+        .iter()
+        .map(|(name, email)| Address::new(*name, *email))
+        .collect();
+    m
+}
+
+async fn sent_subjects(store: &Store) -> Vec<String> {
+    let query = ListQuery {
+        filter: ListFilter::Sent,
+        mode: ListMode::Lines,
+        ..Default::default()
+    };
+    store
+        .list_rows(&query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.subject)
+        .collect()
+}
+
+/// Ce qui part d'une adresse d'envoi est à moi : les messages déjà en cache comme ceux qui arrivent ensuite. La retirer les rend à leur expéditeur.
+#[tokio::test]
+async fn sending_addresses_make_their_mail_mine() {
+    let (store, account) = setup().await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    store
+        .ingest(
+            &account,
+            sent,
+            &[sent_by(
+                "a",
+                "Depuis l'alias",
+                "Hello@Alex.example",
+                &[("Julien", "julien@exemple.fr")],
+                100,
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(sent_subjects(&store).await.is_empty());
+
+    let (id, touched) = store
+        .add_account_address(account.id, " Hello@Alex.example ", Some("Alex Studio"))
+        .await
+        .unwrap();
+    assert_eq!(touched.len(), 1);
+    assert_eq!(sent_subjects(&store).await, ["Depuis l'alias"]);
+    assert_eq!(
+        store.account_addresses().await.unwrap(),
+        [crate::AccountAddress {
+            id,
+            account_id: account.id,
+            email: "hello@alex.example".into(),
+            display_name: Some("Alex Studio".into())
+        }]
+    );
+
+    store
+        .ingest(
+            &account,
+            sent,
+            &[sent_by("b", "Encore l'alias", "hello@alex.example", &[], 200)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent_subjects(&store).await, ["Encore l'alias", "Depuis l'alias"]);
+
+    let (owner, touched) = store.remove_account_address(id).await.unwrap();
+    assert_eq!((owner, touched.len()), (account.id, 2));
+    assert!(sent_subjects(&store).await.is_empty());
+}
+
+/// Une adresse qui a servi à envoyer depuis ce compte, ailleurs que dans l'appli, est proposée.
+#[tokio::test]
+async fn sending_addresses_are_suggested_from_the_sent_folder() {
+    let (store, account) = setup().await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(
+            &account,
+            sent,
+            &[
+                sent_by("a", "Alias", "hello@alex.example", &[], 100),
+                sent_by("b", "Principale", ME, &[], 200),
+                sent_by("c", "Alias encore", "Hello@alex.example", &[], 300),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, inbox, &[msg("r", "Reçu", &[], 400)])
+        .await
+        .unwrap();
+
+    let emails = |list: Vec<Address>| -> Vec<String> { list.into_iter().map(|a| a.email).collect() };
+    assert_eq!(
+        emails(store.sending_address_suggestions(account.id).await.unwrap()),
+        ["hello@alex.example"]
+    );
+    store
+        .add_account_address(account.id, "hello@alex.example", None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .sending_address_suggestions(account.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Une adresse n'appartient qu'à un contact ; le modifier remplace ses adresses ; le supprimer les libère.
+#[tokio::test]
+async fn contacts_keep_their_addresses_to_themselves() {
+    let (store, _) = setup().await;
+    let julien = store
+        .save_contact(
+            None,
+            "Julien Martin",
+            &["Julien@Exemple.fr".into(), "jm@perso.example".into()],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .save_contact(None, "Autre", &["julien@exemple.fr".into()])
+            .await
+            .is_err()
+    );
+
+    store
+        .save_contact(Some(julien), "Julien M.", &["julien@nouveau.example".into()])
+        .await
+        .unwrap();
+    let claire = store
+        .save_contact(None, "claire", &["julien@exemple.fr".into()])
+        .await
+        .unwrap();
+    let list = store.contacts().await.unwrap();
+    assert_eq!(
+        list.iter()
+            .map(|c| (c.name.as_str(), c.emails.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("claire", vec!["julien@exemple.fr".to_owned()]),
+            ("Julien M.", vec!["julien@nouveau.example".to_owned()])
+        ],
+        "par nom, sans tenir compte de la casse"
+    );
+
+    store.delete_contact(claire).await.unwrap();
+    assert_eq!(store.contacts().await.unwrap().len(), 1);
+}
+
+/// Enregistrer quelqu'un depuis un message réutilise son contact s'il en a un, sinon le crée sous le nom du message.
+#[tokio::test]
+async fn a_sender_is_saved_once() {
+    let (store, _) = setup().await;
+    let first = store
+        .save_contact_address(Some("Julien Martin"), "Julien@exemple.fr")
+        .await
+        .unwrap();
+    let again = store
+        .save_contact_address(Some("J. Martin"), "julien@exemple.fr")
+        .await
+        .unwrap();
+    assert_eq!(first, again);
+    store
+        .save_contact_address(None, "support@service.example")
+        .await
+        .unwrap();
+    let names: Vec<String> = store
+        .contacts()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["Julien Martin", "support"]);
+}
+
+/// Les suggestions viennent du carnet et des gens à qui j'ai écrit, jamais de ceux qui m'ont seulement écrit ; mes adresses et les bloqués n'en sont pas.
+#[tokio::test]
+async fn recipients_are_suggested_from_contacts_and_sent_mail() {
+    let (store, account) = setup().await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(
+            &account,
+            sent,
+            &[
+                sent_by(
+                    "a",
+                    "Un",
+                    ME,
+                    &[("Élodie Durand", "elodie@exemple.fr"), ("Moi", ME)],
+                    100,
+                ),
+                sent_by(
+                    "b",
+                    "Deux",
+                    ME,
+                    &[("Élodie", "elodie@exemple.fr"), ("Eric", "eric@exemple.fr")],
+                    200,
+                ),
+                sent_by(
+                    "c",
+                    "Trois",
+                    ME,
+                    &[("Elsa", "elsa@exemple.fr"), ("Pub", "promo@pub.example")],
+                    300,
+                ),
+                sent_by("d", "Quatre", ME, &[("Elodie", "Elodie@exemple.fr")], 400),
+            ],
+        )
+        .await
+        .unwrap();
+    let mut stranger = msg("s", "Bonjour", &[], 500);
+    stranger.from = Address::new("Eloïse", "eloise@inconnu.example");
+    store.ingest(&account, inbox, &[stranger]).await.unwrap();
+    store
+        .add_account_address(account.id, "elle@alex.example", None)
+        .await
+        .unwrap();
+    store.block_sender("promo@pub.example").await.unwrap();
+    store
+        .save_contact(None, "Emma Petit", &["emma@exemple.fr".into()])
+        .await
+        .unwrap();
+
+    let suggested = |list: Vec<crate::RecipientSuggestion>| -> Vec<(Option<String>, String, bool)> {
+        list.into_iter().map(|s| (s.name, s.email, s.saved)).collect()
+    };
+    assert_eq!(
+        suggested(store.recipient_suggestions("el", &[], 10).await.unwrap()),
+        [
+            (Some("Elodie".into()), "elodie@exemple.fr".into(), false),
+            (Some("Elsa".into()), "elsa@exemple.fr".into(), false),
+        ],
+        "le plus fréquent d'abord, sous son dernier nom ; ni moi, ni un inconnu qui m'a écrit"
+    );
+    assert_eq!(
+        suggested(store.recipient_suggestions("E", &[], 10).await.unwrap())[0],
+        (Some("Emma Petit".into()), "emma@exemple.fr".into(), true),
+        "le carnet d'abord"
+    );
+    assert_eq!(
+        store.recipient_suggestions("élo", &[], 10).await.unwrap().len(),
+        1,
+        "accents ignorés"
+    );
+    assert!(
+        store
+            .recipient_suggestions("promo", &[], 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "bloqué"
+    );
+    assert!(
+        store
+            .recipient_suggestions("moi@", &[], 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "mes adresses"
+    );
+    assert!(
+        store
+            .recipient_suggestions("  ", &[], 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.recipient_suggestions("e", &[], 2).await.unwrap().len(), 2);
+    assert_eq!(
+        suggested(
+            store
+                .recipient_suggestions("e", &["Emma@exemple.fr".into(), "elodie@exemple.fr".into()], 1)
+                .await
+                .unwrap()
+        ),
+        [(Some("Elsa".into()), "elsa@exemple.fr".into(), false)],
+        "les destinataires déjà choisis sont écartés avant la limite"
+    );
 }

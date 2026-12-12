@@ -6,7 +6,7 @@ use specta::Type;
 use tauri::State;
 use thoda_core::{Account, AccountId, Address, MessageId, OutgoingMessage};
 use thoda_html::compose::{Quoted, compose, reply_subject};
-use thoda_store::ReplyTarget;
+use thoda_store::{AccountAddress, ReplyTarget};
 
 use crate::state::AppState;
 
@@ -21,6 +21,8 @@ fn err(e: impl std::fmt::Display) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ReplyDraft {
     pub account_id: AccountId,
+    /// Adresse d'envoi du compte à laquelle le message a été écrit : la réponse en part. `None` : l'adresse principale.
+    pub from: Option<String>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub subject: String,
@@ -43,6 +45,8 @@ pub struct Draft {
     pub reply_to_header: Option<String>,
     /// Fichiers à joindre, choisis avec [`crate::attachments::pick_attachments`].
     pub attachments: Vec<String>,
+    /// Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale.
+    pub from: Option<String>,
 }
 
 /// Prépare la réponse à un message : à qui, sous quel objet.
@@ -53,9 +57,11 @@ pub async fn reply_draft(state: State<'_, AppState>, message: MessageId) -> CmdR
         target.reply_to = Some(fetch_reply_to(&state, message, &target).await);
     }
     let account = state.store.account(target.account_id).await.map_err(err)?;
-    let (to, cc) = reply_recipients(&target, &account.email);
+    let addresses = own_addresses(&state, account.id).await?;
+    let (to, cc) = reply_recipients(&target, &my_emails(&account, &addresses));
     Ok(ReplyDraft {
         account_id: account.id,
+        from: reply_sender(&target, &addresses),
         to,
         cc,
         subject: reply_subject(&target.subject),
@@ -87,8 +93,61 @@ async fn fetch_reply_to(state: &AppState, message: MessageId, target: &ReplyTarg
     reply_to
 }
 
-/// Répondre à tous : l'auteur (ou son `Reply-To`), les autres destinataires en copie. À mon propre message : les mêmes destinataires.
-pub fn reply_recipients(target: &ReplyTarget, me: &str) -> (Vec<Address>, Vec<Address>) {
+/// Adresses d'envoi du compte, en plus de sa principale.
+async fn own_addresses(state: &AppState, account: AccountId) -> CmdResult<Vec<AccountAddress>> {
+    Ok(state
+        .store
+        .account_addresses()
+        .await
+        .map_err(err)?
+        .into_iter()
+        .filter(|a| a.account_id == account)
+        .collect())
+}
+
+/// Toutes mes adresses sur ce compte, en minuscules.
+fn my_emails(account: &Account, addresses: &[AccountAddress]) -> Vec<String> {
+    std::iter::once(account.email.to_lowercase())
+        .chain(addresses.iter().map(|a| a.email.to_lowercase()))
+        .collect()
+}
+
+/// L'expéditeur d'un message : l'adresse principale du compte, ou une de ses adresses d'envoi, sous son nom (celui du compte à défaut).
+pub fn sender(
+    account: &Account,
+    addresses: &[AccountAddress],
+    requested: Option<&str>,
+) -> CmdResult<Address> {
+    let name = account.display_name.as_deref().unwrap_or_default();
+    let Some(requested) = requested
+        .map(str::trim)
+        .filter(|r| !r.eq_ignore_ascii_case(&account.email))
+    else {
+        return Ok(Address::new(name, &account.email));
+    };
+    addresses
+        .iter()
+        .find(|a| a.account_id == account.id && a.email.eq_ignore_ascii_case(requested))
+        .map(|a| Address::new(a.display_name.as_deref().unwrap_or(name), &a.email))
+        .ok_or_else(|| format!("{requested} n'est pas une adresse d'envoi de ce compte."))
+}
+
+/// Adresse d'envoi à laquelle le message a été écrit (ou d'où il est parti, si c'est le mien) : la réponse en part.
+pub fn reply_sender(target: &ReplyTarget, addresses: &[AccountAddress]) -> Option<String> {
+    let mine = |email: &str| {
+        addresses
+            .iter()
+            .find(|a| a.account_id == target.account_id && a.email.eq_ignore_ascii_case(email))
+            .map(|a| a.email.clone())
+    };
+    if target.from_me {
+        return mine(&target.from.email);
+    }
+    target.to.iter().chain(&target.cc).find_map(|a| mine(&a.email))
+}
+
+/// Répondre à tous : l'auteur (ou son `Reply-To`), les autres destinataires en copie. À mon propre message : les mêmes destinataires. Aucune de mes adresses (`me`, en minuscules) n'est reprise.
+pub fn reply_recipients(target: &ReplyTarget, me: &[String]) -> (Vec<Address>, Vec<Address>) {
     if target.from_me {
         return (dedup(&target.to, &[], me), dedup(&target.cc, &target.to, me));
     }
@@ -102,11 +161,11 @@ pub fn reply_recipients(target: &ReplyTarget, me: &str) -> (Vec<Address>, Vec<Ad
 }
 
 /// Sans doublon, sans moi, sans ce qui est déjà dans `already`.
-fn dedup(list: &[Address], already: &[Address], me: &str) -> Vec<Address> {
+fn dedup(list: &[Address], already: &[Address], me: &[String]) -> Vec<Address> {
     let mut out: Vec<Address> = Vec::new();
     for a in list {
         let taken = |b: &Address| b.email.eq_ignore_ascii_case(&a.email);
-        if a.email.eq_ignore_ascii_case(me) || already.iter().any(taken) || out.iter().any(taken) {
+        if me.contains(&a.email.to_lowercase()) || already.iter().any(taken) || out.iter().any(taken) {
             continue;
         }
         out.push(a.clone());
@@ -123,8 +182,13 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
         None => None,
     };
     check_target(&account, &draft, target.as_ref())?;
+    let from = sender(
+        &account,
+        &own_addresses(&state, account.id).await?,
+        draft.from.as_deref(),
+    )?;
     let signature = state.store.signature(account.id).await.map_err(err)?;
-    let mut message = outgoing(&account, &draft, target.as_ref(), signature.as_deref(), now())?;
+    let mut message = outgoing(from, &draft, target.as_ref(), signature.as_deref(), now())?;
     message.attachments = crate::attachments::read_attachments(&state.picked_files, &draft.attachments)?;
     let provider = state
         .engine
@@ -161,7 +225,7 @@ fn now() -> i64 {
 
 /// Le message tel qu'il partira.
 pub fn outgoing(
-    account: &Account,
+    from: Address,
     draft: &Draft,
     target: Option<&ReplyTarget>,
     signature: Option<&str>,
@@ -181,7 +245,11 @@ pub fn outgoing(
         })
     });
     let body = compose(&draft.body, signature, quote.as_ref());
-    let domain = account.email.rsplit_once('@').map_or("thoda.dev", |(_, d)| d);
+    let domain = from
+        .email
+        .rsplit_once('@')
+        .map_or("thoda.dev", |(_, d)| d)
+        .to_owned();
     let mut references = target.map(|t| t.references.clone()).unwrap_or_default();
     if let Some(t) = target
         && !references.contains(&t.message_id)
@@ -191,10 +259,7 @@ pub fn outgoing(
     Ok(OutgoingMessage {
         message_id: format!("{}@{domain}", uuid::Uuid::new_v4().simple()),
         date,
-        from: Address::new(
-            account.display_name.as_deref().unwrap_or_default(),
-            &account.email,
-        ),
+        from,
         to,
         cc,
         bcc,
@@ -337,7 +402,88 @@ mod tests {
             reply_to: Some(2),
             reply_to_header: Some("b@exemple.fr".into()),
             attachments: vec![],
+            from: None,
         }
+    }
+
+    fn main() -> Address {
+        Address::new("Thomas", "moi@exemple.fr")
+    }
+
+    /// Mes adresses : la principale et une adresse d'envoi.
+    fn me() -> Vec<String> {
+        vec!["moi@exemple.fr".into(), "hello@alex.example".into()]
+    }
+
+    fn alias() -> AccountAddress {
+        AccountAddress {
+            id: 3,
+            account_id: 1,
+            email: "hello@alex.example".into(),
+            display_name: Some("Alex Studio".into()),
+        }
+    }
+
+    #[test]
+    fn a_message_leaves_from_the_chosen_address() {
+        let a = account();
+        assert_eq!(
+            sender(&a, &[alias()], None).unwrap(),
+            Address::new("Thomas", "moi@exemple.fr")
+        );
+        assert_eq!(
+            sender(&a, &[alias()], Some("MOI@exemple.fr")).unwrap(),
+            Address::new("Thomas", "moi@exemple.fr")
+        );
+        assert_eq!(
+            sender(&a, &[alias()], Some("Hello@Alex.example")).unwrap(),
+            Address::new("Alex Studio", "hello@alex.example")
+        );
+        let mut unnamed = alias();
+        unnamed.display_name = None;
+        assert_eq!(
+            sender(&a, &[unnamed], Some("hello@alex.example")).unwrap(),
+            Address::new("Thomas", "hello@alex.example"),
+            "le nom du compte à défaut"
+        );
+        assert!(sender(&a, &[alias()], Some("autre@exemple.fr")).is_err());
+        let mut elsewhere = alias();
+        elsewhere.account_id = 2;
+        assert!(
+            sender(&a, &[elsewhere], Some("hello@alex.example")).is_err(),
+            "adresse d'un autre compte"
+        );
+    }
+
+    #[test]
+    fn a_reply_leaves_from_the_address_it_was_sent_to() {
+        let mut t = target();
+        assert_eq!(
+            reply_sender(&t, &[alias()]),
+            None,
+            "envoyé à l'adresse principale"
+        );
+        t.cc.push(Address::new("", "Hello@alex.example"));
+        assert_eq!(
+            reply_sender(&t, &[alias()]).as_deref(),
+            Some("hello@alex.example")
+        );
+        let mut mine = target();
+        mine.from_me = true;
+        mine.from = Address::new("Alex", "hello@alex.example");
+        assert_eq!(
+            reply_sender(&mine, &[alias()]).as_deref(),
+            Some("hello@alex.example"),
+            "ma propre réponse"
+        );
+    }
+
+    #[test]
+    fn a_reply_never_copies_my_other_addresses() {
+        let mut t = target();
+        t.cc.push(Address::new("Alex", "HELLO@alex.example"));
+        let (_, cc) = reply_recipients(&t, &me());
+        assert_eq!(emails(&cc), ["marie@exemple.fr", "paul@exemple.fr"]);
     }
 
     fn emails(list: &[Address]) -> Vec<&str> {
@@ -367,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_reply_goes_to_the_author_and_copies_the_others() {
-        let (to, cc) = reply_recipients(&target(), "moi@exemple.fr");
+        let (to, cc) = reply_recipients(&target(), &me());
         assert_eq!(emails(&to), ["julien@exemple.fr"]);
         assert_eq!(
             emails(&cc),
@@ -380,7 +526,7 @@ mod tests {
     fn a_reply_goes_to_reply_to_when_there_is_one() {
         let mut t = target();
         t.reply_to = Some(vec![Address::new("", "liste@exemple.fr")]);
-        let (to, cc) = reply_recipients(&t, "moi@exemple.fr");
+        let (to, cc) = reply_recipients(&t, &me());
         assert_eq!(emails(&to), ["liste@exemple.fr"]);
         assert_eq!(
             emails(&cc),
@@ -398,7 +544,7 @@ mod tests {
             Address::new("", "julien@exemple.fr"),
             Address::new("", "paul@exemple.fr"),
         ];
-        let (to, cc) = reply_recipients(&t, "moi@exemple.fr");
+        let (to, cc) = reply_recipients(&t, &me());
         assert_eq!(emails(&to), ["julien@exemple.fr"]);
         assert_eq!(emails(&cc), ["paul@exemple.fr"]);
     }
@@ -406,7 +552,7 @@ mod tests {
     #[test]
     fn a_reply_carries_the_thread_headers_and_quotes_the_message() {
         let m = outgoing(
-            &account(),
+            Address::new("Thomas", "moi@exemple.fr"),
             &draft(&["Julien <julien@exemple.fr>"]),
             Some(&target()),
             Some("<p>Thomas</p>"),
@@ -432,7 +578,7 @@ mod tests {
     fn a_new_message_has_no_thread_headers() {
         let mut d = draft(&["julien@exemple.fr"]);
         d.reply_to = None;
-        let m = outgoing(&account(), &d, None, None, 1).unwrap();
+        let m = outgoing(main(), &d, None, None, 1).unwrap();
         assert_eq!(m.in_reply_to, None);
         assert!(m.references.is_empty());
         assert_eq!(m.text, "Oui, **jeudi**.\n");
@@ -440,15 +586,15 @@ mod tests {
 
     #[test]
     fn every_message_gets_its_own_id() {
-        let a = outgoing(&account(), &draft(&["julien@exemple.fr"]), None, None, 1).unwrap();
-        let b = outgoing(&account(), &draft(&["julien@exemple.fr"]), None, None, 1).unwrap();
+        let a = outgoing(main(), &draft(&["julien@exemple.fr"]), None, None, 1).unwrap();
+        let b = outgoing(main(), &draft(&["julien@exemple.fr"]), None, None, 1).unwrap();
         assert_ne!(a.message_id, b.message_id);
     }
 
     #[test]
     fn a_message_needs_a_valid_recipient() {
-        assert!(outgoing(&account(), &draft(&[]), None, None, 1).is_err());
-        let e = outgoing(&account(), &draft(&["julien"]), None, None, 1).unwrap_err();
+        assert!(outgoing(main(), &draft(&[]), None, None, 1).is_err());
+        let e = outgoing(main(), &draft(&["julien"]), None, None, 1).unwrap_err();
         assert!(e.contains("julien"));
     }
 
