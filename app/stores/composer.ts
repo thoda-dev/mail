@@ -37,6 +37,8 @@ export type ComposeDraft = {
 const LEFT_BEHIND = 'Une ancienne copie du brouillon est restée sur le serveur'
 /** Brouillon envoyé ou abandonné dont la copie est encore listée. */
 const ALREADY_GONE = 'Ce brouillon a déjà été envoyé ou supprimé : seule sa copie est restée sur le serveur.'
+/** Copie d'un brouillon parti, retirée en le rouvrant. */
+const COPY_REMOVED = 'Ce brouillon a déjà été envoyé ou supprimé : sa copie restée sur le serveur vient d’être retirée.'
 /** Brouillon passé sur un compte qui ne garde pas de brouillons. */
 const NOT_KEPT = 'Ce compte ne garde pas de brouillons sur le serveur : seule une version précédente reste, sur l’autre compte.'
 
@@ -83,6 +85,13 @@ function contentOf(draft: ComposeDraft, accountId: number): string {
 export type ReplyThread = { accountId: number, messages: { id: number, messageId: string }[] }
 
 /** Rédaction : la réponse de chaque fil et le nouveau message. Les brouillons se rangent aussi sur le serveur ([`saveDraft`]), d'où ils se reprennent. */
+/** Avertissement avant de quitter ou de redémarrer avec `count` brouillons qui n'ont pas pu être rangés. */
+export function unsavedWarning(count: number): string {
+  return count === 1
+    ? 'Un brouillon n’a pas pu être enregistré sur le serveur : son texte sera perdu.'
+    : `${count} brouillons n’ont pas pu être enregistrés sur le serveur : leur texte sera perdu.`
+}
+
 export const useComposerStore = defineStore('composer', () => {
   const mail = useMailStore()
   /** Le drawer montre le nouveau message plutôt qu'un fil. */
@@ -147,11 +156,37 @@ export const useComposerStore = defineStore('composer', () => {
       await retireLeftBehind(draft)
     }
     const left = leftWarning(draft)
+    orphan(draft)
     if (left) throw new Error(left)
   }
 
   /** Brouillons envoyés ou abandonnés : le cache peut les montrer encore un moment, ils ne sont pas repris. */
   const goneDrafts = new Set<string>()
+  /** Copies de brouillons envoyés ou abandonnés restées sur le serveur, faute d'avoir pu les retirer (identifiant → compte) : la rouvrir réessaie. */
+  const orphans = new Map<string, number>()
+
+  /** Le brouillon est parti : ses copies encore sur le serveur ne se reprennent plus, et se retirent quand on les rouvre. */
+  function orphan(draft: ComposeDraft) {
+    for (const copy of leftBehind.get(draft) ?? []) {
+      orphans.set(copy.id, copy.account)
+      goneDrafts.add(copy.id)
+    }
+    leftBehind.delete(draft)
+  }
+
+  /** Brouillon parti, rouvert depuis la liste : sa copie restée sur le serveur est retirée au lieu d'être reprise. Rejette toujours, avec ce qu'il en est. */
+  async function refuseGone(id: string): Promise<never> {
+    const account = orphans.get(id)
+    if (account === undefined) throw new Error(ALREADY_GONE)
+    try {
+      await commands.discardDraft(account, id)
+    }
+    catch (e) {
+      throw new Error(`${ALREADY_GONE} (${e})`, { cause: e })
+    }
+    orphans.delete(id)
+    throw new Error(COPY_REMOVED)
+  }
 
   /** Contenu du dernier enregistrement de chaque brouillon. */
   const lastSaved = new WeakMap<ComposeDraft, string>()
@@ -296,10 +331,12 @@ export const useComposerStore = defineStore('composer', () => {
     else if (draft.saveError?.startsWith(LEFT_BEHIND)) draft.saveError = null
   }
 
-  /** Rangé partout, flush compris : à la fermeture de l'appli, ce qui attend encore son enregistrement automatique. */
-  async function flushDrafts() {
+  /** Rangé partout, flush compris : à la fermeture de l'appli, ce qui attend encore son enregistrement automatique. Renvoie le nombre de brouillons qui n'ont pas pu être rangés. */
+  async function flushDrafts(): Promise<number> {
     const drafts = [fresh.value, ...Object.values(replies.value)].filter((d): d is ComposeDraft => d !== null)
     await Promise.all(drafts.map(d => saveDraft(d)))
+    // Ceux qui n'ont pas pu l'être : leur version courante n'est pas sur le serveur.
+    return drafts.filter(d => d.saveError !== null && !keptOnServer(d)).length
   }
 
   /** Quelque chose a été écrit, au-delà de ce que la réponse a préparé d'office. */
@@ -330,7 +367,7 @@ export const useComposerStore = defineStore('composer', () => {
     // Seule la dernière reprise demandée s'applique, quel que soit l'ordre des réponses du serveur.
     const ticket = ++resumes
     // Envoyé ou abandonné, sa copie restée sur le serveur (suppression ratée) ne repart pas une seconde fois.
-    if (draftId !== null && goneDrafts.has(draftId)) throw new Error(ALREADY_GONE)
+    if (draftId !== null && goneDrafts.has(draftId)) await refuseGone(draftId)
     const current = fresh.value
     if (current && draftId !== null && current.draftId === draftId) {
       composingNew.value = true
@@ -342,7 +379,7 @@ export const useComposerStore = defineStore('composer', () => {
     const resumed = await commands.openDraft(message)
     if (ticket !== resumes) return
     if (!accounts.has(resumed.accountId) || accounts.get(resumed.accountId) !== identities.get(resumed.accountId)) return
-    if (goneDrafts.has(resumed.draftId)) throw new Error(ALREADY_GONE)
+    if (goneDrafts.has(resumed.draftId)) await refuseGone(resumed.draftId)
     // Ce qui s'est écrit pendant la lecture est rangé aussi.
     if (fresh.value) await keepBeforeReplacing(fresh.value)
     if (ticket !== resumes) return
@@ -377,7 +414,12 @@ export const useComposerStore = defineStore('composer', () => {
     // Une reprise d'office (fil rechargé) ne supplante pas un choix dans la liste encore en lecture.
     if (!options.replace && choosing.has(key)) return
     const chosen = options.replace ? bump() : null
-    if (goneDrafts.has(wanted.draftId) || draft.draftId === wanted.draftId) return
+    // Envoyée ou abandonnée : choisie dans la liste, sa copie restée sur le serveur est retirée et l'utilisateur prévenu ; d'office, rien ne se passe.
+    if (goneDrafts.has(wanted.draftId)) {
+      if (options.replace) await refuseGone(wanted.draftId)
+      return
+    }
+    if (draft.draftId === wanted.draftId) return
     // Intacte : rien d'écrit au-delà de ce que la réponse a préparé d'office (destinataires, objet).
     const untouched = (d: ComposeDraft) => d.draftId === null && !written(d)
     if (!options.replace && (asked.has(wanted.draftId) || !untouched(draft))) return
@@ -520,21 +562,19 @@ export const useComposerStore = defineStore('composer', () => {
     sending.value = true
     sendingDrafts.add(draft)
     try {
-      // Le message part tel qu'il est maintenant. Son brouillon est celui de l'enregistrement en cours, attendu : l'envoi le retire du serveur.
+      // Le message part tel qu'il est maintenant. Son brouillon est celui de l'enregistrement en cours, attendu : il est retiré du serveur une fois le message parti.
       const payload = toSend(draft, accountId)
       const sent = contentOf(draft, accountId)
       await inFlight.get(draft)
       const owner = draft.draftAccount
       const draftId = draft.draftId
-      // Rangé sur un autre compte que celui d'envoi : retiré de là-bas une fois le message parti.
-      payload.draftId = owner === accountId ? draftId : null
-      const sentWarning = await commands.sendMessage(payload)
-      if (draftId) {
+      const sentWarning = await commands.sendMessage({ ...payload, draftId: null })
+      if (draftId && owner !== null) {
         goneDrafts.add(draftId)
-        if (owner !== null && owner !== accountId) leaveBehind(draft, { account: owner, id: draftId })
+        leaveBehind(draft, { account: owner, id: draftId })
       }
       leaveUncertain(draft)
-      // Les copies restées sur d'autres comptes partent avec le message ; celles qui restent se signalent avec lui.
+      // Le brouillon et ses copies partent avec le message ; celles qui restent se signalent avec lui, et se retirent quand on les rouvre.
       await retireLeftBehind(draft)
       const warning = [sentWarning, leftWarning(draft)].filter(Boolean).join(' ') || null
       if (contentOf(draft, accountId) !== sent) {
@@ -545,6 +585,7 @@ export const useComposerStore = defineStore('composer', () => {
         return warning
       }
       finished.add(draft)
+      orphan(draft)
       if (draft === fresh.value) dropNew()
       // La réponse partie laisse place à une nouvelle, vide.
       for (const [key, d] of Object.entries(replies.value)) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { draftPosition, neighbourRow, shownRow } from '../app/utils/listNavigation'
+import { draftPosition, neighbourRow, shownOf, shownRow } from '../app/utils/listNavigation'
 
 const threads = [
   { threadId: 1, messageId: null },
@@ -85,5 +85,19 @@ describe('ligne affichée', () => {
     const shown = { thread: { threadId: 1, messageId: 10 } }
     expect(lines.map(r => shownRow(r, shown))).toEqual([{ open: true, exact: false }, { open: true, exact: true }, { open: false, exact: false }])
     expect(shownRow(threads[0]!, shown)).toEqual({ open: true, exact: true })
+  })
+})
+
+describe('ce que montre la lecture', () => {
+  const thread = { threadId: 5, messageId: 50 }
+
+  it('dans les Brouillons, une réponse pas encore rangée ne sélectionne aucune ligne, pas le fil ouvert', () => {
+    expect(shownOf({ drafts: true, thread, editing: { draft: null } })).toEqual({ thread, draft: null })
+    expect(shownOf({ drafts: true, thread, editing: { draft: 'b@exemple.fr' } })).toEqual({ thread, draft: 'b@exemple.fr' })
+  })
+
+  it('ailleurs, c’est le fil ouvert', () => {
+    expect(shownOf({ drafts: false, thread, editing: { draft: 'b@exemple.fr' } })).toEqual({ thread })
+    expect(shownOf({ drafts: true, thread, editing: null })).toEqual({ thread })
   })
 })

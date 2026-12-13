@@ -1,6 +1,6 @@
 //! Fermeture : la rédaction range ses brouillons sur le serveur avant que l'appli ne s'arrête. Une modification faite juste avant de quitter attend encore son enregistrement automatique.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
@@ -15,6 +15,8 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Quit {
     asked: AtomicBool,
     ready: AtomicBool,
+    /// Augmente à chaque fermeture annulée : le délai d'une demande annulée ne ferme plus l'appli.
+    round: AtomicU64,
 }
 
 /// Que faire d'une demande de fermeture (fenêtre fermée, ⌘Q).
@@ -39,6 +41,21 @@ impl Quit {
     fn mark_ready(&self) {
         self.ready.store(true, Ordering::SeqCst);
     }
+
+    fn round(&self) -> u64 {
+        self.round.load(Ordering::SeqCst)
+    }
+
+    /// L'utilisateur reste : la prochaine demande prévient de nouveau la rédaction.
+    fn cancel(&self) {
+        self.round.fetch_add(1, Ordering::SeqCst);
+        self.asked.store(false, Ordering::SeqCst);
+    }
+
+    /// Le délai de la demande `round` ferme l'appli, si elle n'a pas été annulée depuis.
+    fn times_out(&self, round: u64) -> bool {
+        self.round() == round
+    }
 }
 
 /// Une demande de fermeture arrive. Renvoie `true` s'il faut l'empêcher pour l'instant : la rédaction est prévenue, et l'appli se ferme une fois ses brouillons rangés, ou au bout de [`FLUSH_TIMEOUT`].
@@ -47,12 +64,15 @@ pub fn hold(app: &AppHandle) -> bool {
         Decision::Close => false,
         Decision::Wait { first } => {
             if first {
+                let round = app.state::<Quit>().round();
                 let _ = FlushDrafts.emit(app);
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(FLUSH_TIMEOUT).await;
-                    log::warn!("fermeture sans attendre la rédaction : brouillons non confirmés");
-                    close(&app);
+                    if app.state::<Quit>().times_out(round) {
+                        log::warn!("fermeture sans attendre la rédaction : brouillons non confirmés");
+                        close(&app);
+                    }
                 });
             }
             true
@@ -65,10 +85,16 @@ fn close(app: &AppHandle) {
     app.exit(0);
 }
 
-/// La rédaction a rangé ses brouillons : l'appli peut se fermer.
+/// La rédaction a rangé ses brouillons (ou l'utilisateur accepte de les perdre) : l'appli peut se fermer.
 #[tauri::command]
 pub fn drafts_flushed(app: AppHandle) {
     close(&app);
+}
+
+/// Des brouillons n'ont pas pu être rangés : la fermeture attend la réponse de l'utilisateur, sans délai. S'il reste, la prochaine demande les range de nouveau.
+#[tauri::command]
+pub fn cancel_quit(app: AppHandle) {
+    app.state::<Quit>().cancel();
 }
 
 #[cfg(test)]
@@ -90,5 +116,20 @@ mod tests {
         );
         quit.mark_ready();
         assert_eq!(quit.on_request(), Decision::Close);
+    }
+
+    #[test]
+    fn a_cancelled_close_stops_its_timeout_and_asks_again_next_time() {
+        let quit = Quit::default();
+        assert_eq!(quit.on_request(), Decision::Wait { first: true });
+        let round = quit.round();
+        quit.cancel();
+        assert!(!quit.times_out(round), "l'utilisateur a choisi de rester");
+        assert_eq!(
+            quit.on_request(),
+            Decision::Wait { first: true },
+            "la rédaction est de nouveau prévenue"
+        );
+        assert!(quit.times_out(quit.round()));
     }
 }

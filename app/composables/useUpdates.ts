@@ -1,9 +1,11 @@
 import { commands, events } from '~/bindings'
+import { unsavedWarning } from '~/stores/composer'
 import type { UpdateStatus } from '~/bindings'
 
 /** Notifications des mises à jour, vérifiées et téléchargées par Rust en tâche de fond. */
 export const useUpdates = createSharedComposable(() => {
   const toast = useToast()
+  const confirm = useConfirm()
   const status = ref<UpdateStatus | null>(null)
   // « À jour » et les erreurs ne s'affichent que pour une vérification demandée.
   let manual = false
@@ -43,7 +45,8 @@ export const useUpdates = createSharedComposable(() => {
 
   async function restart() {
     // Le redémarrage ne passe pas par la fermeture habituelle : les brouillons se rangent d'abord.
-    await useComposerStore().flushDrafts().catch(() => {})
+    const unsaved = await useComposerStore().flushDrafts().catch(() => 1)
+    if (unsaved && !(await confirm({ title: 'Redémarrer sans enregistrer ?', description: unsavedWarning(unsaved), confirmLabel: 'Redémarrer quand même', color: 'error' }))) return
     commands.restartToUpdate().catch((e) => {
       toast.add({ title: 'Mise à jour non installée', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
     })

@@ -74,6 +74,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             drafts::discard_draft,
             drafts::open_draft,
             quit::drafts_flushed,
+            quit::cancel_quit,
             compose::account_signature,
             compose::set_account_signature,
             compose::signature_preview,

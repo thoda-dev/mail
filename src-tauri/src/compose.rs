@@ -4,7 +4,7 @@ use chrono::{DateTime, Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
-use thoda_core::{Account, AccountId, Address, MessageId, OutgoingMessage, ProviderError};
+use thoda_core::{Account, AccountId, Address, MessageId, OutgoingMessage};
 use thoda_html::compose::{Quoted, compose, reply_subject};
 use thoda_store::{AccountAddress, ReplyTarget};
 
@@ -47,7 +47,7 @@ pub struct Draft {
     pub attachments: Vec<String>,
     /// Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale.
     pub from: Option<String>,
-    /// Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement, retiré une fois le message parti.
+    /// Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement. L'envoi ne s'en sert pas : l'interface le retire une fois le message parti.
     pub draft_id: Option<String>,
 }
 
@@ -200,23 +200,12 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
         .send(&message)
         .await
         .map_err(|e| format!("Envoi impossible : {e}"))?;
-    let mut warnings: Vec<String> = report
+    let warning = report
         .sent_copy_error
-        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e})."))
-        .into_iter()
-        .collect();
-    // Le message est parti : son brouillon n'a plus lieu d'être.
-    if let Some(id) = &draft.draft_id {
-        match provider.delete_draft(id).await {
-            Ok(()) | Err(ProviderError::Unsupported) => {}
-            Err(e) => warnings.push(format!(
-                "Le message est parti, mais son brouillon est resté dans Brouillons ({e})."
-            )),
-        }
-    }
+        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e})."));
     // La copie rangée dans Envoyés rejoint le fil à cette passe.
     state.engine.sync_now(account.id);
-    Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
+    Ok(warning)
 }
 
 /// Le message auquel on répond est bien celui que l'interface a montré, et il appartient au compte d'envoi.

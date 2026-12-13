@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
-import { useComposerStore } from '../app/stores/composer'
+import { unsavedWarning, useComposerStore } from '../app/stores/composer'
 import { useMailStore } from '../app/stores/mail'
 import { useReaderStore } from '../app/stores/reader'
 
@@ -321,7 +321,7 @@ describe('useComposerStore', () => {
     expect(backend.saved).toHaveLength(1)
   })
 
-  it('l’envoi attend l’enregistrement en cours et transmet le brouillon à retirer', async () => {
+  it('l’envoi attend l’enregistrement en cours, puis retire le brouillon', async () => {
     const composer = useComposerStore()
     composer.openNew()
     Object.assign(composer.fresh!, { to: ['julien@exemple.fr'], body: 'Bonjour' })
@@ -335,8 +335,61 @@ describe('useComposerStore', () => {
     expect(backend.sent).toHaveLength(0)
     release()
     await Promise.all([saving, sending])
-    expect(backend.sent).toMatchObject([{ draftId: 'd1@exemple.fr' }])
+    expect(backend.sent).toHaveLength(1)
+    expect(backend.discarded).toEqual([[2, 'd1@exemple.fr']])
     expect(composer.fresh).toBeNull()
+  })
+
+  it('un brouillon envoyé dont la copie n’a pas pu être retirée ne se rouvre pas : la rouvrir la retire', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    Object.assign(composer.fresh!, { to: ['julien@exemple.fr'], body: 'Bonjour' })
+    await composer.saveDraft(composer.fresh!)
+    backend.discardFails = true
+    await expect(composer.send(composer.fresh!)).resolves.toContain('ancienne copie')
+    backend.serverDrafts[40] = { draftId: 'd1@exemple.fr', accountId: 2, from: null, to: ['julien@exemple.fr'], cc: [], bcc: [], subject: '', body: 'Bonjour', replyTo: null, replyToHeader: null, attachments: [] }
+
+    await expect(composer.resumeNew(40, 'd1@exemple.fr')).rejects.toThrow(/hors ligne/)
+    backend.discardFails = false
+    await expect(composer.resumeNew(40, 'd1@exemple.fr')).rejects.toThrow(/vient d’être retirée/)
+    expect(backend.discarded).toEqual([[2, 'd1@exemple.fr']])
+    expect(composer.fresh).toBeNull()
+  })
+
+  it('une réponse envoyée dont la copie n’a pas pu être retirée se retire quand on la choisit dans la liste', async () => {
+    const composer = useComposerStore()
+    const key = composer.reply(thread(2, 6, 7))!
+    await composer.prepareReply(key, message(7))
+    composer.replies[key]!.body = 'Oui'
+    await composer.saveDraft(composer.replies[key]!)
+    backend.discardFails = true
+    await expect(composer.send(composer.replies[key]!)).resolves.toContain('ancienne copie')
+    backend.serverDrafts[41] = { draftId: 'd1@exemple.fr', accountId: 2, from: null, to: ['julien@exemple.fr'], cc: [], bcc: [], subject: 'Re: message 7', body: 'Oui', replyTo: 7, replyToHeader: 'm7@exemple.fr', attachments: [] }
+
+    // Reprise d'office à l'ouverture du fil : rien ne se passe.
+    await composer.loadReplyDraft(key, { message: 41, draftId: 'd1@exemple.fr' })
+    expect(composer.replies[key]!.body).toBe('')
+    await expect(composer.loadReplyDraft(key, { message: 41, draftId: 'd1@exemple.fr' }, { replace: true })).rejects.toThrow(/hors ligne/)
+    backend.discardFails = false
+    await expect(composer.loadReplyDraft(key, { message: 41, draftId: 'd1@exemple.fr' }, { replace: true })).rejects.toThrow(/vient d’être retirée/)
+    expect(backend.discarded).toEqual([[2, 'd1@exemple.fr']])
+    expect(composer.replies[key]!.body).toBe('')
+  })
+
+  it('le rangement avant fermeture compte les brouillons qui n’ont pas pu être rangés', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    composer.fresh!.body = 'Bonjour'
+    backend.saveGate = Promise.reject(new Error('hors ligne'))
+    backend.saveGate.catch(() => {})
+    await expect(composer.flushDrafts()).resolves.toBe(1)
+    backend.saveGate = null
+    await expect(composer.flushDrafts()).resolves.toBe(0)
+  })
+
+  it('l’avertissement compte les brouillons perdus', () => {
+    expect(unsavedWarning(1)).toMatch(/^Un brouillon n’a pas pu/)
+    expect(unsavedWarning(2)).toMatch(/^2 brouillons n’ont pas pu/)
   })
 
   it('supprimer le nouveau message retire aussi son brouillon du serveur', async () => {
@@ -704,7 +757,7 @@ describe('useComposerStore', () => {
     const sent = await movedWithCopyLeft()
     backend.discardFails = false
     await expect(sent.send(sent.fresh!)).resolves.toBeNull()
-    expect(backend.discarded).toEqual([[2, 'd1@exemple.fr']])
+    expect(backend.discarded).toEqual([[2, 'd1@exemple.fr'], [1, 'd2@exemple.fr']])
 
     setActivePinia(createPinia())
     useMailStore().accounts = [{ id: 1, kind: 'imap', email: 'moi@perso.fr', label: 'Perso' }, { id: 2, kind: 'imap', email: 'moi@travail.fr', label: 'Travail' }] as never
@@ -1005,8 +1058,8 @@ describe('useComposerStore', () => {
     const { composer, merged } = await mergedReplies()
     Object.assign(composer.replies[merged]!, { ready: true })
     await composer.send(composer.replies[merged]!)
-    expect(backend.sent).toMatchObject([{ draftId: 'd1@exemple.fr' }])
-    expect(backend.discarded).toEqual([[2, 'd2@exemple.fr']])
+    expect(backend.sent).toHaveLength(1)
+    expect(backend.discarded).toEqual([[2, 'd2@exemple.fr'], [2, 'd1@exemple.fr']])
   })
 
   it('deux réponses réunies : le brouillon absorbé reste tant que la réponse fusionnée n’est pas rangée', async () => {

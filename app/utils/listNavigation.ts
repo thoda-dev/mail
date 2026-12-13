@@ -31,3 +31,8 @@ export function shownRow(row: RowRef & { draftId?: string | null }, shown: Shown
 export function shownPosition<T extends RowRef & { draftId?: string | null }>(rows: T[], shown: Shown): { threadId: number, messageId: number | null } | null {
   return shown.draft !== undefined ? draftPosition(rows, shown.draft) : shown.thread
 }
+
+/** Ce que montre la lecture, d'après le fil ouvert et le brouillon en rédaction (`editing` : nouveau message ou réponse affichée, avec son `Message-ID` s'il est rangé). Dans les Brouillons, la ligne est celle du brouillon, aucune tant qu'il n'est pas rangé. */
+export function shownOf(view: { drafts: boolean, thread: Shown['thread'], editing: { draft: string | null } | null }): Shown {
+  return view.drafts && view.editing ? { thread: view.thread, draft: view.editing.draft } : { thread: view.thread }
+}

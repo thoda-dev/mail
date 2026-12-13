@@ -81,8 +81,10 @@ export const commands = {
 	discardDraft: (account: number, draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("discard_draft", { account, draftId }, options),
 	/** Relit un brouillon du serveur pour en reprendre la rédaction : le sien, ou celui d'un autre client. */
 	openDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ResumedDraft_Serialize>("open_draft", { message }, options),
-	/** La rédaction a rangé ses brouillons : l'appli peut se fermer. */
+	/** La rédaction a rangé ses brouillons (ou l'utilisateur accepte de les perdre) : l'appli peut se fermer. */
 	draftsFlushed: (options?: InvokeOptions) => __TAURI_INVOKE<void>("drafts_flushed", undefined, options),
+	/** Des brouillons n'ont pas pu être rangés : la fermeture attend la réponse de l'utilisateur, sans délai. S'il reste, la prochaine demande les range de nouveau. */
+	cancelQuit: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_quit", undefined, options),
 	/** Signature HTML du compte, telle que saisie. */
 	accountSignature: (account: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("account_signature", { account }, options),
 	setAccountSignature: (account: number, html: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_account_signature", { account, html }, options),
@@ -306,7 +308,7 @@ export type Draft_Deserialize = {
 	attachments: string[],
 	/**  Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale. */
 	from?: string | null,
-	/**  Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement, retiré une fois le message parti. */
+	/**  Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement. L'envoi ne s'en sert pas : l'interface le retire une fois le message parti. */
 	draftId?: string | null,
 };
 
@@ -327,7 +329,7 @@ export type Draft_Serialize = {
 	attachments: string[],
 	/**  Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale. */
 	from: string | null,
-	/**  Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement, retiré une fois le message parti. */
+	/**  Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement. L'envoi ne s'en sert pas : l'interface le retire une fois le message parti. */
 	draftId: string | null,
 };
 

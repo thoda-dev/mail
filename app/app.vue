@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { commands, events } from '~/bindings'
 import type { Account_Serialize } from '~/bindings'
+import { unsavedWarning } from '~/stores/composer'
 
 const mail = useMailStore()
 const reader = useReaderStore()
@@ -33,6 +34,7 @@ const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAcc
 const filing = useFiling()
 const openRow = useOpenRow()
 const shown = useShown()
+const confirm = useConfirm()
 
 /** Fil suivant ou précédent de la liste, ouvert à la place de l'actuel. */
 function openNeighbour(delta: 1 | -1) {
@@ -85,7 +87,13 @@ onMounted(async () => {
   void useContactsStore().load().catch(() => {})
   // L'appli se ferme : ce qui attend son enregistrement automatique est rangé d'abord.
   await events.flushDrafts.listen(async () => {
-    await composer.flushDrafts().catch(() => {})
+    const unsaved = await composer.flushDrafts().catch(() => 1)
+    if (unsaved) {
+      // L'utilisateur décide : la fermeture n'attend plus son délai.
+      await commands.cancelQuit()
+      const leave = await confirm({ title: 'Quitter sans enregistrer ?', description: unsavedWarning(unsaved), confirmLabel: 'Quitter quand même', color: 'error' })
+      if (!leave) return
+    }
     await commands.draftsFlushed()
   })
 })
