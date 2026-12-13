@@ -235,6 +235,69 @@ async fn unread_filter_keeps_open_thread() {
     );
 }
 
+/// « Non lus d'abord » : les non lus en tête, chacun des deux groupes par date ; le fil ouvert (`keep_thread`) reste en tête une fois lu.
+#[tokio::test]
+async fn unread_first_puts_unread_mail_on_top() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let unread = |id: &str, date: i64| IncomingMessage {
+        is_unread: true,
+        ..msg(id, id, &[], date)
+    };
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[
+                msg("lu-recent", "lu-recent", &[], 400),
+                unread("non-lu-ancien", 100),
+                msg("lu-ancien", "lu-ancien", &[], 50),
+                unread("non-lu", 300),
+            ],
+        )
+        .await
+        .unwrap();
+    let subjects = |rows: Vec<crate::ListRow>| rows.into_iter().map(|r| r.subject).collect::<Vec<_>>();
+
+    assert_eq!(
+        subjects(store.list_rows(&all_threads()).await.unwrap()),
+        ["lu-recent", "non-lu", "non-lu-ancien", "lu-ancien"],
+        "par date sans l'option"
+    );
+    let grouped = ListQuery {
+        unread_first: true,
+        ..all_threads()
+    };
+    assert_eq!(
+        subjects(store.list_rows(&grouped).await.unwrap()),
+        ["non-lu", "non-lu-ancien", "lu-recent", "lu-ancien"]
+    );
+    let lines = ListQuery {
+        mode: ListMode::Lines,
+        ..grouped.clone()
+    };
+    assert_eq!(
+        subjects(store.list_rows(&lines).await.unwrap()),
+        ["non-lu", "non-lu-ancien", "lu-recent", "lu-ancien"]
+    );
+
+    let opened = store.list_rows(&grouped).await.unwrap()[1].thread_id;
+    store.mark_thread_read(opened).await.unwrap();
+    let keep = ListQuery {
+        keep_thread: Some(opened),
+        ..grouped.clone()
+    };
+    assert_eq!(
+        subjects(store.list_rows(&keep).await.unwrap()),
+        ["non-lu", "non-lu-ancien", "lu-recent", "lu-ancien"],
+        "lu pendant sa lecture, il garde sa place"
+    );
+    assert_eq!(
+        subjects(store.list_rows(&grouped).await.unwrap()),
+        ["non-lu", "lu-recent", "non-lu-ancien", "lu-ancien"]
+    );
+}
+
 #[tokio::test]
 async fn lines_mode_marks_my_messages() {
     let (store, account) = setup().await;

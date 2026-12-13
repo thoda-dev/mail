@@ -50,8 +50,11 @@ pub struct ListQuery {
     pub accounts: Option<Vec<AccountId>>,
     pub filter: ListFilter,
     pub mode: ListMode,
-    /// Fil ouvert : reste visible en mode Non lus tant qu'il a le focus.
+    /// Fil ouvert : reste parmi les non lus (filtre Non lus, ou en tête avec `unread_first`) tant qu'il a le focus.
     pub keep_thread: Option<ThreadId>,
+    /// Les non lus en tête, puis les lus, chaque groupe par date.
+    #[serde(default)]
+    pub unread_first: bool,
     pub limit: u32,
 }
 
@@ -129,7 +132,7 @@ impl Store {
                AND (?2 = 'archived') = ",
             archived_thread!(),
             "
-             ORDER BY t.last_date DESC, t.id DESC
+             ORDER BY ?5 AND (t.unread_count > 0 OR t.id IS ?3) DESC, t.last_date DESC, t.id DESC
              LIMIT ?4"
         );
         let rows = sqlx::query(sql)
@@ -137,6 +140,7 @@ impl Store {
             .bind(q.filter.as_str())
             .bind(q.keep_thread)
             .bind(limit)
+            .bind(q.unread_first)
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()
@@ -176,7 +180,7 @@ impl Store {
                AND (?2 = 'archived') = ",
             archived_message!(),
             "
-             ORDER BY m.date DESC, m.id DESC
+             ORDER BY ?5 AND (m.is_unread = 1 OR m.thread_id IS ?3) DESC, m.date DESC, m.id DESC
              LIMIT ?4"
         );
         let rows = sqlx::query(sql)
@@ -184,6 +188,7 @@ impl Store {
             .bind(q.filter.as_str())
             .bind(q.keep_thread)
             .bind(limit)
+            .bind(q.unread_first)
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()

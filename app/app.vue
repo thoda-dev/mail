@@ -23,6 +23,7 @@ function askRemove(account: Account_Serialize) {
 
 useNativeTheme()
 useUpdates()
+useDockBadge(() => mail.unreadByAccount)
 
 const overlays = useOverlay().overlays
 /** Une fenêtre ouverte (confirmations comprises) garde ses touches : Échap la ferme sans fermer la lecture. */

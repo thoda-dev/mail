@@ -357,8 +357,10 @@ export type ListQuery_Deserialize = {
 	accounts?: number[] | null,
 	filter: ListFilter,
 	mode: ListMode,
-	/**  Fil ouvert : reste visible en mode Non lus tant qu'il a le focus. */
+	/**  Fil ouvert : reste parmi les non lus (filtre Non lus, ou en tête avec `unread_first`) tant qu'il a le focus. */
 	keepThread?: number | null,
+	/**  Les non lus en tête, puis les lus, chaque groupe par date. */
+	unreadFirst?: boolean,
 	limit: number,
 };
 
@@ -367,8 +369,10 @@ export type ListQuery_Serialize = {
 	accounts: number[] | null,
 	filter: ListFilter,
 	mode: ListMode,
-	/**  Fil ouvert : reste visible en mode Non lus tant qu'il a le focus. */
+	/**  Fil ouvert : reste parmi les non lus (filtre Non lus, ou en tête avec `unread_first`) tant qu'il a le focus. */
 	keepThread: number | null,
+	/**  Les non lus en tête, puis les lus, chaque groupe par date. */
+	unreadFirst: boolean,
 	limit: number,
 };
 
@@ -548,6 +552,8 @@ export type Prefs_Deserialize = {
 	accounts?: number[] | null,
 	filter?: ListFilter,
 	mode?: ListMode,
+	/**  Les non lus en tête de liste, séparés des lus (sans effet avec le filtre Non lus). */
+	unreadFirst?: boolean,
 	drawerWidth?: number,
 	drawerPinned?: boolean,
 	updateChannel?: UpdateChannel,
@@ -558,6 +564,8 @@ export type Prefs_Serialize = {
 	accounts: number[] | null,
 	filter: ListFilter,
 	mode: ListMode,
+	/**  Les non lus en tête de liste, séparés des lus (sans effet avec le filtre Non lus). */
+	unreadFirst: boolean,
 	drawerWidth: number,
 	drawerPinned: boolean,
 	updateChannel: UpdateChannel,

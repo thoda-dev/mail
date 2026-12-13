@@ -1,5 +1,7 @@
 mod accounts;
 mod attachments;
+#[cfg(target_os = "macos")]
+mod bundle;
 mod commands;
 mod compose;
 mod credentials;

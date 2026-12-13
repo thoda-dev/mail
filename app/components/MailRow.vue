@@ -28,9 +28,14 @@ watch(current, (now) => {
 <template>
   <div
     ref="root"
-    class="border-b border-muted"
+    class="relative scroll-mt-8 border-b border-muted"
     :class="isOpen ? 'bg-elevated' : row.unread ? 'bg-default' : 'bg-muted'"
   >
+    <!-- Non lu : une barre d'accent, visible en faisant défiler ; les lus passent en gris. -->
+    <span
+      v-if="row.unread"
+      class="absolute inset-y-0 left-0 w-[3px] bg-primary"
+    />
     <div class="flex items-center gap-2 pr-5 pl-2">
       <button
         v-if="foldable"
@@ -56,9 +61,9 @@ watch(current, (now) => {
         @click="open()"
       >
         <span
-          class="size-1.5 shrink-0 rounded-full"
-          :class="row.unread ? 'bg-primary' : 'bg-transparent'"
-        />
+          v-if="row.unread"
+          class="sr-only"
+        >Non lu</span>
         <span
           class="size-2 shrink-0 rounded-[2px]"
           :style="{ background: row.accountColor }"
@@ -66,7 +71,7 @@ watch(current, (now) => {
         />
         <span
           class="w-[30%] max-w-[180px] min-w-24 shrink-0 truncate"
-          :class="row.unread ? 'font-semibold' : ''"
+          :class="row.unread ? 'font-semibold text-highlighted' : 'text-toned'"
         >
           {{ from }}<span
             v-if="row.messageCount > 1"
@@ -74,10 +79,10 @@ watch(current, (now) => {
           > · {{ row.messageCount }}</span>
         </span>
         <span class="min-w-0 flex-1 truncate">
-          <span :class="row.unread ? 'font-semibold' : ''">{{ row.subject }}</span>
+          <span :class="row.unread ? 'font-semibold text-highlighted' : 'text-toned'">{{ row.subject }}</span>
           <span
             v-if="row.snippet"
-            class="text-muted"
+            :class="row.unread ? 'text-muted' : 'text-dimmed'"
           > — {{ row.snippet }}</span>
         </span>
         <UIcon

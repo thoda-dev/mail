@@ -23,6 +23,8 @@ pub struct Prefs {
     pub accounts: Option<Vec<AccountId>>,
     pub filter: ListFilter,
     pub mode: ListMode,
+    /// Les non lus en tête de liste, séparés des lus (sans effet avec le filtre Non lus).
+    pub unread_first: bool,
     pub drawer_width: u32,
     pub drawer_pinned: bool,
     pub update_channel: UpdateChannel,
@@ -34,6 +36,7 @@ impl Default for Prefs {
             accounts: None,
             filter: ListFilter::All,
             mode: ListMode::Threads,
+            unread_first: false,
             drawer_width: DEFAULT_DRAWER_WIDTH,
             drawer_pinned: false,
             update_channel: UpdateChannel::Stable,

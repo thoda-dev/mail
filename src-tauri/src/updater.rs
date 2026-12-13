@@ -220,7 +220,7 @@ pub fn install_pending(app: &AppHandle) {
     let pending = app.state::<PendingUpdate>().slot.lock().expect("verrou").take();
     if let Some((update, bytes)) = pending {
         let version = update.version.clone();
-        if let Err(e) = update.restart_after_install(false).install(bytes) {
+        if let Err(e) = install(update.restart_after_install(false), bytes) {
             log::error!("installation de la mise à jour {version} : {e}");
         }
     }
@@ -238,8 +238,18 @@ pub async fn restart_to_update(app: AppHandle, pending: State<'_, PendingUpdate>
     let Some((update, bytes)) = pending.slot.lock().expect("verrou").take() else {
         return Err("aucune mise à jour prête".into());
     };
-    update.install(bytes).map_err(|e| e.to_string())?;
+    install(update, bytes).map_err(|e| e.to_string())?;
     app.restart();
+}
+
+/// Installe le paquet téléchargé. Sur macOS, sur place : l'appli épinglée au Dock reste la même. À défaut (volume sans échange atomique, droits d'administrateur requis), le plugin remplace le bundle entier.
+fn install(update: Update, bytes: Vec<u8>) -> tauri_plugin_updater::Result<()> {
+    #[cfg(target_os = "macos")]
+    match crate::bundle::current_bundle().and_then(|b| crate::bundle::install_in_place(&b, &bytes)) {
+        Ok(()) => return Ok(()),
+        Err(e) => log::warn!("mise à jour sur place impossible ({e}) : remplacement du bundle"),
+    }
+    update.install(bytes)
 }
 
 #[cfg(test)]

@@ -13,6 +13,16 @@ const mode = computed({
   set: (value: ListMode) => { mail.setMode(value) },
 })
 
+const unreadFirst = computed({
+  get: () => mail.prefs.unreadFirst,
+  set: (value: boolean) => { mail.setUnreadFirst(value) },
+})
+
+const orderOptions = [
+  { value: false, label: 'Par date' },
+  { value: true, label: 'Non lus d’abord' },
+]
+
 const filterOptions = computed<{ value: ListFilter, label: string }[]>(() => [
   { value: 'all', label: 'Tous' },
   { value: 'unread', label: `Non lus · ${mail.unreadCount}` },
@@ -34,6 +44,13 @@ const modeOptions: { value: ListMode, label: string }[] = [
       v-model="filter"
       label="Filtre des messages"
       :options="filterOptions"
+    />
+
+    <SegmentedControl
+      v-if="mail.prefs.filter !== 'unread'"
+      v-model="unreadFirst"
+      label="Ordre de la liste"
+      :options="orderOptions"
     />
 
     <SegmentedControl
