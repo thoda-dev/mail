@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use sqlx::Row;
-use thoda_core::{AccountId, MessageId, ThreadId};
+use thoda_core::{AccountId, Address, MessageId, ThreadId};
 
 use crate::ingest::sender_label;
-use crate::{Result, Store, archived_message, archived_thread, visible_message};
+use crate::{Result, Store, archived_message, archived_thread, draft_message, visible_message};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
@@ -30,6 +30,8 @@ pub enum ListFilter {
     Sent,
     /// Ce qui a quitté la boîte de réception pour les archives. Les autres filtres ne le montrent pas.
     Archived,
+    /// Les brouillons, un par ligne quel que soit le mode, absents des autres filtres.
+    Drafts,
 }
 
 impl ListFilter {
@@ -39,6 +41,7 @@ impl ListFilter {
             Self::Unread => "unread",
             Self::Sent => "sent",
             Self::Archived => "archived",
+            Self::Drafts => "drafts",
         }
     }
 }
@@ -50,8 +53,11 @@ pub struct ListQuery {
     pub accounts: Option<Vec<AccountId>>,
     pub filter: ListFilter,
     pub mode: ListMode,
-    /// Fil ouvert : reste visible en mode Non lus tant qu'il a le focus.
+    /// Fil ouvert : reste parmi les non lus (filtre Non lus, ou en tête avec `unread_first`) tant qu'il a le focus.
     pub keep_thread: Option<ThreadId>,
+    /// Les non lus en tête, puis les lus, chaque groupe par date.
+    #[serde(default)]
+    pub unread_first: bool,
     pub limit: u32,
 }
 
@@ -76,6 +82,8 @@ pub struct ListRow {
     pub from_me: bool,
     /// Le message, ou un message visible du fil, a des pièces jointes.
     pub has_attachments: bool,
+    /// Filtre Brouillons : le `Message-ID` du brouillon, qui le reconnaît dans la rédaction en cours.
+    pub draft_id: Option<String>,
 }
 
 /// Badges de dossier (tableau JSON) des messages `fm` qui vérifient `$scope` : la boîte de réception d'abord, puis l'ordre alphabétique.
@@ -99,6 +107,9 @@ impl Store {
     pub async fn list_rows(&self, q: &ListQuery) -> Result<Vec<ListRow>> {
         let accounts = q.accounts.as_ref().map(serde_json::to_string).transpose()?;
         let limit = if q.limit == 0 { 500 } else { q.limit };
+        if q.filter == ListFilter::Drafts {
+            return self.list_drafts(accounts, limit).await;
+        }
         match q.mode {
             ListMode::Threads => self.list_threads(q, accounts, limit).await,
             ListMode::Lines => self.list_lines(q, accounts, limit).await,
@@ -129,7 +140,7 @@ impl Store {
                AND (?2 = 'archived') = ",
             archived_thread!(),
             "
-             ORDER BY t.last_date DESC, t.id DESC
+             ORDER BY ?5 AND (t.unread_count > 0 OR t.id IS ?3) DESC, t.last_date DESC, t.id DESC
              LIMIT ?4"
         );
         let rows = sqlx::query(sql)
@@ -137,6 +148,7 @@ impl Store {
             .bind(q.filter.as_str())
             .bind(q.keep_thread)
             .bind(limit)
+            .bind(q.unread_first)
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()
@@ -156,6 +168,7 @@ impl Store {
                     unread: r.get::<i64, _>("unread_count") > 0,
                     from_me: false,
                     has_attachments: r.get("has_attachments"),
+                    draft_id: None,
                 })
             })
             .collect()
@@ -176,7 +189,7 @@ impl Store {
                AND (?2 = 'archived') = ",
             archived_message!(),
             "
-             ORDER BY m.date DESC, m.id DESC
+             ORDER BY ?5 AND (m.is_unread = 1 OR m.thread_id IS ?3) DESC, m.date DESC, m.id DESC
              LIMIT ?4"
         );
         let rows = sqlx::query(sql)
@@ -184,6 +197,7 @@ impl Store {
             .bind(q.filter.as_str())
             .bind(q.keep_thread)
             .bind(limit)
+            .bind(q.unread_first)
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()
@@ -204,6 +218,59 @@ impl Store {
                     unread: r.get("is_unread"),
                     from_me,
                     has_attachments: r.get("has_attachments"),
+                    draft_id: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Brouillons, du plus récent au plus ancien. À la place des expéditeurs, leurs destinataires ; à la place du nombre de messages, celui du fil auquel ils répondent.
+    async fn list_drafts(&self, accounts: Option<String>, limit: u32) -> Result<Vec<ListRow>> {
+        let sql = concat!(
+            "SELECT m.id, m.thread_id, m.account_id, a.label, a.color, m.message_id_hdr, m.to_json, m.cc_json, m.subject, m.snippet, m.date, m.has_attachments,
+                 CASE WHEN m.in_reply_to IS NULL THEN 0
+                      ELSE COALESCE((SELECT t.message_count FROM threads t WHERE t.id = m.thread_id), 0) END AS answered
+             FROM messages m JOIN accounts a ON a.id = m.account_id
+             WHERE ",
+            draft_message!(),
+            " AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
+             ORDER BY m.date DESC, m.id DESC
+             LIMIT ?2"
+        );
+        let rows = sqlx::query(sql)
+            .bind(accounts)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                let to: Vec<Address> = serde_json::from_str(r.get("to_json"))?;
+                let cc: Vec<Address> = serde_json::from_str(r.get("cc_json"))?;
+                let recipients = to
+                    .iter()
+                    .chain(&cc)
+                    .map(|a| match a.name.as_deref().map(str::trim) {
+                        Some(name) if !name.is_empty() => name.to_owned(),
+                        _ => a.email.clone(),
+                    })
+                    .collect();
+                Ok(ListRow {
+                    thread_id: r.get("thread_id"),
+                    message_id: Some(r.get("id")),
+                    account_id: r.get("account_id"),
+                    account_label: r.get("label"),
+                    account_color: r.get("color"),
+                    senders: recipients,
+                    // Messages du fil auquel il répond : aucun pour un nouveau message, c'est-à-dire sans `In-Reply-To` (un objet « Re: » peut le rattacher à un fil sans qu'il y réponde).
+                    message_count: r.get("answered"),
+                    subject: r.get("subject"),
+                    snippet: r.get("snippet"),
+                    folders: vec![],
+                    date: r.get("date"),
+                    unread: false,
+                    from_me: true,
+                    has_attachments: r.get("has_attachments"),
+                    draft_id: Some(r.get("message_id_hdr")),
                 })
             })
             .collect()

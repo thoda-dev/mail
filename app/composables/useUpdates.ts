@@ -1,9 +1,11 @@
 import { commands, events } from '~/bindings'
+import { unsavedWarning } from '~/stores/composer'
 import type { UpdateStatus } from '~/bindings'
 
 /** Notifications des mises à jour, vérifiées et téléchargées par Rust en tâche de fond. */
 export const useUpdates = createSharedComposable(() => {
   const toast = useToast()
+  const confirm = useConfirm()
   const status = ref<UpdateStatus | null>(null)
   // « À jour » et les erreurs ne s'affichent que pour une vérification demandée.
   let manual = false
@@ -26,7 +28,7 @@ export const useUpdates = createSharedComposable(() => {
         description: 'La mise à jour s’installera à la fermeture de l’appli.',
         icon: 'i-lucide-circle-check',
         duration: 0,
-        actions: [{ label: 'Redémarrer maintenant', color: 'primary', onClick: () => { commands.restartToUpdate() } }],
+        actions: [{ label: 'Redémarrer maintenant', color: 'primary', onClick: restart }],
       })
     }
     else if (manual && next.state === 'upToDate') {
@@ -38,6 +40,18 @@ export const useUpdates = createSharedComposable(() => {
     if (next.state !== 'checking' && next.state !== 'downloading') manual = false
   }
 
+  /** Version téléchargée, prête à s'installer. */
+  const ready = computed(() => status.value?.state === 'ready' ? status.value.version : null)
+
+  async function restart() {
+    // Le redémarrage ne passe pas par la fermeture habituelle : les brouillons se rangent d'abord.
+    const unsaved = await useComposerStore().flushDrafts().catch(() => 1)
+    if (unsaved && !(await confirm({ title: 'Redémarrer sans enregistrer ?', description: unsavedWarning(unsaved), confirmLabel: 'Redémarrer quand même', color: 'error' }))) return
+    commands.restartToUpdate().catch((e) => {
+      toast.add({ title: 'Mise à jour non installée', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    })
+  }
+
   async function check() {
     manual = true
     await commands.checkForUpdates().catch(() => {})
@@ -47,5 +61,5 @@ export const useUpdates = createSharedComposable(() => {
     events.updateStatus.listen(({ payload }) => onStatus(payload))
   }
 
-  return { status, check }
+  return { status, ready, check, restart }
 })

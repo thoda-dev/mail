@@ -7,7 +7,7 @@ use thoda_core::{AccountId, FolderRole, MessageId, ThreadId};
 use sqlx::Row;
 
 use crate::ingest::sender_label;
-use crate::{Result, Store, archived_message, visible_message};
+use crate::{Result, Store, archived_message, draft_message, visible_message};
 
 /// Recherche décomposée : chaque terme doit correspondre.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -205,6 +205,11 @@ impl Store {
             .folder
             .iter()
             .any(|w| matches!(role_named(w), Some(FolderRole::Junk | FolderRole::Trash)));
+        // Les brouillons, hors des listes, se cherchent quand on les demande.
+        let drafts = query
+            .folder
+            .iter()
+            .any(|w| role_named(w) == Some(FolderRole::Drafts));
         let sql = concat!(
             "SELECT * FROM (
                  SELECT m.id, m.thread_id, m.account_id, a.label, a.color, m.from_name, m.from_addr, m.is_from_me,
@@ -222,7 +227,9 @@ impl Store {
                                       AND sl.folder_id IN (SELECT value FROM json_each(j.value, '$.folders')))))
                    AND (?4 OR ",
             visible_message!(),
-            "))
+            " OR (?6 AND ",
+            draft_message!(),
+            ")))
              WHERE rank = 1
              ORDER BY date DESC, id DESC
              LIMIT ?5"
@@ -233,6 +240,7 @@ impl Store {
             .bind(serde_json::to_string(&folders)?)
             .bind(hidden)
             .bind(if limit == 0 { 50 } else { limit })
+            .bind(drafts)
             .fetch_all(&self.pool)
             .await?;
         Ok(rows

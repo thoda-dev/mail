@@ -235,6 +235,69 @@ async fn unread_filter_keeps_open_thread() {
     );
 }
 
+/// « Non lus d'abord » : les non lus en tête, chacun des deux groupes par date ; le fil ouvert (`keep_thread`) reste en tête une fois lu.
+#[tokio::test]
+async fn unread_first_puts_unread_mail_on_top() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let unread = |id: &str, date: i64| IncomingMessage {
+        is_unread: true,
+        ..msg(id, id, &[], date)
+    };
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[
+                msg("lu-recent", "lu-recent", &[], 400),
+                unread("non-lu-ancien", 100),
+                msg("lu-ancien", "lu-ancien", &[], 50),
+                unread("non-lu", 300),
+            ],
+        )
+        .await
+        .unwrap();
+    let subjects = |rows: Vec<crate::ListRow>| rows.into_iter().map(|r| r.subject).collect::<Vec<_>>();
+
+    assert_eq!(
+        subjects(store.list_rows(&all_threads()).await.unwrap()),
+        ["lu-recent", "non-lu", "non-lu-ancien", "lu-ancien"],
+        "par date sans l'option"
+    );
+    let grouped = ListQuery {
+        unread_first: true,
+        ..all_threads()
+    };
+    assert_eq!(
+        subjects(store.list_rows(&grouped).await.unwrap()),
+        ["non-lu", "non-lu-ancien", "lu-recent", "lu-ancien"]
+    );
+    let lines = ListQuery {
+        mode: ListMode::Lines,
+        ..grouped.clone()
+    };
+    assert_eq!(
+        subjects(store.list_rows(&lines).await.unwrap()),
+        ["non-lu", "non-lu-ancien", "lu-recent", "lu-ancien"]
+    );
+
+    let opened = store.list_rows(&grouped).await.unwrap()[1].thread_id;
+    store.mark_thread_read(opened).await.unwrap();
+    let keep = ListQuery {
+        keep_thread: Some(opened),
+        ..grouped.clone()
+    };
+    assert_eq!(
+        subjects(store.list_rows(&keep).await.unwrap()),
+        ["non-lu", "non-lu-ancien", "lu-recent", "lu-ancien"],
+        "lu pendant sa lecture, il garde sa place"
+    );
+    assert_eq!(
+        subjects(store.list_rows(&grouped).await.unwrap()),
+        ["non-lu", "lu-recent", "non-lu-ancien", "lu-ancien"]
+    );
+}
+
 #[tokio::test]
 async fn lines_mode_marks_my_messages() {
     let (store, account) = setup().await;
@@ -1036,6 +1099,39 @@ async fn refreshes_previews_cached_before_the_fix() {
             .unwrap();
     assert_eq!(indexed, 0, "le CSS n'est plus indexé");
     assert!(!store.refresh_previews().await.unwrap(), "une seule fois");
+}
+
+/// Un cache d'avant les brouillons comptait ceux-ci dans ses fils : ils sont recalculés une fois, même sans corps téléchargé.
+#[tokio::test]
+async fn threads_cached_before_drafts_are_recounted() {
+    let (store, account) = setup().await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    let draft = IncomingMessage {
+        text_plain: None,
+        ..sent_by("n", "Projet", ME, &[], 300)
+    };
+    store.ingest(&account, drafts, &[draft]).await.unwrap();
+    store.set_setting("preview_version", &8_u32).await.unwrap();
+    sqlx::query("UPDATE threads SET message_count = 1, last_date = 300")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_rows(&all_threads()).await.unwrap().len(),
+        1,
+        "l'ancien décompte"
+    );
+
+    assert!(store.refresh_previews().await.unwrap());
+    assert!(store.list_rows(&all_threads()).await.unwrap().is_empty());
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed[0].message_count, 0, "un nouveau message, pas une réponse");
 }
 
 /// Le rattachement d'un message aux fils passe par l'index des références, pas par tous les messages du compte.
@@ -2517,6 +2613,32 @@ async fn operators_narrow_the_search() {
     );
 }
 
+/// Les brouillons restent hors des résultats ordinaires, et se cherchent quand on les demande.
+#[tokio::test]
+async fn drafts_are_searched_when_asked() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Facture de mars", &[], 100)])
+        .await
+        .unwrap();
+    store
+        .ingest(
+            &account,
+            drafts,
+            &[sent_by("d", "Facture à envoyer", ME, &[], 200)],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(found(&store, "facture").await, ["Facture de mars"]);
+    assert_eq!(
+        found(&store, "dans:brouillons facture").await,
+        ["Facture à envoyer"]
+    );
+}
+
 /// Chez Gmail, un message archivé n'est plus que dans « Tous les messages » : `dans:archives` le trouve.
 #[tokio::test]
 async fn gmail_archives_are_searched_in_all_mail() {
@@ -2718,6 +2840,405 @@ fn sent_by(id: &str, subject: &str, from: &str, to: &[(&str, &str)], date: i64) 
         .map(|(name, email)| Address::new(*name, *email))
         .collect();
     m
+}
+
+/// Un brouillon n'est pas un message de son fil : ni dans la liste, ni dans le fil, ni dans Envoyés ou la recherche. Le filtre Brouillons le montre, et le fil auquel il répond le signale.
+#[tokio::test]
+async fn drafts_stay_out_of_threads_and_have_their_own_filter() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Question", &[], 100)])
+        .await
+        .unwrap();
+    let reply = IncomingMessage {
+        in_reply_to: Some("<a>".into()),
+        references: vec!["a".into()],
+        ..sent_by("r", "Re: Question", ME, &[("Julien", "julien@exemple.fr")], 200)
+    };
+    let fresh = sent_by("n", "Projet", ME, &[], 300);
+    store.ingest(&account, drafts, &[reply, fresh]).await.unwrap();
+
+    let threads = store.list_rows(&all_threads()).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!((threads[0].message_count, threads[0].date), (1, 100));
+    assert_eq!(threads[0].senders, ["Julien"]);
+    let lines = ListQuery {
+        mode: ListMode::Lines,
+        ..Default::default()
+    };
+    assert_eq!(store.list_rows(&lines).await.unwrap().len(), 1);
+    let sent = ListQuery {
+        filter: ListFilter::Sent,
+        ..all_threads()
+    };
+    assert!(
+        store.list_rows(&sent).await.unwrap().is_empty(),
+        "un brouillon n'est pas envoyé"
+    );
+    assert!(store.search("Projet", 10).await.unwrap().is_empty());
+
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    let summary: Vec<_> = listed
+        .iter()
+        .map(|r| (r.subject.as_str(), r.senders.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        [("Projet", vec![]), ("Re: Question", vec!["Julien".to_owned()])]
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|r| r.message_id.is_some() && r.from_me && !r.unread)
+    );
+    assert_eq!(
+        listed.iter().map(|r| r.message_count).collect::<Vec<_>>(),
+        [0, 1],
+        "un nouveau message, une réponse"
+    );
+    assert_eq!(
+        listed[0].draft_id.as_deref(),
+        Some("n"),
+        "reconnu par son Message-ID"
+    );
+
+    let view = store.thread(threads[0].thread_id).await.unwrap();
+    assert_eq!(view.messages.len(), 1);
+    assert_eq!(
+        view.draft.as_ref().map(|d| d.message),
+        listed[1].message_id,
+        "le fil signale sa réponse en brouillon"
+    );
+
+    // Repris, le brouillon retrouve le message auquel il répond ; jamais un brouillon, ni un autre compte.
+    assert_eq!(
+        store.message_by_header(account.id, "a").await.unwrap(),
+        Some(view.messages[0].id)
+    );
+    assert_eq!(store.message_by_header(account.id, "n").await.unwrap(), None);
+    assert_eq!(store.message_by_header(account.id + 1, "a").await.unwrap(), None);
+}
+
+/// Un brouillon réenregistré garde son `Message-ID` mais change de contenu : sa nouvelle version remplace l'ancienne dans le cache, rattachement compris.
+#[tokio::test]
+async fn the_only_remaining_version_of_a_draft_stays_even_with_an_earlier_date() {
+    let (store, account) = setup().await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    let first = IncomingMessage {
+        remote_id: "1".into(),
+        ..sent_by("d", "Projet", ME, &[], 300)
+    };
+    store.ingest(&account, drafts, &[first]).await.unwrap();
+    // Réenregistré par un client dont l'horloge retarde : l'ancien identifiant a disparu, le nouveau arrive avec une date antérieure.
+    let delta = FolderDelta {
+        present: Some(vec!["2".into()]),
+        upserts: vec![IncomingMessage {
+            remote_id: "2".into(),
+            ..sent_by("d", "Projet v2", ME, &[], 200)
+        }],
+        ..Default::default()
+    };
+    store.apply_delta(&account, drafts, &delta).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|r| (r.subject.as_str(), r.date))
+            .collect::<Vec<_>>(),
+        [("Projet v2", 200)]
+    );
+}
+
+#[tokio::test]
+async fn a_draft_with_an_earlier_date_is_read_again_once_the_previous_one_is_gone() {
+    let (store, account) = setup().await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    let first = IncomingMessage {
+        remote_id: "1".into(),
+        ..sent_by("d", "Projet", ME, &[], 300)
+    };
+    store.ingest(&account, drafts, &[first]).await.unwrap();
+    // La nouvelle version arrive avant le retrait de l'ancienne, avec une date antérieure (horloge d'un autre client).
+    let second = IncomingMessage {
+        remote_id: "2".into(),
+        ..sent_by("d", "Projet v2", ME, &[("Julien", "julien@exemple.fr")], 200)
+    };
+    store
+        .ingest(&account, drafts, std::slice::from_ref(&second))
+        .await
+        .unwrap();
+    let removal = FolderDelta {
+        present: Some(vec!["2".into()]),
+        cursor: SyncCursor {
+            uidvalidity: Some(1),
+            uidnext: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.apply_delta(&account, drafts, &removal).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+    assert_eq!(
+        store.folder_cursor(drafts).await.unwrap().uidnext,
+        Some(2),
+        "la version restante est relue à la prochaine synchro"
+    );
+
+    let next = FolderDelta {
+        present: Some(vec!["2".into()]),
+        upserts: vec![second],
+        cursor: removal.cursor.clone(),
+        ..Default::default()
+    };
+    store.apply_delta(&account, drafts, &next).await.unwrap();
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|r| (r.subject.as_str(), r.senders.clone()))
+            .collect::<Vec<_>>(),
+        [("Projet v2", vec!["Julien".to_owned()])],
+        "son contenu, plus celui de la version partie"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_draft_comes_back_if_its_newer_version_goes() {
+    let (store, account) = setup().await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    let first = IncomingMessage {
+        remote_id: "1".into(),
+        ..sent_by("d", "Projet", ME, &[], 200)
+    };
+    store
+        .ingest(&account, drafts, std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    // Nouvelle version, l'ancienne toujours sur le serveur (son retrait a échoué).
+    let second = IncomingMessage {
+        remote_id: "2".into(),
+        ..sent_by("d", "Projet v2", ME, &[], 300)
+    };
+    store.ingest(&account, drafts, &[second]).await.unwrap();
+    let shown = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(shown[0].subject, "Projet v2");
+    let source = store
+        .message_location(shown[0].message_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.remote_id, "2", "la reprise relit la version affichée");
+
+    // La nouvelle version part : l'ancienne, toujours là, est relue.
+    let removal = FolderDelta {
+        present: Some(vec!["1".into()]),
+        cursor: SyncCursor {
+            uidvalidity: Some(1),
+            uidnext: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.apply_delta(&account, drafts, &removal).await.unwrap();
+    assert_eq!(store.folder_cursor(drafts).await.unwrap().uidnext, Some(1));
+    let next = FolderDelta {
+        present: Some(vec!["1".into()]),
+        upserts: vec![first],
+        cursor: removal.cursor.clone(),
+        ..Default::default()
+    };
+    store.apply_delta(&account, drafts, &next).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(),
+        ["Projet"]
+    );
+}
+
+#[tokio::test]
+async fn an_older_copy_in_another_drafts_folder_does_not_replace_the_newer_version() {
+    let (store, account) = setup().await;
+    let other = folder(&store, &account, "Brouillons", Some(FolderRole::Drafts)).await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    let newer = IncomingMessage {
+        remote_id: "5".into(),
+        text_plain: Some("Version deux".into()),
+        ..sent_by("d", "Projet v2", ME, &[], 300)
+    };
+    store.ingest(&account, drafts, &[newer]).await.unwrap();
+    // Copie plus ancienne restée dans l'autre dossier (nettoyage raté), synchronisée après.
+    let older = IncomingMessage {
+        remote_id: "1".into(),
+        ..sent_by("d", "Projet", ME, &[], 200)
+    };
+    store.ingest(&account, other, &[older]).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|r| (r.subject.as_str(), r.date))
+            .collect::<Vec<_>>(),
+        [("Projet v2", 300)],
+        "la version récente garde son contenu et son emplacement, la copie ancienne s'y ajoute"
+    );
+    let located: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM message_locations WHERE folder_id = ?1 AND remote_id = '5'")
+            .bind(drafts)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(located, 1);
+    let source = store
+        .message_location(listed[0].message_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (source.folder_id, source.remote_id.as_str()),
+        (drafts, "5"),
+        "reprendre le brouillon relit la version affichée"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_again_draft_replaces_its_previous_version() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Question", &[], 100)])
+        .await
+        .unwrap();
+    let first = IncomingMessage {
+        remote_id: "1".into(),
+        ..sent_by("d", "Projet", ME, &[], 200)
+    };
+    store
+        .ingest(&account, drafts, std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    // Même version relue (drapeaux) : rien ne change.
+    store.ingest(&account, drafts, &[first]).await.unwrap();
+
+    let second = IncomingMessage {
+        remote_id: "2".into(),
+        in_reply_to: Some("<a>".into()),
+        references: vec!["a".into()],
+        text_plain: Some("Version deux".into()),
+        ..sent_by("d", "Re: Question", ME, &[("Julien", "julien@exemple.fr")], 300)
+    };
+    // Comme la synchro : l'ancien identifiant a disparu du dossier, le nouveau arrive dans le même lot.
+    let delta = FolderDelta {
+        present: Some(vec!["2".into()]),
+        upserts: vec![second],
+        ..Default::default()
+    };
+    store.apply_delta(&account, drafts, &delta).await.unwrap();
+    store.gc_orphans(&account).await.unwrap();
+
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (
+            listed[0].subject.as_str(),
+            listed[0].senders.clone(),
+            listed[0].date,
+            listed[0].message_count
+        ),
+        ("Re: Question", vec!["Julien".to_owned()], 300, 1),
+        "la dernière version, rattachée au fil auquel elle répond"
+    );
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    let draft = store.thread(thread).await.unwrap().draft.unwrap();
+    assert_eq!(
+        (Some(draft.message), draft.draft_id.as_str()),
+        (listed[0].message_id, "d")
+    );
+}
+
+/// Un brouillon sans `In-Reply-To` n'est pas une réponse, même rattaché à un fil par son objet « Re: » : il se reprend comme un nouveau message, pas dans la zone de réponse du fil.
+#[tokio::test]
+async fn a_draft_without_in_reply_to_is_not_a_reply() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let drafts = folder(&store, &account, "Drafts", Some(FolderRole::Drafts)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Question", &[], 100)])
+        .await
+        .unwrap();
+    store
+        .ingest(
+            &account,
+            drafts,
+            &[sent_by(
+                "d",
+                "Re: Question",
+                ME,
+                &[("Paul", "paul@exemple.fr")],
+                200,
+            )],
+        )
+        .await
+        .unwrap();
+    let listed = store
+        .list_rows(&ListQuery {
+            filter: ListFilter::Drafts,
+            ..all_threads()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed[0].message_count, 0, "un nouveau message");
+    let thread = store.list_rows(&all_threads()).await.unwrap()[0].thread_id;
+    assert_eq!(store.thread(thread).await.unwrap().draft, None);
 }
 
 async fn sent_subjects(store: &Store) -> Vec<String> {

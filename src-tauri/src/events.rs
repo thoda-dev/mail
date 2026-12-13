@@ -26,6 +26,10 @@ pub struct SyncStatus {
     pub error: Option<String>,
 }
 
+/// L'appli va se fermer : la rédaction range ses brouillons sur le serveur, puis le confirme ([`crate::quit::drafts_flushed`]).
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
+pub struct FlushDrafts;
+
 /// Progression de la mise à jour automatique.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 #[serde(tag = "state", rename_all = "camelCase")]

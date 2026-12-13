@@ -14,8 +14,19 @@ function close() {
 
 /** Réponse en cours dans le fil affiché, retrouvée par les messages du fil à chaque rechargement (fusion, nouveau message). */
 const replyKey = ref<string | null>(null)
+const toast = useToast()
 watch(() => reader.thread, (thread) => {
   replyKey.value = thread ? composer.reply(thread) : null
+  composer.shownReply = replyKey.value
+  if (!thread || !replyKey.value) return
+  // Une réponse en brouillon (ici ou dans un autre client) reprend dans la zone de réponse : celle choisie dans la liste, sinon la plus récente.
+  const chosen = composer.chosenReply?.threadId === thread.id ? composer.chosenReply.draft : null
+  if (chosen) composer.chosenReply = null
+  const wanted = chosen ?? thread.draft
+  if (!wanted) return
+  composer.loadReplyDraft(replyKey.value, wanted, { replace: chosen !== null }).catch((e) => {
+    toast.add({ title: 'Brouillon non repris', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+  })
 }, { immediate: true })
 const reply = computed(() => (replyKey.value ? composer.replies[replyKey.value] : undefined))
 

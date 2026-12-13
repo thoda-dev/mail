@@ -26,7 +26,9 @@ pub use addresses::AccountAddress;
 pub use contacts::{Contact, ContactId, RecipientSuggestion};
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
 pub use moves::{MAX_MOVE_BATCH, MoveBatch};
-pub use read::{MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadView};
+pub use read::{
+    MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadDraft, ThreadView,
+};
 pub use reply::ReplyTarget;
 pub use search::{SearchHit, SearchQuery};
 
@@ -154,13 +156,23 @@ impl DerefMut for WriteTx {
     }
 }
 
-/// Condition SQL « ce message est visible dans la liste » pour un message aliasé `m` : hors Corbeille et Spam ; « Tous les messages » (Gmail) ne compte que pour ce qui n'est ni dans la Corbeille ni dans le Spam. Macro pour composer des requêtes littérales avec `concat!`.
+/// Condition SQL « ce message est visible dans la liste » pour un message aliasé `m` : hors Corbeille et Spam ; « Tous les messages » (Gmail) ne compte que pour ce qui n'est ni dans la Corbeille ni dans le Spam. Un brouillon n'est pas un message du fil : il a son propre filtre ([`draft_message`]). Macro pour composer des requêtes littérales avec `concat!`.
 macro_rules! visible_message {
     () => {
-        "(EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all'))) OR (EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND f.role = 'all') AND NOT EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND f.role IN ('trash', 'junk'))))"
+        "((EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all'))) OR (EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND f.role = 'all') AND NOT EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id WHERE l.message_id = m.id AND f.role IN ('trash', 'junk'))))
+          AND NOT EXISTS (SELECT 1 FROM message_locations dl JOIN folders df ON df.id = dl.folder_id WHERE dl.message_id = m.id AND df.role = 'drafts'))"
     };
 }
 pub(crate) use visible_message;
+
+/// Message `m` rangé dans les brouillons, hors Corbeille et Spam.
+macro_rules! draft_message {
+    () => {
+        "(EXISTS (SELECT 1 FROM message_locations dl JOIN folders df ON df.id = dl.folder_id WHERE dl.message_id = m.id AND df.role = 'drafts')
+          AND NOT EXISTS (SELECT 1 FROM message_locations hl JOIN folders hf ON hf.id = hl.folder_id WHERE hl.message_id = m.id AND hf.role IN ('trash', 'junk')))"
+    };
+}
+pub(crate) use draft_message;
 
 /// Fil `t` archivé : aucun de ses messages dans la boîte de réception, et au moins un dans les archives. Chez Gmail, un message archivé n'est plus que dans « Tous les messages », avec ses éventuels libellés ; ceux de Envoyés et Brouillons n'en sont pas, ni ceux masqués par le spam ou la corbeille.
 macro_rules! archived_thread {

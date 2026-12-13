@@ -12,7 +12,7 @@ mod utf7;
 
 pub use config::{ImapAccountConfig, Security, ServerConfig};
 pub use discover::{Discovery, Source, discover};
-pub use parse::{attachment_of, body_of, reply_to_of};
+pub use parse::{DraftSource, attachment_of, body_of, draft_of, reply_to_of};
 pub use provider::{ImapProvider, check_login};
 
 #[cfg(test)]

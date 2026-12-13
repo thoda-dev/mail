@@ -4,7 +4,9 @@ import { useMailStore } from '../app/stores/mail'
 
 // Faux backend : un cache en mémoire et des écouteurs d'événements déclenchables à la main.
 const backend = vi.hoisted(() => ({
-  rows: [] as { threadId: number }[],
+  rows: [] as { threadId: number, unread?: boolean }[],
+  /** Ordre et fil gardé des relectures de la liste, dans l'ordre. */
+  listedOrders: [] as { unreadFirst?: boolean, keepThread?: number | null }[],
   accounts: [] as { id: number }[],
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
   /** Appelé pendant la lecture initiale de la liste, après la prise de l'instantané. */
@@ -67,6 +69,7 @@ vi.mock('~/bindings', () => {
       listRows: async (query: { accounts: number[] | null, filter: string }) => {
         backend.listedAccounts.push(query.accounts)
         backend.listedFilters.push(query.filter)
+        backend.listedOrders.push({ unreadFirst: (query as { unreadFirst?: boolean }).unreadFirst, keepThread: (query as { keepThread?: number | null }).keepThread })
         const snapshot = [...backend.rows]
         const hook = backend.duringFirstRead
         backend.duringFirstRead = null
@@ -101,6 +104,7 @@ describe('useMailStore.init', () => {
     backend.beforeSyncStates = null
     backend.listedAccounts = []
     backend.listedFilters = []
+    backend.listedOrders = []
     backend.prefsAccounts = null
     backend.removalGate = null
     backend.prefsGate = null
@@ -155,6 +159,52 @@ describe('useMailStore.init', () => {
     expect(backend.listedFilters.at(-1)).toBe('unread')
     backend.saves[0]!.done()
     await changing
+  })
+
+  it('« non lus d’abord » demande la liste triée et la coupe en deux sections, sauf avec le filtre Non lus', async () => {
+    backend.rows = [{ threadId: 1, unread: true }, { threadId: 2, unread: false }]
+    const mail = useMailStore()
+    await mail.init()
+    expect(mail.sections).toBeNull()
+
+    const changing = mail.setUnreadFirst(true)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(backend.listedOrders.at(-1)?.unreadFirst).toBe(true)
+    expect(mail.sections?.map(s => [s.label, s.rows.map(r => r.threadId)])).toEqual([['Non lus', [1]], ['Lus', [2]]])
+    backend.saves[0]!.done()
+    await changing
+
+    const filtering = mail.setFilter('unread')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(backend.listedOrders.at(-1)?.unreadFirst).toBe(false)
+    expect(mail.sections).toBeNull()
+    backend.saves[1]!.done()
+    await filtering
+  })
+
+  it('un fil non lu ouvert reste dans les non lus une fois lu ; un fil déjà lu ouvert ne remonte pas', async () => {
+    backend.rows = [{ threadId: 1, unread: true }, { threadId: 2, unread: false }]
+    const mail = useMailStore()
+    await mail.init()
+    const changing = mail.setUnreadFirst(true)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    backend.saves[0]!.done()
+    await changing
+
+    mail.keepThread = 1
+    backend.rows = [{ threadId: 1, unread: false }, { threadId: 2, unread: false }]
+    await mail.refresh()
+    expect(backend.listedOrders.at(-1)?.keepThread).toBe(1)
+    expect(mail.sections?.map(s => [s.label, s.rows.map(r => r.threadId)])).toEqual([['Non lus', [1]], ['Lus', [2]]])
+
+    // Un fil déjà lu ouvert sans fermer le premier : la liste se relit d'elle-même, et ses sections suivent l'ordre des lignes en attendant.
+    const reads = backend.listedOrders.length
+    mail.keepThread = 2
+    expect(mail.sections?.map(s => [s.label, s.rows.map(r => r.threadId)])).toEqual([['Non lus', [1]], ['Lus', [2]]])
+    backend.rows = [{ threadId: 2, unread: false }, { threadId: 1, unread: false }]
+    await vi.waitFor(() => expect(backend.listedOrders.length).toBeGreaterThan(reads))
+    expect(backend.listedOrders.at(-1)?.keepThread).toBeNull()
+    await vi.waitFor(() => expect(mail.sections?.map(s => [s.label, s.rows.map(r => r.threadId)])).toEqual([['Lus', [2, 1]]]))
   })
 
   it('garde l’erreur de synchro d’un compte jusqu’à la prochaine passe réussie', async () => {

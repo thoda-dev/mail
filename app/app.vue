@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { commands, events } from '~/bindings'
 import type { Account_Serialize } from '~/bindings'
+import { unsavedWarning } from '~/stores/composer'
 
 const mail = useMailStore()
 const reader = useReaderStore()
@@ -23,18 +25,21 @@ function askRemove(account: Account_Serialize) {
 
 useNativeTheme()
 useUpdates()
+useDockBadge(() => mail.unreadByAccount)
 
 const overlays = useOverlay().overlays
 /** Une fenêtre ouverte (confirmations comprises) garde ses touches : Échap la ferme sans fermer la lecture. */
 const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || contactsOpen.value || sendingAddressesOpen.value || overlays.some(o => o.isOpen))
 
 const filing = useFiling()
+const openRow = useOpenRow()
+const shown = useShown()
+const confirm = useConfirm()
 
 /** Fil suivant ou précédent de la liste, ouvert à la place de l'actuel. */
 function openNeighbour(delta: 1 | -1) {
-  const open = reader.thread ? { threadId: reader.thread.id, messageId: reader.focusId } : null
-  const row = neighbourRow(mail.rows, open, delta)
-  if (row) void reader.open(row.threadId, row.messageId)
+  const row = neighbourRow(mail.rows, shownPosition(mail.rows, shown.value), delta)
+  if (row) void openRow(row)
 }
 
 function showGroup(key: number) {
@@ -80,6 +85,17 @@ onMounted(async () => {
   await reader.init()
   // Pour proposer d'enregistrer les inconnus d'un message ; sans le carnet, rien n'est perdu.
   void useContactsStore().load().catch(() => {})
+  // L'appli se ferme : ce qui attend son enregistrement automatique est rangé d'abord.
+  await events.flushDrafts.listen(async () => {
+    const unsaved = await composer.flushDrafts().catch(() => 1)
+    if (unsaved) {
+      // L'utilisateur décide : la fermeture n'attend plus son délai.
+      await commands.cancelQuit()
+      const leave = await confirm({ title: 'Quitter sans enregistrer ?', description: unsavedWarning(unsaved), confirmLabel: 'Quitter quand même', color: 'error' })
+      if (!leave) return
+    }
+    await commands.draftsFlushed()
+  })
 })
 onBeforeUnmount(() => {
   reader.dispose()

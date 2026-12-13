@@ -62,13 +62,26 @@ async function loadDemo() {
     </div>
 
     <template v-if="mail.rows.length">
-      <MailRow
-        v-for="row in mail.rows"
-        :key="row.messageId ?? row.threadId"
-        :row="row"
-        :expanded="row.messageId === null && expanded === row.threadId"
-        @toggle="expanded = expanded === row.threadId ? null : row.threadId"
-      />
+      <section
+        v-for="section in mail.sections ?? [{ key: 'all', label: null, rows: mail.rows }]"
+        :key="section.key"
+        :aria-label="section.label ?? undefined"
+      >
+        <h2
+          v-if="section.label"
+          class="sticky top-0 z-10 flex items-baseline gap-2 border-b border-muted bg-default/95 px-5 py-1.5 text-xs font-semibold text-muted backdrop-blur"
+        >
+          {{ section.label }}
+          <span class="font-normal">{{ section.rows.length }}</span>
+        </h2>
+        <MailRow
+          v-for="row in section.rows"
+          :key="row.messageId ?? row.threadId"
+          :row="row"
+          :expanded="row.messageId === null && expanded === row.threadId"
+          @toggle="expanded = expanded === row.threadId ? null : row.threadId"
+        />
+      </section>
     </template>
 
     <div
@@ -116,6 +129,13 @@ async function loadDemo() {
       class="mx-5 my-16 text-center text-muted"
     >
       Rien de non lu dans les comptes affichés.
+    </p>
+
+    <p
+      v-else-if="mail.ready && mail.prefs.filter === 'drafts'"
+      class="mx-5 my-16 text-center text-muted"
+    >
+      Aucun brouillon dans les comptes affichés. Ce que tu écris s’y range tout seul, sur le serveur.
     </p>
 
     <p

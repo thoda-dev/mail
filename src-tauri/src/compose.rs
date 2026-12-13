@@ -47,6 +47,8 @@ pub struct Draft {
     pub attachments: Vec<String>,
     /// Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale.
     pub from: Option<String>,
+    /// Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement. L'envoi ne s'en sert pas : l'interface le retire une fois le message parti.
+    pub draft_id: Option<String>,
 }
 
 /// Prépare la réponse à un message : à qui, sous quel objet.
@@ -94,7 +96,7 @@ async fn fetch_reply_to(state: &AppState, message: MessageId, target: &ReplyTarg
 }
 
 /// Adresses d'envoi du compte, en plus de sa principale.
-async fn own_addresses(state: &AppState, account: AccountId) -> CmdResult<Vec<AccountAddress>> {
+pub(crate) async fn own_addresses(state: &AppState, account: AccountId) -> CmdResult<Vec<AccountAddress>> {
     Ok(state
         .store
         .account_addresses()
@@ -198,11 +200,12 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
         .send(&message)
         .await
         .map_err(|e| format!("Envoi impossible : {e}"))?;
+    let warning = report
+        .sent_copy_error
+        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e})."));
     // La copie rangée dans Envoyés rejoint le fil à cette passe.
     state.engine.sync_now(account.id);
-    Ok(report
-        .sent_copy_error
-        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e}).")))
+    Ok(warning)
 }
 
 /// Le message auquel on répond est bien celui que l'interface a montré, et il appartient au compte d'envoi.
@@ -219,7 +222,7 @@ pub fn check_target(account: &Account, draft: &Draft, target: Option<&ReplyTarge
     Ok(())
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     Local::now().timestamp()
 }
 
@@ -245,11 +248,6 @@ pub fn outgoing(
         })
     });
     let body = compose(&draft.body, signature, quote.as_ref());
-    let domain = from
-        .email
-        .rsplit_once('@')
-        .map_or("thoda.dev", |(_, d)| d)
-        .to_owned();
     let mut references = target.map(|t| t.references.clone()).unwrap_or_default();
     if let Some(t) = target
         && !references.contains(&t.message_id)
@@ -257,7 +255,7 @@ pub fn outgoing(
         references.push(t.message_id.clone());
     }
     Ok(OutgoingMessage {
-        message_id: format!("{}@{domain}", uuid::Uuid::new_v4().simple()),
+        message_id: new_message_id(&from),
         date,
         from,
         to,
@@ -270,6 +268,12 @@ pub fn outgoing(
         html: body.html,
         attachments: vec![],
     })
+}
+
+/// `Message-ID` neuf, au domaine de l'expéditeur.
+pub fn new_message_id(from: &Address) -> String {
+    let domain = from.email.rsplit_once('@').map_or("thoda.dev", |(_, d)| d);
+    format!("{}@{domain}", uuid::Uuid::new_v4().simple())
 }
 
 fn addresses(list: &[String]) -> CmdResult<Vec<Address>> {
@@ -403,6 +407,7 @@ mod tests {
             reply_to_header: Some("b@exemple.fr".into()),
             attachments: vec![],
             from: None,
+            draft_id: None,
         }
     }
 

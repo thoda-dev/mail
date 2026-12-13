@@ -1,13 +1,17 @@
 mod accounts;
 mod attachments;
+#[cfg(target_os = "macos")]
+mod bundle;
 mod commands;
 mod compose;
 mod credentials;
+mod drafts;
 mod events;
 mod filing;
 mod groups;
 mod people;
 mod prefs;
+mod quit;
 mod reading;
 mod state;
 mod updater;
@@ -66,6 +70,11 @@ fn specta_builder() -> Builder<tauri::Wry> {
             filing::blocked_senders,
             compose::reply_draft,
             compose::send_message,
+            drafts::save_draft,
+            drafts::discard_draft,
+            drafts::open_draft,
+            quit::drafts_flushed,
+            quit::cancel_quit,
             compose::account_signature,
             compose::set_account_signature,
             compose::signature_preview,
@@ -80,6 +89,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             events::AccountsChanged,
             events::SyncStatus,
             events::UpdateStatus,
+            events::FlushDrafts,
         ])
         // Identifiants SQLite et dates Unix : très loin de 2^53, sans perte en JS.
         .dangerously_cast_bigints_to_number()
@@ -145,11 +155,13 @@ pub fn run() {
                 picked_files: Default::default(),
             };
             attachments::drop_legacy_cache(app.handle());
+            attachments::drop_draft_files(app.handle());
             for account in tauri::async_runtime::block_on(state.store.accounts())? {
                 state.start_sync(account);
             }
             app.manage(state);
             app.manage(updater::PendingUpdate::default());
+            app.manage(quit::Quit::default());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 match handle.state::<AppState>().store.refresh_previews().await {
@@ -195,11 +207,26 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("démarrage de l'application");
 
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|handle, event| match event {
+        // Fenêtre fermée ou ⌘Q : les brouillons se rangent d'abord.
+        RunEvent::WindowEvent {
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } => {
+            if quit::hold(handle) {
+                api.prevent_close();
+            }
+        }
+        RunEvent::ExitRequested { api, .. } => {
+            if quit::hold(handle) {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             handle.state::<AppState>().engine.stop_all();
             updater::install_pending(handle);
         }
+        _ => {}
     });
 }
 

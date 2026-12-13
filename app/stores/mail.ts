@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import type { UnlistenFn } from '@tauri-apps/api/event'
@@ -13,6 +13,7 @@ export const useMailStore = defineStore('mail', () => {
     accounts: null,
     filter: 'all',
     mode: 'threads',
+    unreadFirst: false,
     drawerWidth: 560,
     drawerPinned: false,
     updateChannel: 'stable',
@@ -27,6 +28,13 @@ export const useMailStore = defineStore('mail', () => {
   const syncing = ref(new Set<number>())
   /** Fil ouvert dans le drawer : il reste dans la liste « Non lus » jusqu'à sa fermeture. */
   const keepThread = ref<number | null>(null)
+  /** Fil ouvert alors qu'il était non lu : avec « non lus d'abord », il garde sa place parmi les non lus jusqu'à sa fermeture. Un fil déjà lu qu'on ouvre ne remonte pas. */
+  const keptUnread = ref<number | null>(null)
+  watch(keepThread, (id) => {
+    keptUnread.value = id !== null && rows.value.some(r => r.threadId === id && r.unread) ? id : null
+  }, { flush: 'sync' })
+  /** Fil maintenu de la dernière relecture : les sections suivent l'ordre des lignes reçues, pas un fil maintenu que la liste ne reflète pas encore. */
+  const rowsKept = ref<number | null>(null)
   /** Dernière erreur de synchro par compte : affichée jusqu'à la prochaine passe réussie. */
   const syncErrors = ref<Record<number, string>>({})
   /** Fin de la dernière passe réussie de chaque compte (ms), depuis le lancement. */
@@ -36,6 +44,15 @@ export const useMailStore = defineStore('mail', () => {
   /** Toutes mes adresses, principales et d'envoi, en minuscules. */
   const myEmails = computed(() => new Set([...accounts.value.map(a => a.email), ...addresses.value.map(a => a.email)].map(e => e.toLowerCase())))
   const hasDemo = computed(() => accounts.value.some(a => a.kind === 'demo'))
+  /** « Non lus d'abord » s'applique : le filtre Non lus n'a que des non lus, et les brouillons sont tous lus. */
+  const unreadFirst = computed(() => prefs.value.unreadFirst && prefs.value.filter !== 'unread' && prefs.value.filter !== 'drafts')
+  /** Sections « Non lus » puis « Lus », dans l'ordre de la liste (trié par Rust) ; null sans « non lus d'abord ». */
+  const sections = computed(() => {
+    if (!unreadFirst.value) return null
+    const unread = rows.value.filter(r => r.unread || r.threadId === rowsKept.value)
+    const read = rows.value.filter(r => !(r.unread || r.threadId === rowsKept.value))
+    return [{ key: 'unread', label: 'Non lus', rows: unread }, { key: 'read', label: 'Lus', rows: read }].filter(s => s.rows.length > 0)
+  })
   const selectedAccounts = computed(() => {
     const ids = prefs.value.accounts
     return ids ? accounts.value.filter(a => ids.includes(a.id)) : accounts.value
@@ -48,12 +65,14 @@ export const useMailStore = defineStore('mail', () => {
     const current = ++lastRefresh
     try {
       const accountIds = prefs.value.accounts
+      const kept = keptUnread.value
       const [list, unread, perAccount] = await Promise.all([
         commands.listRows({
           accounts: accountIds,
           filter: prefs.value.filter,
           mode: prefs.value.mode,
-          keepThread: keepThread.value,
+          keepThread: prefs.value.filter === 'unread' ? keepThread.value : kept,
+          unreadFirst: unreadFirst.value,
           limit: 500,
         }),
         commands.unreadCount(accountIds),
@@ -61,6 +80,7 @@ export const useMailStore = defineStore('mail', () => {
       ])
       if (current !== lastRefresh) return
       rows.value = list
+      rowsKept.value = kept
       unreadCount.value = unread
       unreadByAccount.value = perAccount
       error.value = null
@@ -72,6 +92,11 @@ export const useMailStore = defineStore('mail', () => {
 
   // Un événement par dossier synchronisé : on regroupe les relectures.
   const refreshSoon = useDebounceFn(refresh, 80)
+
+  // Le fil maintenu change l'ordre de la liste triée : elle se relit, même si le fil ouvert ensuite ne change rien au cache.
+  watch(keptUnread, () => {
+    if (unreadFirst.value) void refresh()
+  })
 
   async function refreshAccounts() {
     const [list, groupList, addressList] = await Promise.all([commands.listAccounts(), commands.listGroups(), commands.listAccountAddresses()])
@@ -137,6 +162,10 @@ export const useMailStore = defineStore('mail', () => {
 
   async function setMode(mode: ListMode) {
     await applyPrefs({ mode })
+  }
+
+  async function setUnreadFirst(unreadFirst: boolean) {
+    await applyPrefs({ unreadFirst })
   }
 
   /** Synchronise tout de suite les comptes donnés, tous par défaut. */
@@ -235,7 +264,7 @@ export const useMailStore = defineStore('mail', () => {
 
   return {
     ready, error, prefs, accounts, groups, addresses, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
-    hasAccounts, hasDemo, selectedAccounts, myEmails,
-    init, dispose, refresh, setFilter, setAccounts, setMode, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
+    hasAccounts, hasDemo, selectedAccounts, myEmails, sections,
+    init, dispose, refresh, setFilter, setAccounts, setMode, setUnreadFirst, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
   }
 })
