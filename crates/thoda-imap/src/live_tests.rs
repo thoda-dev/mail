@@ -372,3 +372,153 @@ async fn live_messages_move_between_inbox_archive_and_junk() {
     assert_eq!(count(&mut admin, "INBOX").await, 1);
     assert_eq!(count(&mut admin, &archive.remote_name).await, 0);
 }
+
+fn draft(id: &str, body: &str) -> String {
+    format!(
+        "From: moi@exemple.fr\r\nSubject: Brouillon\r\nMessage-ID: <{id}>\r\n\
+         Date: Tue, 1 Dec 2026 10:00:00 +0100\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+    )
+}
+
+/// Un brouillon enregistré remplace sa version précédente, et part du serveur une fois supprimé. Un autre brouillon dont l'identifiant contient le sien n'est pas touché.
+#[tokio::test]
+async fn live_a_draft_is_replaced_then_deleted() {
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    admin
+        .append("Drafts", None, None, draft("xd1@exemple.fr", "autre"))
+        .await
+        .unwrap();
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+
+    provider
+        .save_draft_raw("d1@exemple.fr", draft("d1@exemple.fr", "v1").as_bytes())
+        .await
+        .unwrap();
+    provider
+        .save_draft_raw("d1@exemple.fr", draft("d1@exemple.fr", "v2").as_bytes())
+        .await
+        .unwrap();
+    admin.select("Drafts").await.unwrap();
+    // HEADER et BODY de Dovecot trouvent aussi des chaînes voisines : le contenu fait foi.
+    assert_eq!(
+        admin.uid_search("UNDELETED").await.unwrap().len(),
+        2,
+        "une version, plus l'autre brouillon"
+    );
+    assert!(
+        admin
+            .uid_search("UNDELETED BODY \"v1\"")
+            .await
+            .unwrap()
+            .is_empty(),
+        "l'ancienne version est partie"
+    );
+    let latest = admin.uid_search("UNDELETED BODY \"v2\"").await.unwrap();
+    assert_eq!(latest.len(), 1, "la dernière version est là");
+    assert!(
+        admin.uid_search("DRAFT SEEN").await.unwrap().is_superset(&latest),
+        "marquée brouillon et lue"
+    );
+    assert_eq!(
+        admin.uid_search("ALL").await.unwrap().len(),
+        2,
+        "l'ancienne version est effacée, pas seulement marquée"
+    );
+
+    provider.delete_draft("d1@exemple.fr").await.unwrap();
+    admin.select("Drafts").await.unwrap();
+    assert_eq!(
+        admin.uid_search("ALL").await.unwrap().len(),
+        1,
+        "seul l'autre reste"
+    );
+    provider.delete_draft("d1@exemple.fr").await.unwrap();
+}
+
+/// Un brouillon de l'appli fait l'aller-retour : rangé, synchronisé depuis Brouillons, relu tel qu'écrit, copie cachée comprise.
+#[tokio::test]
+async fn live_a_draft_comes_back_as_written() {
+    use crate::smtp::tests::outgoing;
+
+    let Some(server) = server() else { return };
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+    let message = outgoing();
+    provider.save_draft(&message).await.unwrap();
+
+    let drafts = provider
+        .list_folders()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.role == Some(FolderRole::Drafts))
+        .unwrap();
+    let delta = provider
+        .sync_folder(&drafts, &SyncCursor::default())
+        .await
+        .unwrap();
+    assert_eq!(delta.upserts.len(), 1);
+    let synced = &delta.upserts[0];
+    assert_eq!(synced.message_id, "abc@exemple.fr");
+    assert!(!synced.is_unread, "un brouillon est lu");
+
+    let raw = provider
+        .fetch_raw(&drafts, &synced.remote_id, None)
+        .await
+        .unwrap();
+    let read = crate::parse::draft_of(&raw).unwrap();
+    assert_eq!((read.to, read.bcc), (message.to, message.bcc));
+    assert_eq!(read.text.trim_end(), message.text.trim_end());
+
+    provider.delete_draft("abc@exemple.fr").await.unwrap();
+    let after = provider
+        .sync_folder(&drafts, &SyncCursor::default())
+        .await
+        .unwrap();
+    assert!(after.upserts.is_empty(), "parti du serveur");
+}
+
+/// Sans UIDPLUS, un brouillon retiré reste marqué supprimé sur le serveur : la synchro des brouillons l'ignore, sans rien effacer.
+#[tokio::test]
+async fn live_a_draft_marked_deleted_is_not_synced() {
+    let Some(server) = server() else { return };
+    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    admin
+        .append("Drafts", None, None, draft("garde@exemple.fr", "garde"))
+        .await
+        .unwrap();
+    admin
+        .append("Drafts", None, None, draft("parti@exemple.fr", "parti"))
+        .await
+        .unwrap();
+    admin.select("Drafts").await.unwrap();
+    let _: Vec<_> = admin
+        .uid_store("2", "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+    let provider = ImapProvider::new(server.clone(), PASSWORD.into());
+    let drafts = provider
+        .list_folders()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.role == Some(FolderRole::Drafts))
+        .unwrap();
+    let delta = provider
+        .sync_folder(&drafts, &SyncCursor::default())
+        .await
+        .unwrap();
+    assert_eq!(delta.present, Some(vec!["1".to_owned()]));
+    let ids: Vec<_> = delta.upserts.iter().map(|m| m.message_id.as_str()).collect();
+    assert_eq!(ids, ["garde@exemple.fr"]);
+    admin.select("Drafts").await.unwrap();
+    assert_eq!(
+        admin.uid_search("ALL").await.unwrap().len(),
+        2,
+        "rien n'est effacé"
+    );
+}

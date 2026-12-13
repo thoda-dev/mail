@@ -66,6 +66,18 @@ pub trait MailProvider: Send + Sync {
 
     async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError>;
 
+    /// Range le brouillon dans le dossier des brouillons, à la place de ses versions précédentes (même `Message-ID`). Il peut n'avoir encore aucun destinataire. Par défaut : pas de brouillons sur le serveur, ils restent dans l'appli.
+    async fn save_draft(&self, message: &OutgoingMessage) -> Result<(), ProviderError> {
+        let _ = message;
+        Err(ProviderError::Unsupported)
+    }
+
+    /// Retire du serveur toutes les versions du brouillon `message_id` (envoyé ou abandonné).
+    async fn delete_draft(&self, message_id: &str) -> Result<(), ProviderError> {
+        let _ = message_id;
+        Err(ProviderError::Unsupported)
+    }
+
     /// Flux d'indices de changement (IDLE pour IMAP). Un flux muet est valide : le moteur synchronise aussi à intervalle régulier.
     fn watch(&self) -> BoxStream<'static, WatchHint>;
 }

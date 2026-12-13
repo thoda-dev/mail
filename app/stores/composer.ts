@@ -1,7 +1,7 @@
 import { ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { commands } from '~/bindings'
-import type { PickedFile } from '~/bindings'
+import type { PickedFile, ResumedDraft_Serialize, ThreadDraft } from '~/bindings'
 import { formatAddress } from '~/utils/address'
 import { useMailStore } from './mail'
 
@@ -24,13 +24,37 @@ export type ComposeDraft = {
   /** Réponse : messages de son fil, vus à son dernier affichage. Elle est retrouvée par leur `Message-ID`, pas par l'identifiant SQLite du fil. */
   thread: { id: number, messageId: string }[]
   attachments: PickedFile[]
+  /** Brouillon rangé sur le serveur (son `Message-ID`) : remplacé à chaque enregistrement, retiré à l'envoi. */
+  draftId: string | null
+  /** Compte où ce brouillon est rangé : changer de compte d'envoi l'y laisse jusqu'au prochain enregistrement. */
+  draftAccount: number | null
+  /** Dernier enregistrement réussi sur le serveur (ms). */
+  savedAt: number | null
+  saveError: string | null
 }
+
+/** Début du message d'une copie restée sur le serveur (compte quitté, réponse fusionnée). */
+const LEFT_BEHIND = 'Une ancienne copie du brouillon est restée sur le serveur'
+/** Brouillon envoyé ou abandonné dont la copie est encore listée. */
+const ALREADY_GONE = 'Ce brouillon a déjà été envoyé ou supprimé : seule sa copie est restée sur le serveur.'
+/** Brouillon passé sur un compte qui ne garde pas de brouillons. */
+const NOT_KEPT = 'Ce compte ne garde pas de brouillons sur le serveur : seule une version précédente reste, sur l’autre compte.'
 
 /** Au-delà, la plupart des serveurs refusent le message. */
 export const MAX_ATTACHMENTS = 25 * 1024 * 1024
 
 export function emptyDraft(accountId: number | null): ComposeDraft {
-  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], thread: [] }
+  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], thread: [], draftId: null, draftAccount: null, savedAt: null, saveError: null }
+}
+
+/** Brouillon relu sur le serveur, en rédaction. */
+function fromResumed(d: ResumedDraft_Serialize): ComposeDraft {
+  return { ...emptyDraft(d.accountId), from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, replyTo: d.replyTo, replyToHeader: d.replyToHeader, attachments: d.attachments, draftId: d.draftId, draftAccount: d.accountId }
+}
+
+/** Quelque chose mérite d'être gardé. */
+function hasContent(d: ComposeDraft): boolean {
+  return d.body.trim() !== '' || d.subject.trim() !== '' || d.to.length + d.cc.length + d.bcc.length > 0 || d.attachments.length > 0
 }
 
 /** Ce que le backend reçoit d'un brouillon, copié : il ne bouge plus pendant l'envoi. */
@@ -46,13 +70,19 @@ function toSend(draft: ComposeDraft, accountId: number) {
     replyTo: draft.replyTo,
     replyToHeader: draft.replyToHeader,
     attachments: draft.attachments.map(a => a.path),
+    draftId: draft.draftId,
   }
+}
+
+/** Contenu d'un brouillon, pour savoir s'il a changé depuis son dernier enregistrement. */
+function contentOf(draft: ComposeDraft, accountId: number): string {
+  return JSON.stringify({ ...toSend(draft, accountId), draftId: undefined })
 }
 
 /** Fil tel que la rédaction le voit : son compte et ses messages, avec leur `Message-ID`. */
 export type ReplyThread = { accountId: number, messages: { id: number, messageId: string }[] }
 
-/** Rédaction : la réponse de chaque fil et le nouveau message. Les brouillons restent en mémoire tant que l'appli est ouverte. */
+/** Rédaction : la réponse de chaque fil et le nouveau message. Les brouillons se rangent aussi sur le serveur ([`saveDraft`]), d'où ils se reprennent. */
 export const useComposerStore = defineStore('composer', () => {
   const mail = useMailStore()
   /** Le drawer montre le nouveau message plutôt qu'un fil. */
@@ -68,17 +98,329 @@ export const useComposerStore = defineStore('composer', () => {
     if (!fresh.value || !mail.accounts.some(a => a.id === fresh.value?.accountId)) {
       fresh.value = emptyDraft(mail.selectedAccounts[0]?.id ?? mail.accounts[0]?.id ?? null)
     }
+    resumes++
     composingNew.value = true
   }
 
   function closeNew() {
+    // Une reprise de brouillon encore en lecture ne doit pas rouvrir la rédaction ensuite.
+    resumes++
     composingNew.value = false
   }
 
-  function discardNew() {
+  /** Nouveau message abandonné : retiré d'ici et du serveur. Une reprise de brouillon encore en lecture ne rouvre pas la rédaction ensuite. */
+  async function discardNew() {
+    const draft = fresh.value
+    resumes++
+    dropNew()
+    if (draft) await discard(draft)
+  }
+
+  /** Retiré d'ici seulement : parti, ou son compte n'existe plus. */
+  function dropNew() {
+    if (fresh.value) finished.add(fresh.value)
     fresh.value = null
     composingNew.value = false
   }
+
+  /** Réponse abandonnée : la zone de réponse se vide, son brouillon quitte le serveur. */
+  async function discardReply(key: string) {
+    const draft = replies.value[key]
+    if (!draft) return
+    replies.value[key] = { ...emptyDraft(draft.accountId), ready: false, thread: draft.thread }
+    await discard(draft)
+  }
+
+  /** Retire le brouillon du serveur, avec ses copies restées sur les comptes quittés : une copie qui y reste se signale par une erreur. */
+  async function discard(draft: ComposeDraft) {
+    finished.add(draft)
+    await inFlight.get(draft)
+    try {
+      if (draft.draftId && draft.draftAccount !== null) {
+        // Noté parti seulement une fois retiré : sinon, toujours dans la liste, il doit pouvoir être repris.
+        await commands.discardDraft(draft.draftAccount, draft.draftId)
+        goneDrafts.add(draft.draftId)
+      }
+    }
+    finally {
+      leaveUncertain(draft)
+      await retireLeftBehind(draft)
+    }
+    const left = leftWarning(draft)
+    if (left) throw new Error(left)
+  }
+
+  /** Brouillons envoyés ou abandonnés : le cache peut les montrer encore un moment, ils ne sont pas repris. */
+  const goneDrafts = new Set<string>()
+
+  /** Contenu du dernier enregistrement de chaque brouillon. */
+  const lastSaved = new WeakMap<ComposeDraft, string>()
+  /** Enregistrement en cours de chaque brouillon : le suivant l'attend, pour reprendre son identifiant. */
+  const inFlight = new WeakMap<ComposeDraft, Promise<void>>()
+  /** Envoyés ou abandonnés : un enregistrement en retard ne doit pas les remettre sur le serveur. */
+  const finished = new WeakSet<ComposeDraft>()
+
+  /** Range le brouillon sur le serveur s'il a changé depuis son dernier enregistrement. Un échec reste noté sur le brouillon ; le suivant réessaie. */
+  function saveDraft(draft: ComposeDraft): Promise<void> {
+    if (finished.has(draft) || sendingDrafts.has(draft)) return Promise.resolve()
+    const next = (inFlight.get(draft) ?? Promise.resolve()).then(() => persist(draft))
+    inFlight.set(draft, next)
+    void next.finally(() => {
+      if (inFlight.get(draft) === next) inFlight.delete(draft)
+    })
+    return next
+  }
+
+  async function persist(draft: ComposeDraft) {
+    const accountId = draft.accountId
+    // Une réponse sans ses destinataires partirait comme un nouveau message.
+    if (accountId === null || !draft.ready || finished.has(draft)) return
+    const uncertain = uncertainCopies.get(draft)
+    if (uncertain && uncertain.account !== accountId) {
+      // Compte de nouveau changé : la copie peut-être rangée sur celui quitté est à retirer.
+      leaveBehind(draft, uncertain)
+      uncertainCopies.delete(draft)
+    }
+    if (!draft.draftId && !written(draft)) return
+    const content = contentOf(draft, accountId)
+    // Rangé sur un autre compte (compte d'envoi changé) : un nouveau brouillon ici, l'ancien retiré de là-bas.
+    const moved = draft.draftId !== null && draft.draftAccount !== null && draft.draftAccount !== accountId
+      ? { account: draft.draftAccount, id: draft.draftId }
+      : null
+    // Le contenu comprend le compte : en changer suffit à réenregistrer. Revenu à la version déjà sur le serveur, un échec d'entre-temps (sur un autre compte) n'est plus à signaler, et les copies restées se retirent.
+    if (lastSaved.get(draft) === content) {
+      if (keptOnServer(draft)) {
+        await retireLeftBehind(draft)
+        draft.saveError = leftWarning(draft)
+      }
+      return
+    }
+    try {
+      const saved = await commands.saveDraft({ ...toSend(draft, accountId), draftId: moved ? uncertainCopies.get(draft)?.id ?? null : draft.draftId })
+      const id = saved.draftId
+      if (moved && saved.failure) {
+        // La copie a pu être rangée ici : son identifiant sert au prochain essai, qui la remplace. L'ancienne reste là-bas d'ici là.
+        if (id) uncertainCopies.set(draft, { account: accountId, id })
+        draft.saveError = saved.failure
+        return
+      }
+      uncertainCopies.delete(draft)
+      if (moved && !id) {
+        // Le nouveau compte ne garde pas de brouillons (démonstration) : la copie reste sur l'ancien, seule à survivre à un redémarrage. La version courante n'est rangée nulle part.
+        draft.savedAt = null
+        draft.saveError = leftWarning(draft) ?? NOT_KEPT
+        lastSaved.set(draft, content)
+        return
+      }
+      // Sans identifiant, le compte ne garde pas de brouillons sur le serveur (démonstration) : rien à signaler.
+      draft.draftId = id ?? draft.draftId
+      draft.draftAccount = draft.draftId ? accountId : null
+      if (saved.failure) {
+        // La copie a pu être rangée : l'identifiant est gardé, et le prochain essai la remplace. La version confirmée avant n'est peut-être plus celle du serveur : le prochain essai a lieu même pour revenir à elle.
+        draft.saveError = saved.failure
+        lastSaved.delete(draft)
+        return
+      }
+      if (id) draft.savedAt = Date.now()
+      draft.saveError = leftWarning(draft)
+      lastSaved.set(draft, content)
+    }
+    catch (e) {
+      draft.saveError = String(e)
+      return
+    }
+    if (moved) leaveBehind(draft, moved)
+    // Les autres copies (compte quitté, réponse fusionnée) ne se retirent qu'une fois la version courante rangée : jusque-là, elles gardent ce qu'elle reprend.
+    await retireLeftBehind(draft)
+  }
+
+  /** Réponse fusionnée dans `kept` : ses copies sur le serveur, celle de son enregistrement en cours comprise, sont retirées avec `kept` (envoi, abandon), ou une fois la réponse fusionnée rangée sur le serveur. */
+  function absorb(kept: ComposeDraft, absorbed: ComposeDraft) {
+    finished.add(absorbed)
+    const transfer = (inFlight.get(absorbed) ?? Promise.resolve()).catch(() => {}).then(() => {
+      if (absorbed.draftId && absorbed.draftAccount !== null) leaveBehind(kept, { account: absorbed.draftAccount, id: absorbed.draftId })
+      leaveUncertain(absorbed)
+      for (const copy of leftBehind.get(absorbed) ?? []) leaveBehind(kept, copy)
+    })
+    // Ce qui attend `kept` (enregistrement, envoi, abandon) attend aussi le transfert.
+    const next = Promise.all([inFlight.get(kept), transfer]).then(() => {})
+    inFlight.set(kept, next)
+    void next.finally(() => {
+      if (inFlight.get(kept) === next) inFlight.delete(kept)
+    })
+  }
+
+  /** Copie d'un enregistrement au résultat incertain sur un autre compte que celle du brouillon : peut-être rangée, jamais confirmée. */
+  const uncertainCopies = new WeakMap<ComposeDraft, { account: number, id: string }>()
+
+  function leaveBehind(draft: ComposeDraft, copy: { account: number, id: string }) {
+    leftBehind.set(draft, [...(leftBehind.get(draft) ?? []), copy])
+  }
+
+  /** Le brouillon part (envoyé ou abandonné) : sa copie incertaine est à retirer avec les autres. */
+  function leaveUncertain(draft: ComposeDraft) {
+    const uncertain = uncertainCopies.get(draft)
+    if (uncertain) leaveBehind(draft, uncertain)
+    uncertainCopies.delete(draft)
+  }
+
+  /** Copies à retirer du serveur (compte quitté, réponse fusionnée), retirées une fois la version courante rangée : réessayées à chaque enregistrement, contenu changé ou non. */
+  const leftBehind = new WeakMap<ComposeDraft, { account: number, id: string }[]>()
+  /** Dernier échec du retrait de ces copies. */
+  const leftErrors = new WeakMap<ComposeDraft, string>()
+
+  /** L'avertissement des copies restées, tant qu'il en reste : un enregistrement réussi ne l'efface pas. */
+  function leftWarning(draft: ComposeDraft): string | null {
+    return leftBehind.get(draft)?.length ? leftErrors.get(draft) ?? LEFT_BEHIND : null
+  }
+
+  async function retireLeftBehind(draft: ComposeDraft) {
+    const left = leftBehind.get(draft) ?? []
+    if (!left.length) return
+    const failed: { account: number, id: string }[] = []
+    let error: unknown = null
+    for (const copy of left) {
+      try {
+        await commands.discardDraft(copy.account, copy.id)
+        goneDrafts.add(copy.id)
+      }
+      catch (e) {
+        failed.push(copy)
+        error = e
+      }
+    }
+    leftBehind.set(draft, [...failed, ...(leftBehind.get(draft) ?? []).filter(c => !left.includes(c))])
+    if (failed.length) leftErrors.set(draft, `${LEFT_BEHIND} (${error}).`)
+    const warning = leftWarning(draft)
+    if (warning) draft.saveError = warning
+    else if (draft.saveError?.startsWith(LEFT_BEHIND)) draft.saveError = null
+  }
+
+  /** Rangé partout, flush compris : à la fermeture de l'appli, ce qui attend encore son enregistrement automatique. */
+  async function flushDrafts() {
+    const drafts = [fresh.value, ...Object.values(replies.value)].filter((d): d is ComposeDraft => d !== null)
+    await Promise.all(drafts.map(d => saveDraft(d)))
+  }
+
+  /** Quelque chose a été écrit, au-delà de ce que la réponse a préparé d'office. */
+  function written(draft: ComposeDraft): boolean {
+    if (draft.body.trim() !== '' || draft.attachments.length > 0 || draft.bcc.length > 0) return true
+    return hasContent(draft) && preparedFields.get(draft) !== preparedOf(draft)
+  }
+
+  /** Le brouillon est sur le serveur tel qu'il est ici : le remplacer ne perd rien. */
+  function keptOnServer(draft: ComposeDraft): boolean {
+    return draft.draftId !== null && draft.accountId !== null && draft.draftAccount === draft.accountId && lastSaved.get(draft) === contentOf(draft, draft.accountId)
+  }
+
+  /** Range le brouillon avant de le remplacer par un autre ; s'il n'a pas pu l'être, il reste. */
+  async function keepBeforeReplacing(draft: ComposeDraft) {
+    if (!written(draft) && draft.draftId === null) return
+    await saveDraft(draft)
+    if (!keptOnServer(draft)) throw new Error(`Le message en cours n’est pas enregistré sur le serveur : il reste ouvert${draft.saveError ? ` (${draft.saveError})` : ''}.`)
+  }
+
+  /** Brouillon tel que relu : rien à réenregistrer tant qu'il ne change pas. */
+  function remember(draft: ComposeDraft) {
+    if (draft.accountId !== null) lastSaved.set(draft, contentOf(draft, draft.accountId))
+  }
+
+  /** Reprend un nouveau message en brouillon sur le serveur (`draftId`, son `Message-ID`). Le message en cours, s'il est ce brouillon, reste tel qu'il est : le serveur n'a peut-être pas encore sa dernière version. Sinon, il est rangé sur le serveur d'abord, y compris ce qui s'écrit pendant la lecture, et reste ouvert si ça échoue. */
+  async function resumeNew(message: number, draftId: string | null) {
+    // Seule la dernière reprise demandée s'applique, quel que soit l'ordre des réponses du serveur.
+    const ticket = ++resumes
+    // Envoyé ou abandonné, sa copie restée sur le serveur (suppression ratée) ne repart pas une seconde fois.
+    if (draftId !== null && goneDrafts.has(draftId)) throw new Error(ALREADY_GONE)
+    const current = fresh.value
+    if (current && draftId !== null && current.draftId === draftId) {
+      composingNew.value = true
+      return
+    }
+    if (current) await keepBeforeReplacing(current)
+    // Les identifiants de compte se réutilisent : le brouillon lu doit être celui d'un compte toujours là, le même.
+    const accounts = identities
+    const resumed = await commands.openDraft(message)
+    if (ticket !== resumes) return
+    if (!accounts.has(resumed.accountId) || accounts.get(resumed.accountId) !== identities.get(resumed.accountId)) return
+    if (goneDrafts.has(resumed.draftId)) throw new Error(ALREADY_GONE)
+    // Ce qui s'est écrit pendant la lecture est rangé aussi.
+    if (fresh.value) await keepBeforeReplacing(fresh.value)
+    if (ticket !== resumes) return
+    fresh.value = fromResumed(resumed)
+    remember(fresh.value)
+    composingNew.value = true
+  }
+
+  /** Numéro de la dernière reprise de nouveau message demandée. */
+  let resumes = 0
+
+  /** Numéro de la dernière reprise demandée pour chaque réponse. */
+  const replyLoads = new Map<string, number>()
+  /** Brouillon choisi dans la liste en cours de lecture, pour chaque réponse (le numéro de sa reprise). */
+  const choosing = new Map<string, number>()
+
+  /** Brouillons du serveur repris : une fois repris, ils ne se rechargent pas à chaque rechargement du fil. */
+  const asked = new Set<string>()
+
+  /**
+   * La réponse du fil reprend un brouillon du serveur. D'office (à l'ouverture du fil), seulement si rien n'y est encore écrit. Choisi dans la liste (`replace`), il remplace la réponse en cours, rangée d'abord sur le serveur ; si elle n'a pas pu l'être, elle reste. Un échec de lecture remonte, et le brouillon pourra être redemandé.
+   */
+  async function loadReplyDraft(key: string, wanted: ThreadDraft, options: { replace?: boolean } = {}) {
+    const draft = replies.value[key]
+    if (!draft) return
+    // Seule la dernière demande pour cette réponse s'applique, quel que soit l'ordre des réponses du serveur. Un choix dans la liste annule la reprise précédente, même s'il désigne le brouillon déjà affiché.
+    const bump = () => {
+      const ticket = (replyLoads.get(key) ?? 0) + 1
+      replyLoads.set(key, ticket)
+      return ticket
+    }
+    // Une reprise d'office (fil rechargé) ne supplante pas un choix dans la liste encore en lecture.
+    if (!options.replace && choosing.has(key)) return
+    const chosen = options.replace ? bump() : null
+    if (goneDrafts.has(wanted.draftId) || draft.draftId === wanted.draftId) return
+    // Intacte : rien d'écrit au-delà de ce que la réponse a préparé d'office (destinataires, objet).
+    const untouched = (d: ComposeDraft) => d.draftId === null && !written(d)
+    if (!options.replace && (asked.has(wanted.draftId) || !untouched(draft))) return
+    const ticket = chosen ?? bump()
+    if (options.replace && !untouched(draft)) await keepBeforeReplacing(draft)
+    asked.add(wanted.draftId)
+    if (chosen !== null) choosing.set(key, chosen)
+    let resumed
+    try {
+      resumed = await commands.openDraft(wanted.message)
+    }
+    catch (e) {
+      asked.delete(wanted.draftId)
+      throw e
+    }
+    finally {
+      if (chosen !== null && choosing.get(key) === chosen) choosing.delete(key)
+    }
+    const current = replies.value[key]
+    if (replyLoads.get(key) !== ticket) return
+    if (current !== draft || (options.replace ? !untouched(current) && !keptOnServer(current) : !untouched(current))) return
+    const target = current.thread.find(m => m.messageId === resumed.replyToHeader)
+    Object.assign(current, {
+      draftId: resumed.draftId,
+      draftAccount: resumed.accountId,
+      from: resumed.from,
+      to: resumed.to,
+      cc: resumed.cc,
+      bcc: resumed.bcc,
+      subject: resumed.subject,
+      body: resumed.body,
+      attachments: resumed.attachments,
+      // Le message auquel il répondait a disparu : plus de cible, les destinataires se prépareront de nouveau.
+      ...(target ? { replyTo: target.id, replyToHeader: target.messageId, ready: true } : { replyTo: null, replyToHeader: null, ready: false }),
+    })
+    remember(current)
+  }
+
+  /** Réponse affichée dans la lecture (sa clé) : sa position dans la liste Brouillons. */
+  const shownReply = ref<string | null>(null)
+
+  /** Réponse en brouillon choisie dans la liste : le fil `threadId`, qui s'ouvre, la reprend plutôt que la plus récente. */
+  const chosenReply = ref<{ threadId: number, draft: ThreadDraft } | null>(null)
 
   function accountKey(accountId: number): string | null {
     const account = mail.accounts.find(a => a.id === accountId)
@@ -102,6 +444,7 @@ export const useComposerStore = defineStore('composer', () => {
       kept.body = drafts.map(d => d.body.trim()).filter(Boolean).join('\n\n')
       for (const d of drafts) {
         kept.attachments.push(...d.attachments.filter(a => !kept.attachments.some(k => k.path === a.path)))
+        if (d !== kept) absorb(kept, d)
       }
       replies.value = Object.fromEntries(Object.entries(replies.value).filter(([k]) => k === key || !found.includes(k)))
     }
@@ -123,6 +466,10 @@ export const useComposerStore = defineStore('composer', () => {
     }
     return key
   }
+
+  /** Destinataires et objet préparés d'office pour chaque réponse : tant qu'ils sont tels quels et que rien n'est écrit, il n'y a rien à ranger sur le serveur. */
+  const preparedFields = new WeakMap<ComposeDraft, string>()
+  const preparedOf = (d: ComposeDraft) => JSON.stringify([d.from, d.to, d.cc, d.subject])
 
   /** Brouillons dont les destinataires sont en cours de chargement. */
   const preparing = new Set<ComposeDraft>()
@@ -154,6 +501,7 @@ export const useComposerStore = defineStore('composer', () => {
       replyToHeader: message.messageId,
       ready: true,
     })
+    preparedFields.set(current, preparedOf(current))
   }
 
   /** Ajoute les fichiers choisis dans le sélecteur, sans doublon. */
@@ -170,12 +518,34 @@ export const useComposerStore = defineStore('composer', () => {
     const accountId = draft.accountId
     if (sending.value || accountId === null) return null
     sending.value = true
-    const payload = toSend(draft, accountId)
-    const sent = JSON.stringify(payload)
+    sendingDrafts.add(draft)
     try {
-      const warning = await commands.sendMessage(payload)
-      if (JSON.stringify(toSend(draft, accountId)) !== sent) return warning
-      if (draft === fresh.value) discardNew()
+      // Le message part tel qu'il est maintenant. Son brouillon est celui de l'enregistrement en cours, attendu : l'envoi le retire du serveur.
+      const payload = toSend(draft, accountId)
+      const sent = contentOf(draft, accountId)
+      await inFlight.get(draft)
+      const owner = draft.draftAccount
+      const draftId = draft.draftId
+      // Rangé sur un autre compte que celui d'envoi : retiré de là-bas une fois le message parti.
+      payload.draftId = owner === accountId ? draftId : null
+      const sentWarning = await commands.sendMessage(payload)
+      if (draftId) {
+        goneDrafts.add(draftId)
+        if (owner !== null && owner !== accountId) leaveBehind(draft, { account: owner, id: draftId })
+      }
+      leaveUncertain(draft)
+      // Les copies restées sur d'autres comptes partent avec le message ; celles qui restent se signalent avec lui.
+      await retireLeftBehind(draft)
+      const warning = [sentWarning, leftWarning(draft)].filter(Boolean).join(' ') || null
+      if (contentOf(draft, accountId) !== sent) {
+        // Ce qui a changé pendant l'envoi reste à rédiger, sous un nouveau brouillon : l'ancien est parti du serveur.
+        draft.draftId = null
+        draft.draftAccount = null
+        lastSaved.delete(draft)
+        return warning
+      }
+      finished.add(draft)
+      if (draft === fresh.value) dropNew()
       // La réponse partie laisse place à une nouvelle, vide.
       for (const [key, d] of Object.entries(replies.value)) {
         if (d === draft) replies.value[key] = { ...emptyDraft(accountId), ready: false, thread: draft.thread }
@@ -184,8 +554,14 @@ export const useComposerStore = defineStore('composer', () => {
     }
     finally {
       sending.value = false
+      sendingDrafts.delete(draft)
+      // Pas parti (échec), ou changé pendant l'envoi : l'enregistrement écarté pendant l'envoi est fait maintenant.
+      if (!finished.has(draft)) void saveDraft(draft)
     }
   }
+
+  /** Brouillons en cours d'envoi : rien ne les enregistre entre-temps. */
+  const sendingDrafts = new WeakSet<ComposeDraft>()
 
   // Les identifiants SQLite se réutilisent : un compte retiré emporte ses brouillons, avant qu'un autre compte reprenne son identifiant et ses fils.
   let identities = new Map<number, string>()
@@ -193,7 +569,7 @@ export const useComposerStore = defineStore('composer', () => {
     const current = new Map(accounts.map(a => [a.id, `${a.kind}:${a.email}`]))
     const gone = (id: number | null) => id !== null && identities.has(id) && identities.get(id) !== current.get(id)
     replies.value = Object.fromEntries(Object.entries(replies.value).filter(([, draft]) => !gone(draft.accountId)))
-    if (fresh.value && gone(fresh.value.accountId)) discardNew()
+    if (fresh.value && gone(fresh.value.accountId)) dropNew()
     identities = current
   }, { immediate: true })
 
@@ -205,5 +581,5 @@ export const useComposerStore = defineStore('composer', () => {
     }
   })
 
-  return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, reply, prepareReply, attach, send }
+  return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, discardReply, reply, prepareReply, attach, send, saveDraft, flushDrafts, resumeNew, loadReplyDraft, chosenReply, shownReply }
 })

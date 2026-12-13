@@ -81,6 +81,76 @@ pub fn reply_to_of(raw: &[u8]) -> (String, Vec<Address>) {
     (m.message_id, m.reply_to)
 }
 
+/// Brouillon relu sur le serveur, pour reprendre sa rédaction.
+#[derive(Debug, Clone)]
+pub struct DraftSource {
+    /// Sans chevrons.
+    pub message_id: String,
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    /// Message auquel il répond, sans chevrons.
+    pub in_reply_to: Option<String>,
+    /// Partie texte (le Markdown pour un brouillon de Thoda Mail), ou le HTML ramené au texte.
+    pub text: String,
+    pub attachments: Vec<thoda_core::OutgoingAttachment>,
+}
+
+/// Lit un brouillon. `None` si la source n'est pas un message.
+pub fn draft_of(raw: &[u8]) -> Option<DraftSource> {
+    let m = MessageParser::default().parse(raw)?;
+    let addresses = |list: Option<mail_parser::AddressList<'_>>| -> Vec<Address> {
+        list.map(|l| {
+            l.mailboxes()
+                .filter_map(|mb| Some(Address::new(mb.name().unwrap_or_default(), mb.address()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    let text = match m.body_text(0).filter(|_| {
+        m.text_body()
+            .next()
+            .is_some_and(|p| !p.is_content_type("text", "html"))
+    }) {
+        Some(text) => text.into_owned(),
+        None => m
+            .body_html(0)
+            .map(|html| thoda_html::to_text(&html))
+            .unwrap_or_default(),
+    };
+    let attachments = m
+        .attachments()
+        .enumerate()
+        .map(|(i, part)| thoda_core::OutgoingAttachment {
+            filename: attachment_name(&part, i as u32),
+            mime: part
+                .content_type()
+                .map(|t| match t.subtype() {
+                    Some(sub) => format!("{}/{sub}", t.ctype()),
+                    None => t.ctype().to_owned(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            data: part.decoded().into_owned(),
+        })
+        .collect();
+    Some(DraftSource {
+        message_id: m.message_id().unwrap_or_default().to_owned(),
+        from: addresses(m.from())
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Address::new("", "")),
+        to: addresses(m.to()),
+        cc: addresses(m.cc()),
+        bcc: addresses(m.bcc()),
+        subject: m.subject().unwrap_or_default().to_owned(),
+        in_reply_to: m.in_reply_to().and_then(|l| l.last().map(str::to_owned)),
+        text,
+        attachments,
+    })
+}
+
 /// Au-delà, une image intégrée reste une référence `cid:` : elle alourdirait trop le cache.
 const MAX_INLINE_IMAGE: usize = 2 * 1024 * 1024;
 

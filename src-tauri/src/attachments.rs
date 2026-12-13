@@ -381,6 +381,52 @@ pub fn forget_account(app: &AppHandle, kind: AccountKind, email: &str) {
     }
 }
 
+/// Pièces jointes des brouillons repris : un dossier par reprise, vidé au lancement (aucune rédaction ne s'en sert plus).
+fn drafts_root(app: &AppHandle) -> CmdResult<PathBuf> {
+    Ok(app.path().app_cache_dir().map_err(err)?.join("draft-files"))
+}
+
+/// Écrit les pièces jointes d'un brouillon repris dans un dossier neuf, et les autorise à l'envoi comme des fichiers choisis.
+pub fn keep_for_draft(
+    app: &AppHandle,
+    picked: &PickedFiles,
+    files: Vec<OutgoingAttachment>,
+) -> CmdResult<Vec<PickedFile>> {
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    let dir = drafts_root(app)?.join(uuid::Uuid::new_v4().simple().to_string());
+    keep_in(&dir, picked, files)
+}
+
+fn keep_in(dir: &Path, picked: &PickedFiles, files: Vec<OutgoingAttachment>) -> CmdResult<Vec<PickedFile>> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let mut kept = Vec::new();
+    for file in files {
+        let (path, mut out) = create_free(dir, &safe_name(&file.filename)).map_err(err)?;
+        out.write_all(&file.data).map_err(err)?;
+        picked.allow(path.clone());
+        kept.push(PickedFile {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: path.to_string_lossy().into_owned(),
+            size: file.data.len() as u64,
+        });
+    }
+    Ok(kept)
+}
+
+/// Au lancement : les fichiers des brouillons repris lors d'une session précédente.
+pub fn drop_draft_files(app: &AppHandle) {
+    if let Ok(dir) = drafts_root(app) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Cache de la version précédente, rangé sans distinction de compte : effacé au lancement, il ne serait jamais purgé au retrait d'un compte.
 pub fn drop_legacy_cache(app: &AppHandle) {
     if let Ok(dir) = app.path().app_cache_dir().map(|d| d.join("attachments")) {
@@ -769,6 +815,40 @@ mod tests {
         assert_eq!(read[0].filename, "devis.pdf");
         assert_eq!(read[0].mime, "application/pdf");
         assert_eq!(read[0].data, b"%PDF");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Les pièces jointes d'un brouillon repris redeviennent des fichiers joints, comme si on venait de les choisir.
+    #[test]
+    fn a_resumed_draft_gets_its_attachments_back_as_files() {
+        let dir = std::env::temp_dir().join(format!("thoda-draft-files-{}", std::process::id()));
+        let picked = PickedFiles::default();
+        let file = |name: &str, data: &[u8]| OutgoingAttachment {
+            filename: name.into(),
+            mime: "application/pdf".into(),
+            data: data.to_vec(),
+        };
+        let kept = keep_in(
+            &dir,
+            &picked,
+            vec![
+                file("devis.pdf", b"%PDF-1"),
+                file("devis.pdf", b"%PDF-2"),
+                file("../../.zshrc", b"x"),
+            ],
+        )
+        .unwrap();
+        let names: Vec<_> = kept.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["devis.pdf", "devis (2).pdf", "_.._.zshrc"]);
+        assert!(
+            kept.iter()
+                .all(|f| Path::new(&f.path).parent() == Some(dir.as_path())),
+            "rien hors du dossier"
+        );
+        let read =
+            read_attachments(&picked, &kept.iter().map(|f| f.path.clone()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(read[1].data, b"%PDF-2");
+        assert_eq!(kept[0].size, 6);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

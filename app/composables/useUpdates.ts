@@ -26,7 +26,7 @@ export const useUpdates = createSharedComposable(() => {
         description: 'La mise à jour s’installera à la fermeture de l’appli.',
         icon: 'i-lucide-circle-check',
         duration: 0,
-        actions: [{ label: 'Redémarrer maintenant', color: 'primary', onClick: () => { commands.restartToUpdate() } }],
+        actions: [{ label: 'Redémarrer maintenant', color: 'primary', onClick: restart }],
       })
     }
     else if (manual && next.state === 'upToDate') {
@@ -38,6 +38,17 @@ export const useUpdates = createSharedComposable(() => {
     if (next.state !== 'checking' && next.state !== 'downloading') manual = false
   }
 
+  /** Version téléchargée, prête à s'installer. */
+  const ready = computed(() => status.value?.state === 'ready' ? status.value.version : null)
+
+  async function restart() {
+    // Le redémarrage ne passe pas par la fermeture habituelle : les brouillons se rangent d'abord.
+    await useComposerStore().flushDrafts().catch(() => {})
+    commands.restartToUpdate().catch((e) => {
+      toast.add({ title: 'Mise à jour non installée', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    })
+  }
+
   async function check() {
     manual = true
     await commands.checkForUpdates().catch(() => {})
@@ -47,5 +58,5 @@ export const useUpdates = createSharedComposable(() => {
     events.updateStatus.listen(({ payload }) => onStatus(payload))
   }
 
-  return { status, check }
+  return { status, ready, check, restart }
 })

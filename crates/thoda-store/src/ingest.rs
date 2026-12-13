@@ -11,7 +11,7 @@ use thoda_core::{
 
 use thoda_html::quote::{QuoteKind, Split, quoted_messages, split_message, unmarked_quote};
 
-use crate::{MessageSource, Result, Store, StoreError, visible_message};
+use crate::{MessageSource, Result, Store, StoreError, draft_message, visible_message};
 
 /// Fenêtre du repli sur l'objet : au-delà, deux messages de même objet ne sont pas rattachés.
 const SUBJECT_FALLBACK_WINDOW: i64 = 30 * 24 * 3600;
@@ -20,8 +20,8 @@ const SNIPPET_LEN: usize = 200;
 const QUOTE_LOOKBACK: usize = 30;
 /// Messages d'un fil dont les citations sont recalculées, les plus récents.
 const QUOTE_WINDOW: i64 = 300;
-/// À incrémenter quand le calcul des aperçus change : ceux du cache sont alors recalculés au lancement.
-const PREVIEW_VERSION: u32 = 8;
+/// À incrémenter quand le calcul des aperçus ou des fils change : ceux du cache sont alors recalculés au lancement. 9 : les brouillons ne comptent plus dans leur fil.
+const PREVIEW_VERSION: u32 = 9;
 const PREVIEW_VERSION_KEY: &str = "preview_version";
 
 impl Store {
@@ -36,6 +36,7 @@ impl Store {
     ) -> Result<BTreeSet<ThreadId>> {
         let mut tx = self.write_tx().await?;
         let mut touched = BTreeSet::new();
+        let contents = draft_contents(&mut tx, folder).await?;
         if delta.reset {
             touched.extend(prune_in(&mut tx, folder, &[]).await?);
             forget_synthetic_ids(&mut tx, account, folder).await?;
@@ -44,6 +45,7 @@ impl Store {
             touched.extend(prune_in(&mut tx, folder, present).await?);
         }
         touched.extend(remove_in(&mut tx, folder, &delta.removed).await?);
+        let reread = drop_stale_drafts(&mut tx, &contents, &mut touched).await?;
         for msg in &delta.upserts {
             touched.extend(ingest_one(&mut tx, account, folder, msg).await?);
         }
@@ -52,6 +54,13 @@ impl Store {
         }
         refresh_threads(&mut tx, &touched).await?;
         write_cursor(&mut tx, folder, &delta.cursor).await?;
+        for (folder, uid) in reread {
+            sqlx::query("UPDATE folders SET uidnext = ?2 WHERE id = ?1 AND uidnext > ?2")
+                .bind(folder)
+                .bind(uid)
+                .execute(&mut **tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(touched)
     }
@@ -109,6 +118,18 @@ impl Store {
             refresh_threads(&mut tx, &touched).await?;
             tx.commit().await?;
         }
+        // Les fils où des brouillons étaient comptés comme des messages, corps téléchargé ou non.
+        let mut tx = self.write_tx().await?;
+        let with_drafts: BTreeSet<ThreadId> = sqlx::query_scalar(concat!(
+            "SELECT DISTINCT m.thread_id FROM messages m WHERE ",
+            draft_message!()
+        ))
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
+        refresh_threads(&mut tx, &with_drafts).await?;
+        tx.commit().await?;
         self.set_setting(PREVIEW_VERSION_KEY, &PREVIEW_VERSION).await?;
         Ok(true)
     }
@@ -339,6 +360,93 @@ async fn write_cursor(tx: &mut Transaction<'_, Sqlite>, folder: FolderId, cursor
     Ok(())
 }
 
+/// `folder` est un dossier de brouillons, et le message connu `id` n'y est pas sous `remote_id` : c'est une autre version du brouillon, plus récente ou non (une copie restée dans un autre dossier de brouillons). Son ancien emplacement a pu disparaître du même lot (retiré avant l'arrivée des nouveaux messages). Un message rangé aussi hors des brouillons (« Tous les messages » de Gmail mis à part) n'est jamais remplacé : ses autres emplacements partiraient avec lui.
+async fn is_other_draft_version(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: MessageId,
+    folder: FolderId,
+    remote_id: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM folders WHERE id = ?2 AND role = 'drafts')
+            AND NOT EXISTS (SELECT 1 FROM message_locations WHERE message_id = ?1 AND folder_id = ?2 AND remote_id = ?3)
+            AND NOT EXISTS (SELECT 1 FROM message_locations l JOIN folders f ON f.id = l.folder_id
+                            WHERE l.message_id = ?1 AND (f.role IS NULL OR f.role NOT IN ('drafts', 'all')))",
+    )
+    .bind(id)
+    .bind(folder)
+    .bind(remote_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Brouillons de `folder` rangés en plusieurs versions (dossiers de brouillons seulement), avec l'emplacement dont vient leur contenu en cache : le premier enregistré. Les versions suivantes ne s'y ajoutent que plus anciennes ou datées d'avant (voir [`ingest_one`]).
+async fn draft_contents(
+    tx: &mut Transaction<'static, Sqlite>,
+    folder: FolderId,
+) -> Result<Vec<(MessageId, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT l.message_id, MIN(a.rowid) FROM message_locations l
+         JOIN message_locations a ON a.message_id = l.message_id
+         WHERE l.folder_id = ?1 AND EXISTS (SELECT 1 FROM folders WHERE id = ?1 AND role = 'drafts')
+           AND NOT EXISTS (SELECT 1 FROM message_locations o JOIN folders f ON f.id = o.folder_id
+                           WHERE o.message_id = l.message_id AND f.role IS NOT 'drafts')
+         GROUP BY l.message_id HAVING COUNT(DISTINCT a.rowid) > 1",
+    )
+    .bind(folder)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// Brouillons dont l'emplacement du contenu vient de disparaître alors qu'une autre version reste : leur contenu n'est plus sur le serveur. Ils sont retirés du cache, et les dossiers des versions restantes reprennent leur synchro à partir d'elles (UID, par dossier), qui les relit.
+async fn drop_stale_drafts(
+    tx: &mut Transaction<'static, Sqlite>,
+    contents: &[(MessageId, i64)],
+    touched: &mut BTreeSet<ThreadId>,
+) -> Result<Vec<(FolderId, i64)>> {
+    let mut reread = Vec::new();
+    for &(id, content) in contents {
+        let remaining: Vec<(FolderId, Option<i64>)> = sqlx::query_as(
+            "SELECT folder_id, MIN(uid) FROM message_locations WHERE message_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM message_locations WHERE rowid = ?2)
+             GROUP BY folder_id",
+        )
+        .bind(id)
+        .bind(content)
+        .fetch_all(&mut **tx)
+        .await?;
+        // Sans UID (autre fournisseur), rien ne la ferait relire : le contenu en cache vaut mieux que rien.
+        if remaining.is_empty() || remaining.iter().any(|(_, uid)| uid.is_none()) {
+            continue;
+        }
+        sqlx::query("DELETE FROM messages_fts WHERE rowid = ?1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        let thread: ThreadId = sqlx::query_scalar("DELETE FROM messages WHERE id = ?1 RETURNING thread_id")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+        touched.insert(thread);
+        reread.extend(
+            remaining
+                .into_iter()
+                .filter_map(|(folder, uid)| Some((folder, uid?))),
+        );
+    }
+    Ok(reread)
+}
+
+/// Le message a encore au moins un emplacement sur le serveur.
+async fn is_located(tx: &mut Transaction<'static, Sqlite>, id: MessageId) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM message_locations WHERE message_id = ?1)")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
 async fn ingest_one(
     tx: &mut Transaction<'static, Sqlite>,
     account: &Account,
@@ -351,16 +459,51 @@ async fn ingest_one(
         message_id = synthetic_id(account.id, folder, &msg.remote_id);
     }
 
-    // Déjà connu (même message dans un autre dossier, ou flags modifiés) ?
-    if let Some(row) = sqlx::query(
-        "SELECT id, thread_id, fetch_state FROM messages WHERE account_id = ?1
+    let known = sqlx::query(
+        "SELECT id, thread_id, fetch_state, date FROM messages WHERE account_id = ?1
          AND (message_id_hdr = ?2 OR id = (SELECT message_id FROM synthetic_aliases WHERE account_id = ?1 AND alias = ?2))",
     )
     .bind(account.id)
     .bind(&message_id)
     .fetch_optional(&mut **tx)
-    .await?
-    {
+    .await?;
+    let mut replaced = None;
+    // Emplacements des versions remplacées encore sur le serveur : gardés, après celui de la nouvelle (dont vient le contenu), pour relire l'une d'elles si la nouvelle disparaît.
+    let mut previous: Vec<(FolderId, String)> = Vec::new();
+    // Un brouillon réenregistré garde son Message-ID sous un nouvel identifiant distant : une version plus récente remplace l'ancienne (objet, destinataires, corps, fil).
+    // Une version datée d'avant celle du cache (copie restée dans un autre dossier de brouillons, ou horloge d'un autre client) ne la remplace pas tant que celle-ci est encore sur le serveur : elle s'y ajoute comme emplacement, et le brouillon reste dans la liste tant que l'une des deux y est. Si celle du cache n'est plus nulle part, elle la remplace.
+    let replaces = match &known {
+        Some(row) => {
+            is_other_draft_version(tx, row.get("id"), folder, &msg.remote_id).await?
+                && !(msg.date < row.get::<i64, _>("date") && is_located(tx, row.get("id")).await?)
+        }
+        None => false,
+    };
+    let known = match known {
+        Some(row) if replaces => {
+            let old: MessageId = row.get("id");
+            previous = sqlx::query_as(
+                "SELECT folder_id, remote_id FROM message_locations WHERE message_id = ?1 ORDER BY rowid",
+            )
+            .bind(old)
+            .fetch_all(&mut **tx)
+            .await?;
+            sqlx::query("DELETE FROM messages_fts WHERE rowid = ?1")
+                .bind(old)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("DELETE FROM messages WHERE id = ?1")
+                .bind(old)
+                .execute(&mut **tx)
+                .await?;
+            replaced = Some(row.get::<ThreadId, _>("thread_id"));
+            None
+        }
+        other => other,
+    };
+
+    // Déjà connu (même message dans un autre dossier, ou flags modifiés) ?
+    if let Some(row) = known {
         let id: i64 = row.get("id");
         let thread: ThreadId = row.get("thread_id");
         // Un marquage fait dans l'appli et pas encore reçu par le serveur l'emporte.
@@ -447,7 +590,11 @@ async fn ingest_one(
             .await?;
     }
     let mut touched = vec![thread];
+    touched.extend(replaced);
     touched.extend(insert_location(tx, id, folder, &msg.remote_id).await?);
+    for (folder, remote_id) in &previous {
+        insert_location(tx, id, *folder, remote_id).await?;
+    }
 
     let useful = if has_body(msg) {
         Some(

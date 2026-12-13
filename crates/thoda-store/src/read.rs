@@ -10,7 +10,7 @@ pub use thoda_html::quote::QuoteKind;
 
 use crate::ingest::refresh_threads;
 use crate::list::folders_of;
-use crate::{Result, Store, StoreError, archived_message, archived_thread, visible_message};
+use crate::{Result, Store, StoreError, archived_message, archived_thread, draft_message, visible_message};
 
 /// Une conversation ouverte dans le drawer.
 #[derive(Debug, Clone, Serialize, Type)]
@@ -25,6 +25,16 @@ pub struct ThreadView {
     pub in_inbox: bool,
     /// Du plus ancien au plus récent.
     pub messages: Vec<MessageSummary>,
+    /// Réponse en brouillon dans ce fil (avec un `In-Reply-To`), la plus récente : la rédaction la reprend.
+    pub draft: Option<ThreadDraft>,
+}
+
+/// Brouillon d'une réponse : son message dans le cache, et son `Message-ID`, qui le reconnaît dans la rédaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDraft {
+    pub message: MessageId,
+    pub draft_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -76,6 +86,10 @@ pub struct MessageSource {
 }
 
 impl MessageSource {
+    pub fn account(&self) -> AccountId {
+        self.account_id
+    }
+
     /// La source téléchargée est bien ce message : même `Message-ID`, ou, pour un message qui n'en a pas, l'identifiant tiré de cet emplacement (dont l'UIDVALIDITY a été vérifiée au téléchargement).
     pub fn matches(&self, source_message_id: &str) -> bool {
         let id = thoda_core::threading::clean_message_id(source_message_id);
@@ -189,6 +203,18 @@ impl Store {
                 })
             })
             .collect::<Result<_>>()?;
+        let draft = sqlx::query(concat!(
+            "SELECT m.id, m.message_id_hdr FROM messages m WHERE m.thread_id = ?1 AND m.in_reply_to IS NOT NULL AND ",
+            draft_message!(),
+            " ORDER BY m.date DESC, m.id DESC LIMIT 1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| ThreadDraft {
+            message: r.get("id"),
+            draft_id: r.get("message_id_hdr"),
+        });
         Ok(ThreadView {
             id,
             account_id: thread.get("account_id"),
@@ -196,6 +222,7 @@ impl Store {
             archived: thread.get("archived"),
             in_inbox: thread.get("in_inbox"),
             messages,
+            draft,
         })
     }
 
@@ -229,6 +256,19 @@ impl Store {
         })
     }
 
+    /// Message visible de ce compte dont le `Message-ID` est `header` (sans chevrons) : celui auquel répond un brouillon repris.
+    pub async fn message_by_header(&self, account: AccountId, header: &str) -> Result<Option<MessageId>> {
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT m.id FROM messages m WHERE m.account_id = ?1 AND m.message_id_hdr = ?2 AND ",
+            visible_message!(),
+            " ORDER BY m.id LIMIT 1"
+        ))
+        .bind(account)
+        .bind(header)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Fil actuel d'un message, qui change quand la synchro réunit deux fils. `None` si le message n'existe plus.
     pub async fn message_thread(&self, id: MessageId) -> Result<Option<ThreadId>> {
         Ok(sqlx::query_scalar("SELECT thread_id FROM messages WHERE id = ?1")
@@ -237,13 +277,13 @@ impl Store {
             .await?)
     }
 
-    /// Un emplacement du message sur le serveur, pour en télécharger la source, avec l'UIDVALIDITY du dossier. « Tous les messages » (Gmail) en dernier recours.
+    /// Un emplacement du message sur le serveur, pour en télécharger la source, avec l'UIDVALIDITY du dossier : le premier connu, celui du contenu en cache (un brouillon peut garder une copie plus ancienne ailleurs). « Tous les messages » (Gmail) en dernier recours.
     pub async fn message_location(&self, id: MessageId) -> Result<Option<MessageSource>> {
         let row = sqlx::query(
             "SELECT f.id AS folder_id, f.remote_name, f.display_name, f.role, f.uidvalidity, l.remote_id, m.message_id_hdr,
                  m.account_id
              FROM message_locations l JOIN folders f ON f.id = l.folder_id JOIN messages m ON m.id = l.message_id
-             WHERE l.message_id = ?1 ORDER BY f.role IS 'all', f.id LIMIT 1",
+             WHERE l.message_id = ?1 ORDER BY f.role IS 'all', l.rowid LIMIT 1",
         )
         .bind(id)
         .fetch_optional(&self.pool)

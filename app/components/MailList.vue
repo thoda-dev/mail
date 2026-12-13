@@ -132,6 +132,13 @@ async function loadDemo() {
     </p>
 
     <p
+      v-else-if="mail.ready && mail.prefs.filter === 'drafts'"
+      class="mx-5 my-16 text-center text-muted"
+    >
+      Aucun brouillon dans les comptes affichés. Ce que tu écris s’y range tout seul, sur le serveur.
+    </p>
+
+    <p
       v-else-if="mail.ready && mail.prefs.filter === 'sent'"
       class="mx-5 my-16 text-center text-muted"
     >

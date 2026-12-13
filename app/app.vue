@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { commands, events } from '~/bindings'
 import type { Account_Serialize } from '~/bindings'
 
 const mail = useMailStore()
@@ -30,12 +31,13 @@ const overlays = useOverlay().overlays
 const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || contactsOpen.value || sendingAddressesOpen.value || overlays.some(o => o.isOpen))
 
 const filing = useFiling()
+const openRow = useOpenRow()
+const shown = useShown()
 
 /** Fil suivant ou précédent de la liste, ouvert à la place de l'actuel. */
 function openNeighbour(delta: 1 | -1) {
-  const open = reader.thread ? { threadId: reader.thread.id, messageId: reader.focusId } : null
-  const row = neighbourRow(mail.rows, open, delta)
-  if (row) void reader.open(row.threadId, row.messageId)
+  const row = neighbourRow(mail.rows, shownPosition(mail.rows, shown.value), delta)
+  if (row) void openRow(row)
 }
 
 function showGroup(key: number) {
@@ -81,6 +83,11 @@ onMounted(async () => {
   await reader.init()
   // Pour proposer d'enregistrer les inconnus d'un message ; sans le carnet, rien n'est perdu.
   void useContactsStore().load().catch(() => {})
+  // L'appli se ferme : ce qui attend son enregistrement automatique est rangé d'abord.
+  await events.flushDrafts.listen(async () => {
+    await composer.flushDrafts().catch(() => {})
+    await commands.draftsFlushed()
+  })
 })
 onBeforeUnmount(() => {
   reader.dispose()

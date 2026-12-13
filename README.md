@@ -13,7 +13,7 @@ A clean, keyboard-first desktop mail client. Open source, for macOS, Linux and W
 
 Built with [Tauri 2](https://tauri.app), [Nuxt 4](https://nuxt.com) and [Nuxt UI](https://ui.nuxt.com). The interface is in French for now.
 
-> **Status: milestone 5 (filters and navigation).** Add an IMAP account from its address and password; the app finds the server settings and keeps your mail in sync (IDLE, CONDSTORE). Read whole conversations, with quoted history folded away, and reply in the thread or write a new message in Markdown, with attachments and a signature per account. Archive a thread or a single message, report spam and block senders. Search every account from the command palette, with `de:`, `dans:` and `compte:` to narrow it down, group your accounts and switch between groups with `1`–`9`, and move through the list with `j` / `k` (`?` lists every shortcut). Recipients are suggested as you type, from your contacts and the people you have written to, and an account can send from its other addresses (aliases, a custom domain). See [ROADMAP.md](ROADMAP.md).
+> **Status: milestone 5 (filters and navigation).** Add an IMAP account from its address and password; the app finds the server settings and keeps your mail in sync (IDLE, CONDSTORE). Read whole conversations, with quoted history folded away, and reply in the thread or write a new message in Markdown, with attachments and a signature per account. Archive a thread or a single message, report spam and block senders. Search every account from the command palette, with `de:`, `dans:` and `compte:` to narrow it down, group your accounts and switch between groups with `1`–`9`, and move through the list with `j` / `k` (`?` lists every shortcut). Recipients are suggested as you type, from your contacts and the people you have written to, and an account can send from its other addresses (aliases, a custom domain). What you write is saved to the server's Drafts folder as you go, and drafts from any client can be picked up again. See [ROADMAP.md](ROADMAP.md).
 
 ---
 
@@ -32,7 +32,7 @@ The macOS app is signed and notarized by Apple. The Windows installer is not sig
 
 On Linux, make the AppImage executable (`chmod +x Thoda.Mail_*.AppImage`), then run it.
 
-Updates are checked at launch and every 6 hours, and install when you quit the app. The command palette also offers to check for updates now and to switch to the beta channel.
+Updates are checked at launch and every hour. Once downloaded, the app offers to restart, and the status bar keeps offering it; otherwise the update installs when you quit the app. The command palette also offers to check for updates now and to switch to the beta channel.
 
 ## Development
 

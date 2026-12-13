@@ -44,8 +44,8 @@ export const useMailStore = defineStore('mail', () => {
   /** Toutes mes adresses, principales et d'envoi, en minuscules. */
   const myEmails = computed(() => new Set([...accounts.value.map(a => a.email), ...addresses.value.map(a => a.email)].map(e => e.toLowerCase())))
   const hasDemo = computed(() => accounts.value.some(a => a.kind === 'demo'))
-  /** « Non lus d'abord » s'applique : le filtre Non lus n'a que des non lus. */
-  const unreadFirst = computed(() => prefs.value.unreadFirst && prefs.value.filter !== 'unread')
+  /** « Non lus d'abord » s'applique : le filtre Non lus n'a que des non lus, et les brouillons sont tous lus. */
+  const unreadFirst = computed(() => prefs.value.unreadFirst && prefs.value.filter !== 'unread' && prefs.value.filter !== 'drafts')
   /** Sections « Non lus » puis « Lus », dans l'ordre de la liste (trié par Rust) ; null sans « non lus d'abord ». */
   const sections = computed(() => {
     if (!unreadFirst.value) return null

@@ -28,6 +28,7 @@ const filterOptions = computed<{ value: ListFilter, label: string }[]>(() => [
   { value: 'unread', label: `Non lus · ${mail.unreadCount}` },
   { value: 'sent', label: 'Envoyés' },
   { value: 'archived', label: 'Archivés' },
+  { value: 'drafts', label: 'Brouillons' },
 ])
 
 const modeOptions: { value: ListMode, label: string }[] = [
@@ -47,7 +48,7 @@ const modeOptions: { value: ListMode, label: string }[] = [
     />
 
     <SegmentedControl
-      v-if="mail.prefs.filter !== 'unread'"
+      v-if="mail.prefs.filter !== 'unread' && mail.prefs.filter !== 'drafts'"
       v-model="unreadFirst"
       label="Ordre de la liste"
       :options="orderOptions"

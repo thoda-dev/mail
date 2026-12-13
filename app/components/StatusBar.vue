@@ -2,6 +2,7 @@
 import type { Account_Serialize } from '~/bindings'
 
 const mail = useMailStore()
+const updates = useUpdates()
 
 const time = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' })
 
@@ -55,6 +56,19 @@ const summary = computed(() => {
       </button>
     </UTooltip>
     <span class="ml-auto shrink-0">{{ summary }}</span>
+    <!-- Reste proposé tant que la mise à jour attend, même une fois la notification fermée. -->
+    <button
+      v-if="updates.ready.value"
+      type="button"
+      class="flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+      @click="updates.restart()"
+    >
+      <UIcon
+        name="i-lucide-circle-arrow-up"
+        class="size-3"
+      />
+      Redémarrer pour passer à la {{ updates.ready.value }}
+    </button>
     <UTooltip text="Synchroniser tous les comptes">
       <button
         type="button"

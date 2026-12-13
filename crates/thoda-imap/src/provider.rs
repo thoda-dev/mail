@@ -140,6 +140,31 @@ impl ImapProvider {
         .await
     }
 
+    /// Range la source d'un brouillon : voir [`MailProvider::save_draft`].
+    pub(crate) async fn save_draft_raw(&self, message_id: &str, raw: &[u8]) -> Result<(), ProviderError> {
+        let gmail = self.is_gmail();
+        self.with_conn(async |conn| {
+            let drafts = destination_on(conn, FolderRole::Drafts, gmail).await?;
+            // Ses versions précédentes, où qu'elles soient : un autre client a pu ranger ce brouillon dans un autre dossier de brouillons.
+            let mut previous = Vec::new();
+            for folder in drafts_folders(conn).await? {
+                conn.session.select(&folder).await.map_err(command_error)?;
+                previous.push((folder.clone(), drafts_with_id(conn, message_id).await?));
+            }
+            // La nouvelle version d'abord : un échec ensuite laisse deux versions, jamais aucune.
+            conn.session
+                .append(&drafts.remote_name, Some("(\\Seen \\Draft)"), None, raw)
+                .await
+                .map_err(command_error)?;
+            for (folder, uids) in previous.into_iter().filter(|(_, uids)| !uids.is_empty()) {
+                conn.session.select(&folder).await.map_err(command_error)?;
+                erase(conn, &uids).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     #[cfg(test)]
     fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -376,11 +401,17 @@ async fn sync_folder_on(
     let (listing, server_uidnext, taken) = match cached {
         Some(i) => (i.uids, i.uidnext, i.taken),
         None => {
+            // Un brouillon remplacé ou retiré sur un serveur sans UIDPLUS reste marqué supprimé, sans être effacé : il n'en est plus un.
+            let wanted = if folder.role == Some(FolderRole::Drafts) {
+                "UNDELETED"
+            } else {
+                "ALL"
+            };
             let mut listing: Vec<u32> = if mailbox.exists == 0 {
                 vec![]
             } else {
                 session
-                    .uid_search("ALL")
+                    .uid_search(wanted)
                     .await
                     .map_err(command_error)?
                     .into_iter()
@@ -639,6 +670,23 @@ impl MailProvider for ImapProvider {
         Ok(report)
     }
 
+    async fn save_draft(&self, message: &OutgoingMessage) -> Result<(), ProviderError> {
+        let raw = crate::smtp::draft(message)?;
+        self.save_draft_raw(&message.message_id, &raw).await
+    }
+
+    async fn delete_draft(&self, message_id: &str) -> Result<(), ProviderError> {
+        self.with_conn(async |conn| {
+            for folder in drafts_folders(conn).await? {
+                conn.session.select(&folder).await.map_err(command_error)?;
+                let found = drafts_with_id(conn, message_id).await?;
+                erase(conn, &found).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     fn watch(&self) -> BoxStream<'static, WatchHint> {
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(watch_inbox(self.server.clone(), self.password.clone(), tx));
@@ -646,6 +694,72 @@ impl MailProvider for ImapProvider {
             rx.recv().await.map(|hint| (hint, rx))
         }))
     }
+}
+
+/// Tous les dossiers de brouillons du compte : le sien, et ceux d'autres clients reconnus comme tels.
+async fn drafts_folders(conn: &mut Conn) -> Result<Vec<String>, ProviderError> {
+    Ok(remote_folders(&list_on(conn).await?)
+        .into_iter()
+        .filter(|f| f.role == Some(FolderRole::Drafts))
+        .map(|f| f.remote_name)
+        .collect())
+}
+
+/// UID des messages du dossier sélectionné dont le `Message-ID` est exactement `<message_id>` : HEADER cherche une sous-chaîne, sans tenir compte de la casse.
+async fn drafts_with_id(conn: &mut Conn, message_id: &str) -> Result<Vec<u32>, ProviderError> {
+    if message_id.is_empty() || message_id.contains(['"', '\\', '\r', '\n']) {
+        return Err(ProviderError::Other(format!(
+            "identifiant de brouillon invalide : {message_id}"
+        )));
+    }
+    let found: Vec<u32> = conn
+        .session
+        .uid_search(format!("UNDELETED HEADER Message-ID \"<{message_id}>\""))
+        .await
+        .map_err(command_error)?
+        .into_iter()
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    let envelopes: Vec<Fetch> = conn
+        .session
+        .uid_fetch(uid_set(&found), "(UID ENVELOPE)")
+        .await
+        .map_err(command_error)?
+        .try_collect()
+        .await
+        .map_err(command_error)?;
+    let wanted = format!("<{message_id}>");
+    Ok(envelopes
+        .iter()
+        .filter(|f| {
+            f.envelope()
+                .and_then(|e| e.message_id.as_ref())
+                .is_some_and(|m| String::from_utf8_lossy(m).trim() == wanted)
+        })
+        .filter_map(|f| f.uid)
+        .collect())
+}
+
+/// Efface ces messages du dossier sélectionné. Sans UIDPLUS, ils restent marqués supprimés : un EXPUNGE de tout le dossier effacerait aussi ce qu'un autre client y a marqué.
+async fn erase(conn: &mut Conn, uids: &[u32]) -> Result<(), ProviderError> {
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let set = uid_set(uids);
+    store_flag(conn, &set, "+FLAGS.SILENT (\\Deleted)").await?;
+    if conn.uidplus {
+        let _: Vec<_> = conn
+            .session
+            .uid_expunge(&set)
+            .await
+            .map_err(command_error)?
+            .try_collect()
+            .await
+            .map_err(command_error)?;
+    }
+    Ok(())
 }
 
 /// Déplacement sans MOVE (UIDPLUS seul) : copie, puis marquage et effacement de la source. COPY garde les drapeaux : marquée avant, la copie arriverait supprimée elle aussi. Un message déjà copié par un essai précédent, dont l'effacement avait échoué (droits…), n'est pas copié une seconde fois.
@@ -889,6 +1003,7 @@ async fn destination_on(
     let name = match target {
         FolderRole::Archive => "Archive",
         FolderRole::Junk => "Junk",
+        FolderRole::Drafts => "Drafts",
         other => {
             return Err(ProviderError::Other(format!(
                 "aucun dossier « {} » sur le serveur",
@@ -1279,6 +1394,73 @@ mod tests {
             },
             commands,
         )
+    }
+
+    /// Serveur avec deux dossiers de brouillons : le brouillon `<d4@exemple.fr>` (UID 7) est dans le second. Note les commandes avec le dossier sélectionné.
+    async fn two_drafts_folders() -> (ServerConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = commands.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut selected = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                seen.lock().unwrap().push(format!("{selected}: {command}"));
+                let words: Vec<&str> = command.split(' ').collect();
+                let verb = if words.first() == Some(&"UID") {
+                    words.get(1).copied().unwrap_or_default()
+                } else {
+                    words[0]
+                };
+                let here = selected == "Brouillons";
+                let reply = match verb {
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK done\r\n"),
+                    "LIST" => format!(
+                        "* LIST () \"/\" INBOX\r\n* LIST (\\Drafts) \"/\" Drafts\r\n* LIST (\\Drafts) \"/\" Brouillons\r\n{tag} OK done\r\n"
+                    ),
+                    "SELECT" | "EXAMINE" => {
+                        selected = words.get(1).unwrap_or(&"").trim_matches('"').to_owned();
+                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK done\r\n")
+                    }
+                    "SEARCH" if here => format!("* SEARCH 7\r\n{tag} OK done\r\n"),
+                    "SEARCH" => format!("* SEARCH\r\n{tag} OK done\r\n"),
+                    "FETCH" if here => format!(
+                        "* 1 FETCH (UID 7 ENVELOPE (NIL \"Projet\" NIL NIL NIL NIL NIL NIL NIL \"<d4@exemple.fr>\"))\r\n{tag} OK done\r\n"
+                    ),
+                    _ => format!("{tag} OK done\r\n"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port,
+                security: Security::None,
+                username: "moi".into(),
+            },
+            commands,
+        )
+    }
+
+    /// Un brouillon rangé dans un second dossier de brouillons (celui d'un autre client) est retiré là où il est.
+    #[tokio::test]
+    async fn a_draft_is_deleted_from_every_drafts_folder() {
+        let (server, commands) = two_drafts_folders().await;
+        let provider = ImapProvider::new(server, "secret".into());
+        provider.delete_draft("d4@exemple.fr").await.unwrap();
+        let seen = commands.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|c| c.starts_with("Brouillons: UID STORE 7 +FLAGS")),
+            "{seen:#?}"
+        );
+        assert!(seen.iter().any(|c| c == "Brouillons: UID EXPUNGE 7"), "{seen:#?}");
     }
 
     fn inbox_folder() -> thoda_core::RemoteFolder {

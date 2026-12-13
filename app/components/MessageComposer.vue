@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { MAX_ATTACHMENTS, emptyDraft } from '~/stores/composer'
+import type { ComposeDraft } from '~/stores/composer'
 
 /** Zone de rédaction : sous le fil pour répondre, ou seule pour un nouveau message (champs De / À / Objet). */
 const props = defineProps<{
@@ -109,6 +110,42 @@ watch(() => composer.replyRequests, () => {
 onMounted(() => {
   if (props.mode === 'new') focus()
 })
+
+/** Pause d'écriture après laquelle le brouillon se range sur le serveur. */
+const AUTOSAVE = 2000
+const saveSoon = useDebounceFn((d: ComposeDraft) => composer.saveDraft(d), AUTOSAVE)
+const content = computed(() => {
+  const d = draft.value
+  return JSON.stringify([d.accountId, d.from, d.to, d.cc, d.bcc, d.subject, d.body, d.attachments.map(a => a.path), d.ready])
+})
+watch(content, () => {
+  void saveSoon(draft.value)
+})
+// Une autre réponse prend la place (autre fil) : celle qu'on quitte est rangée sans attendre.
+watch(draft, (_, previous) => {
+  if (previous) void composer.saveDraft(previous)
+})
+onBeforeUnmount(() => {
+  void composer.saveDraft(draft.value)
+})
+
+const savedTime = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' })
+const saveState = computed(() => {
+  const d = draft.value
+  if (d.saveError) return { label: 'Brouillon non enregistré sur le serveur', title: d.saveError, class: 'text-warning' }
+  if (d.savedAt) return { label: `Brouillon enregistré à ${savedTime.format(d.savedAt)}`, title: undefined, class: '' }
+  return null
+})
+
+async function discard() {
+  try {
+    if (props.mode === 'new') await composer.discardNew()
+    else if (props.draftKey !== undefined) await composer.discardReply(props.draftKey)
+  }
+  catch (e) {
+    toast.add({ title: 'Brouillon non supprimé du serveur', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+  }
+}
 </script>
 
 <template>
@@ -304,6 +341,13 @@ onMounted(() => {
       <span>Markdown → HTML + texte</span>
       <span>·</span>
       <span>{{ account ? `Signature : ${account.label}` : 'Choisis un compte' }}</span>
+      <template v-if="saveState">
+        <span>·</span>
+        <span
+          :class="saveState.class"
+          :title="saveState.title"
+        >{{ saveState.label }}</span>
+      </template>
       <UButton
         icon="i-lucide-paperclip"
         label="Joindre"
@@ -316,7 +360,7 @@ onMounted(() => {
         @click="attach"
       />
       <UButton
-        v-if="mode === 'new'"
+        v-if="mode === 'new' || hasContent || draft.draftId"
         icon="i-lucide-trash-2"
         color="neutral"
         variant="ghost"
@@ -324,7 +368,7 @@ onMounted(() => {
         aria-label="Supprimer le brouillon"
         :disabled="composer.sending"
         title="Supprimer le brouillon"
-        @click="composer.discardNew()"
+        @click="discard"
       />
       <UButton
         type="submit"

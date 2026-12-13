@@ -23,6 +23,20 @@ pub fn archive(message: &OutgoingMessage) -> Result<Vec<u8>, ProviderError> {
     Ok(mime(message, true)?.formatted())
 }
 
+/// Un brouillon, rangé comme la copie d'un envoi. Il peut n'avoir encore aucun destinataire : lettre en exige un pour l'enveloppe, qui n'est jamais écrite dans le message.
+pub fn draft(message: &OutgoingMessage) -> Result<Vec<u8>, ProviderError> {
+    if !message.to.is_empty() || !message.cc.is_empty() || !message.bcc.is_empty() {
+        return archive(message);
+    }
+    let with_envelope = OutgoingMessage {
+        bcc: vec![message.from.clone()],
+        ..message.clone()
+    };
+    let formatted = String::from_utf8(mime(&with_envelope, false)?.formatted())
+        .map_err(|e| ProviderError::Other(format!("brouillon illisible : {e}")))?;
+    Ok(formatted.into_bytes())
+}
+
 fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderError> {
     let invalid = |e: &dyn std::fmt::Display| ProviderError::Other(format!("adresse invalide : {e}"));
     let mailbox = |a: &Address| -> Result<Mailbox, ProviderError> {
@@ -157,6 +171,59 @@ pub(crate) mod tests {
             html: "<div dir=\"auto\"><p><strong>Oui</strong>, à 10 h.</p></div>".into(),
             attachments: vec![],
         }
+    }
+
+    /// Un brouillon garde tout, copie cachée comprise, et peut n'avoir encore aucun destinataire.
+    #[test]
+    fn a_draft_keeps_everything_even_without_recipients() {
+        let raw = String::from_utf8(draft(&outgoing()).unwrap()).unwrap();
+        assert!(raw.contains("Bcc: cache@exemple.fr"), "{raw}");
+        assert!(raw.contains("Message-ID: <abc@exemple.fr>"), "{raw}");
+        let empty = OutgoingMessage {
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            ..outgoing()
+        };
+        let raw = String::from_utf8(draft(&empty).unwrap()).unwrap();
+        assert!(raw.contains("Subject: Re: Mise en prod jeudi"), "{raw}");
+        assert!(!raw.contains("\nTo:") && !raw.contains("Bcc:"), "{raw}");
+    }
+
+    /// Un brouillon relu donne ce qui a été écrit : expéditeur, destinataires (copie cachée comprise), objet, réponse, texte et pièces jointes.
+    #[test]
+    fn a_draft_reads_back_as_written() {
+        let mut message = outgoing();
+        message.attachments = vec![thoda_core::OutgoingAttachment {
+            filename: "Devis été.pdf".into(),
+            mime: "application/pdf".into(),
+            data: b"%PDF-1.4\n".to_vec(),
+        }];
+        let read = crate::parse::draft_of(&draft(&message).unwrap()).unwrap();
+        assert_eq!(read.message_id, "abc@exemple.fr");
+        assert_eq!(read.from, message.from);
+        assert_eq!(
+            (read.to, read.cc, read.bcc),
+            (message.to, message.cc, message.bcc)
+        );
+        assert_eq!(read.subject, message.subject);
+        assert_eq!(read.in_reply_to.as_deref(), Some("b@exemple.fr"));
+        assert_eq!(read.text.trim_end(), "**Oui**, à 10 h.");
+        assert_eq!(read.attachments.len(), 1);
+        assert_eq!(read.attachments[0].filename, "Devis été.pdf");
+        assert_eq!(read.attachments[0].mime, "application/pdf");
+        assert_eq!(read.attachments[0].data, b"%PDF-1.4\n");
+    }
+
+    /// Un brouillon d'un autre client sans partie texte : son HTML est ramené au texte.
+    #[test]
+    fn an_html_only_draft_reads_back_as_text() {
+        let raw = "From: moi@exemple.fr\r\nSubject: Projet\r\nMessage-ID: <x@exemple.fr>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Bonjour <b>Julien</b></p><p>À demain</p>\r\n";
+        let read = crate::parse::draft_of(raw.as_bytes()).unwrap();
+        assert!(read.text.contains("Bonjour Julien"), "{}", read.text);
+        assert!(read.text.contains("À demain"), "{}", read.text);
+        assert!(read.to.is_empty() && read.attachments.is_empty());
+        assert!(crate::parse::draft_of(b"").is_none());
     }
 
     fn formatted(message: &Message) -> String {

@@ -4,22 +4,33 @@ import type { ListRow_Serialize } from '~/bindings'
 const props = defineProps<{ row: ListRow_Serialize, expanded: boolean }>()
 const emit = defineEmits<{ toggle: [] }>()
 
-const reader = useReaderStore()
-const from = computed(() => props.row.senders.join(', '))
+const mail = useMailStore()
+const openRow = useOpenRow()
+const shown = useShown()
+/** Brouillon : ses destinataires à la place des expéditeurs. */
+const isDraft = computed(() => mail.prefs.filter === 'drafts' && props.row.messageId !== null)
+const from = computed(() => {
+  if (!isDraft.value) return props.row.senders.join(', ')
+  return props.row.senders.length ? `À ${props.row.senders.join(', ')}` : 'Sans destinataire'
+})
 const now = useNow()
 const time = computed(() => formatListDate(props.row.date, now.value))
-const isOpen = computed(() => reader.thread?.id === props.row.threadId)
+/** Le fil ouvert, ou dans les Brouillons, le brouillon en rédaction. */
+const selected = computed(() => shownRow(props.row, shown.value))
+const isOpen = computed(() => selected.value.open)
 const foldable = computed(() => props.row.messageId === null && props.row.messageCount > 1)
+/** Une réponse en brouillon : le nombre de messages de son fil n'est pas le sien. */
+const count = computed(() => (isDraft.value ? 1 : props.row.messageCount))
 
 const messages = useThreadMessages(() => props.row, () => props.expanded)
 
 function open(messageId: number | null = props.row.messageId) {
-  void reader.open(props.row.threadId, messageId)
+  void openRow(props.row, messageId)
 }
 
 const root = ref<HTMLElement>()
 /** Ligne ouverte au clavier (j / k) : elle reste visible dans la liste. */
-const current = computed(() => isOpen.value && (props.row.messageId === null || props.row.messageId === reader.focusId))
+const current = computed(() => selected.value.exact)
 watch(current, (now) => {
   if (now) root.value?.scrollIntoView({ block: 'nearest' })
 })
@@ -74,9 +85,9 @@ watch(current, (now) => {
           :class="row.unread ? 'font-semibold text-highlighted' : 'text-toned'"
         >
           {{ from }}<span
-            v-if="row.messageCount > 1"
+            v-if="count > 1"
             class="font-normal text-muted"
-          > · {{ row.messageCount }}</span>
+          > · {{ count }}</span>
         </span>
         <span class="min-w-0 flex-1 truncate">
           <span :class="row.unread ? 'font-semibold text-highlighted' : 'text-toned'">{{ row.subject }}</span>

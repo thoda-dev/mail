@@ -75,6 +75,14 @@ export const commands = {
 	replyDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ReplyDraft_Serialize>("reply_draft", { message }, options),
 	/** Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. Renvoie ce qu'il faut signaler malgré l'envoi réussi. */
 	sendMessage: (draft: Draft_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("send_message", { draft }, options),
+	/** Range le brouillon sur le serveur, à la place de sa version précédente. Une erreur : rien n'a été envoyé au serveur. */
+	saveDraft: (draft: Draft_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SavedDraft_Serialize>("save_draft", { draft }, options),
+	/** Retire le brouillon du serveur : la rédaction est abandonnée. */
+	discardDraft: (account: number, draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("discard_draft", { account, draftId }, options),
+	/** Relit un brouillon du serveur pour en reprendre la rédaction : le sien, ou celui d'un autre client. */
+	openDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ResumedDraft_Serialize>("open_draft", { message }, options),
+	/** La rédaction a rangé ses brouillons : l'appli peut se fermer. */
+	draftsFlushed: (options?: InvokeOptions) => __TAURI_INVOKE<void>("drafts_flushed", undefined, options),
 	/** Signature HTML du compte, telle que saisie. */
 	accountSignature: (account: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("account_signature", { account }, options),
 	setAccountSignature: (account: number, html: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_account_signature", { account, html }, options),
@@ -95,6 +103,7 @@ export const commands = {
 /** Events */
 export const events = {
 	accountsChanged: makeEvent<AccountsChanged, AccountsChanged>("accounts-changed"),
+	flushDrafts: makeEvent<FlushDrafts, FlushDrafts>("flush-drafts"),
 	mailChanged: makeEvent<MailChanged, MailChanged>("mail-changed"),
 	syncStatus: makeEvent<SyncStatus_Serialize, SyncStatus_Deserialize>("sync-status"),
 	updateStatus: makeEvent<UpdateStatus, UpdateStatus>("update-status"),
@@ -297,6 +306,8 @@ export type Draft_Deserialize = {
 	attachments: string[],
 	/**  Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale. */
 	from?: string | null,
+	/**  Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement, retiré une fois le message parti. */
+	draftId?: string | null,
 };
 
 /**  Message à envoyer. Les adresses sont telles que saisies : « Julien <julien@exemple.fr> » ou « julien@exemple.fr ». */
@@ -316,7 +327,12 @@ export type Draft_Serialize = {
 	attachments: string[],
 	/**  Adresse d'envoi choisie (la principale ou une adresse d'envoi du compte). `None` : la principale. */
 	from: string | null,
+	/**  Brouillon rangé sur le serveur ([`crate::drafts::save_draft`]) : remplacé à chaque enregistrement, retiré une fois le message parti. */
+	draftId: string | null,
 };
+
+/**  L'appli va se fermer : la rédaction range ses brouillons sur le serveur, puis le confirme ([`crate::quit::drafts_flushed`]). */
+export type FlushDrafts = null;
 
 export type ForwardHeader = {
 	name: string,
@@ -342,7 +358,9 @@ export type ListFilter = "all" | "unread" |
 /**  Ce que j'ai écrit : les fils où j'ai répondu, ou mes seuls messages en mode Lignes. */
 "sent" | 
 /**  Ce qui a quitté la boîte de réception pour les archives. Les autres filtres ne le montrent pas. */
-"archived";
+"archived" | 
+/**  Les brouillons, un par ligne quel que soit le mode, absents des autres filtres. */
+"drafts";
 
 export type ListMode = 
 /**  Une ligne par fil. */
@@ -397,6 +415,8 @@ export type ListRow_Deserialize = {
 	fromMe: boolean,
 	/**  Le message, ou un message visible du fil, a des pièces jointes. */
 	hasAttachments: boolean,
+	/**  Filtre Brouillons : le `Message-ID` du brouillon, qui le reconnaît dans la rédaction en cours. */
+	draftId?: string | null,
 };
 
 export type ListRow_Serialize = {
@@ -418,6 +438,8 @@ export type ListRow_Serialize = {
 	fromMe: boolean,
 	/**  Le message, ou un message visible du fil, a des pièces jointes. */
 	hasAttachments: boolean,
+	/**  Filtre Brouillons : le `Message-ID` du brouillon, qui le reconnaît dans la rédaction en cours. */
+	draftId: string | null,
 };
 
 /**  Des fils ont changé dans le cache local. */
@@ -641,6 +663,66 @@ export type ReplyDraft_Serialize = {
 	subject: string,
 };
 
+/**  Brouillon relu, prêt pour la rédaction. */
+export type ResumedDraft = ResumedDraft_Serialize | ResumedDraft_Deserialize;
+
+/**  Brouillon relu, prêt pour la rédaction. */
+export type ResumedDraft_Deserialize = {
+	/**  À repasser aux enregistrements suivants et à l'envoi, qui le retire du serveur. */
+	draftId: string,
+	accountId: number,
+	/**  Adresse d'envoi du compte. `None` : la principale. */
+	from?: string | null,
+	to: string[],
+	cc: string[],
+	bcc: string[],
+	subject: string,
+	/**  Corps en Markdown. */
+	body: string,
+	/**  Message auquel il répond, s'il est toujours là. */
+	replyTo?: number | null,
+	replyToHeader?: string | null,
+	attachments: PickedFile[],
+};
+
+/**  Brouillon relu, prêt pour la rédaction. */
+export type ResumedDraft_Serialize = {
+	/**  À repasser aux enregistrements suivants et à l'envoi, qui le retire du serveur. */
+	draftId: string,
+	accountId: number,
+	/**  Adresse d'envoi du compte. `None` : la principale. */
+	from: string | null,
+	to: string[],
+	cc: string[],
+	bcc: string[],
+	subject: string,
+	/**  Corps en Markdown. */
+	body: string,
+	/**  Message auquel il répond, s'il est toujours là. */
+	replyTo: number | null,
+	replyToHeader: string | null,
+	attachments: PickedFile[],
+};
+
+/**  Résultat d'un enregistrement de brouillon. */
+export type SavedDraft = SavedDraft_Serialize | SavedDraft_Deserialize;
+
+/**  Résultat d'un enregistrement de brouillon. */
+export type SavedDraft_Deserialize = {
+	/**  Identifiant (`Message-ID`) à repasser aux enregistrements suivants et à l'envoi, même après un échec : la copie a pu être rangée avant, et le prochain essai la remplace au lieu d'en ajouter une. `None` pour un compte qui ne garde pas de brouillons (démonstration) : il reste dans l'appli. */
+	draftId?: string | null,
+	/**  Échec du serveur, au résultat incertain. */
+	failure?: string | null,
+};
+
+/**  Résultat d'un enregistrement de brouillon. */
+export type SavedDraft_Serialize = {
+	/**  Identifiant (`Message-ID`) à repasser aux enregistrements suivants et à l'envoi, même après un échec : la copie a pu être rangée avant, et le prochain essai la remplace au lieu d'en ajouter une. `None` pour un compte qui ne garde pas de brouillons (démonstration) : il reste dans l'appli. */
+	draftId: string | null,
+	/**  Échec du serveur, au résultat incertain. */
+	failure: string | null,
+};
+
 /**  Un fil trouvé, représenté par son message le plus récent qui correspond. */
 export type SearchHit = {
 	threadId: number,
@@ -713,6 +795,12 @@ export type SyncStatus_Serialize = {
 	error: string | null,
 };
 
+/**  Brouillon d'une réponse : son message dans le cache, et son `Message-ID`, qui le reconnaît dans la rédaction. */
+export type ThreadDraft = {
+	message: number,
+	draftId: string,
+};
+
 /**  Une conversation ouverte dans le drawer. */
 export type ThreadView = ThreadView_Serialize | ThreadView_Deserialize;
 
@@ -727,6 +815,8 @@ export type ThreadView_Deserialize = {
 	inInbox: boolean,
 	/**  Du plus ancien au plus récent. */
 	messages: MessageSummary_Deserialize[],
+	/**  Réponse en brouillon dans ce fil (avec un `In-Reply-To`), la plus récente : la rédaction la reprend. */
+	draft?: ThreadDraft | null,
 };
 
 /**  Une conversation ouverte dans le drawer. */
@@ -740,6 +830,8 @@ export type ThreadView_Serialize = {
 	inInbox: boolean,
 	/**  Du plus ancien au plus récent. */
 	messages: MessageSummary_Serialize[],
+	/**  Réponse en brouillon dans ce fil (avec un `In-Reply-To`), la plus récente : la rédaction la reprend. */
+	draft: ThreadDraft | null,
 };
 
 export type UpdateChannel = "stable" | "beta";

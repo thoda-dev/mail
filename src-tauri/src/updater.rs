@@ -1,7 +1,7 @@
 //! Mises à jour automatiques signées (tauri-plugin-updater).
 //!
 //! - Manifestes publiés par la CI dans la release GitHub fixe `updater` : `stable.json` et `beta.json`.
-//! - Vérification au lancement puis toutes les 6 h ; téléchargement en tâche de fond, installation à la fermeture ou à la demande.
+//! - Vérification au lancement puis toutes les heures ; téléchargement en tâche de fond, installation à la fermeture ou à la demande.
 //! - Désactivé en développement.
 
 use std::sync::Mutex;
@@ -17,7 +17,7 @@ use crate::state::AppState;
 
 const MANIFEST_BASE: &str = "https://github.com/thoda-dev/mail/releases/download/updater";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Mise à jour téléchargée, en attente d'installation.
 #[derive(Default)]
