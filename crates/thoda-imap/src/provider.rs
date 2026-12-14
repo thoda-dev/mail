@@ -1027,6 +1027,7 @@ async fn destination_on(
         FolderRole::Archive => "Archive",
         FolderRole::Junk => "Junk",
         FolderRole::Drafts => "Drafts",
+        FolderRole::Trash => "Trash",
         other => {
             return Err(ProviderError::Other(tr!(
                 "aucun dossier « {} » sur le serveur",

@@ -8,7 +8,9 @@ mod credentials;
 mod drafts;
 mod events;
 mod filing;
+mod forward;
 mod groups;
+mod notify;
 mod people;
 mod prefs;
 mod quit;
@@ -64,8 +66,11 @@ fn specta_builder() -> Builder<tauri::Wry> {
             reading::message_thread,
             reading::message_content,
             reading::mark_thread_read,
+            reading::set_unread,
             reading::set_view_mode,
             filing::move_messages,
+            filing::restore_from_trash,
+            forward::forward_draft,
             filing::block_sender,
             filing::unblock_sender,
             filing::blocked_senders,
@@ -132,6 +137,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;

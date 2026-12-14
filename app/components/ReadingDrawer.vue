@@ -57,12 +57,19 @@ const account = computed(() => mail.accounts.find(a => a.id === reader.thread?.a
 const folders = computed(() => [...new Set(reader.thread?.messages.flatMap(m => m.folders) ?? [])])
 
 const filing = useFiling()
-/** Spam et blocage : moins courants qu'archiver, rangés dans un menu. */
+const forwarding = useForward()
+/** Transférer, lu / non lu, spam et blocage : moins courants qu'archiver, rangés dans un menu. */
 const threadMenu = computed(() => {
   const thread = reader.thread
   if (!thread) return []
   const senders = [...new Set(thread.messages.filter(m => !m.fromMe).map(m => m.from.email))]
+  const unread = thread.messages.some(m => m.unread)
+  const shown = forwarding.shown()
   return [
+    ...(shown === null ? [] : [{ label: t('reader.drawer.forward'), icon: 'i-lucide-forward', kbds: ['F'], onSelect: () => forwarding.forward(shown) }]),
+    unread
+      ? { label: t('reader.drawer.markRead'), icon: 'i-lucide-mail-open', kbds: ['U'], onSelect: () => reader.setUnread(null, false) }
+      : { label: t('reader.drawer.markUnread'), icon: 'i-lucide-mail', kbds: ['U'], onSelect: () => reader.setUnread(null, true) },
     ...(senders.length ? [{ label: t('reader.drawer.spamThread'), icon: 'i-lucide-shield-alert', onSelect: () => filing.spamThread(thread) }] : []),
     ...senders.map(address => ({ label: t('reader.drawer.block', { address }), icon: 'i-lucide-ban', onSelect: () => filing.blockSender(address) })),
   ]
@@ -220,6 +227,15 @@ function onScroll() {
           :aria-label="t('reader.drawer.archiveThread')"
           :title="t('reader.drawer.archiveThread')"
           @click="filing.archiveThread(reader.thread)"
+        />
+        <UButton
+          icon="i-lucide-trash-2"
+          color="neutral"
+          variant="outline"
+          size="sm"
+          :aria-label="t('reader.drawer.deleteThread')"
+          :title="t('reader.drawer.deleteThread')"
+          @click="filing.deleteThread(reader.thread)"
         />
         <UDropdownMenu
           v-if="threadMenu.length"

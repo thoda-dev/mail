@@ -10,6 +10,7 @@ const { t } = useI18n()
 const mail = useMailStore()
 const composer = useComposerStore()
 const reader = useReaderStore()
+const forwarding = useForward()
 const filing = useFiling()
 const colorMode = useColorMode()
 const updates = useUpdates()
@@ -40,9 +41,9 @@ function run(action: () => unknown) {
   }
 }
 
-/** Actions sur le fil ouvert dans le drawer. */
+/** Actions sur le fil ouvert dans le drawer, s'il est visible. */
 const threadItems = computed<CommandPaletteItem[]>(() => {
-  const thread = reader.thread
+  const thread = reader.shownThread
   if (!thread) return []
   const senders = [...new Set(thread.messages.filter(m => !m.fromMe).map(m => m.from.email))]
   // Hors de la boîte de réception et des archives (mes envois seuls, un dossier personnel), il n'y a rien à archiver.
@@ -51,8 +52,14 @@ const threadItems = computed<CommandPaletteItem[]>(() => {
     : thread.inInbox
       ? [{ label: t('app.palette.archiveThread'), icon: 'i-lucide-archive', kbds: ['E'], onSelect: run(() => filing.archiveThread(thread)) }]
       : []
+  const unread = thread.messages.some(m => m.unread)
   return [
     ...archiving,
+    ...(forwarding.shown() === null ? [] : [{ label: t('app.palette.forward'), icon: 'i-lucide-forward', kbds: ['F'], onSelect: run(() => forwarding.forward(forwarding.shown()!)) }]),
+    { label: t('app.palette.deleteThread'), icon: 'i-lucide-trash-2', kbds: ['#'], onSelect: run(() => filing.deleteThread(thread)) },
+    unread
+      ? { label: t('app.palette.markThreadRead'), icon: 'i-lucide-mail-open', kbds: ['U'], onSelect: run(() => reader.setUnread(null, false)) }
+      : { label: t('app.palette.markThreadUnread'), icon: 'i-lucide-mail', kbds: ['U'], onSelect: run(() => reader.setUnread(null, true)) },
     ...(senders.length ? [{ label: t('app.palette.spamThread'), icon: 'i-lucide-shield-alert', onSelect: run(() => filing.spamThread(thread)) }] : []),
     ...senders.map(address => ({ label: t('app.palette.blockSender', { address }), icon: 'i-lucide-ban', onSelect: run(() => filing.blockSender(address)) })),
   ]
@@ -126,6 +133,9 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
       mail.prefs.updateChannel === 'stable'
         ? { label: t('app.palette.betaChannel'), icon: 'i-lucide-flask-conical', onSelect: run(() => mail.savePrefs({ updateChannel: 'beta' })) }
         : { label: t('app.palette.stableChannel'), icon: 'i-lucide-shield-check', onSelect: run(() => mail.savePrefs({ updateChannel: 'stable' })) },
+      mail.prefs.notifications
+        ? { label: t('app.palette.notificationsOff'), icon: 'i-lucide-bell-off', onSelect: run(() => mail.savePrefs({ notifications: false })) }
+        : { label: t('app.palette.notificationsOn'), icon: 'i-lucide-bell', onSelect: run(() => mail.savePrefs({ notifications: true })) },
     ],
   },
   {

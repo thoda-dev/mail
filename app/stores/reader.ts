@@ -5,6 +5,7 @@ import { commands, events } from '~/bindings'
 import type { ThreadView_Serialize, ViewMode } from '~/bindings'
 import { useComposerStore } from './composer'
 import { useMailStore } from './mail'
+import { t } from '~/i18n'
 
 /** Fil ouvert dans le drawer de lecture. */
 export const useReaderStore = defineStore('reader', () => {
@@ -15,6 +16,9 @@ export const useReaderStore = defineStore('reader', () => {
   /** Augmente à chaque demande d'ouverture : le drawer recentre le message ciblé, même s'il l'était déjà. */
   const focusRequests = ref(0)
   const error = ref<string | null>(null)
+
+  /** Le fil que l'utilisateur voit : pendant la rédaction d'un nouveau message, le fil resté ouvert derrière est masqué, et les raccourcis ne doivent pas agir dessus. */
+  const shownThread = computed(() => (useComposerStore().composingNew ? null : thread.value))
 
   const account = computed(() => mail.accounts.find(a => a.id === thread.value?.accountId))
   const viewMode = computed<ViewMode>(() => account.value?.viewMode ?? 'clean')
@@ -28,6 +32,8 @@ export const useReaderStore = defineStore('reader', () => {
   let shown = 0
   /** Message demandé à l'ouverture : affiché même s'il est masqué (spam, corbeille), comme un résultat de recherche. */
   let revealed: number | null = null
+  /** Le fil affiché se marque lu à chaque chargement, sauf si l'utilisateur vient d'y remettre du non lu : jusqu'à sa prochaine ouverture. */
+  let markOnLoad = true
 
   async function load(id: number) {
     const current = generation
@@ -43,7 +49,7 @@ export const useReaderStore = defineStore('reader', () => {
     if (seq > shown) {
       shown = seq
       thread.value = loaded
-      if (loaded.messages.some(m => m.unread)) await commands.markThreadRead(id)
+      if (markOnLoad && loaded.messages.some(m => m.unread)) await commands.markThreadRead(id)
     }
     return loaded
   }
@@ -51,22 +57,34 @@ export const useReaderStore = defineStore('reader', () => {
   async function open(id: number, messageId: number | null = null) {
     useComposerStore().closeNew()
     const current = ++generation
+    // Le fil affiché, s'il reste ouvert faute de pouvoir ouvrir celui-ci, garde son message révélé et son non-lu.
+    const before = { revealed, markOnLoad }
+    const keepBefore = () => {
+      revealed = before.revealed
+      markOnLoad = before.markOnLoad
+    }
     requested = id
     revealed = messageId
+    markOnLoad = true
     mail.keepThread = id
     error.value = null
     try {
       const loaded = await load(id)
-      if (!loaded || current !== generation) return
+      if (current !== generation) return
+      if (!loaded) {
+        if (requested !== id) keepBefore()
+        return
+      }
       focusId.value = messageId ?? loaded.messages.at(-1)?.id ?? null
       focusRequests.value++
     }
     catch (e) {
       if (current !== generation) return
-      error.value = `Ce fil n’a pas pu s’ouvrir (${e}).`
+      error.value = t('reader.drawer.threadFailed', { error: String(e) })
       // Le fil affiché, s'il y en a un, reste le fil ouvert.
       requested = thread.value?.id ?? null
       mail.keepThread = requested
+      keepBefore()
     }
   }
 
@@ -80,6 +98,22 @@ export const useReaderStore = defineStore('reader', () => {
     mail.keepThread = null
     // En mode Non lus, le fil lu quitte la liste maintenant qu'il n'a plus le focus.
     await mail.refresh()
+  }
+
+  /** Marque le fil affiché (`messageId` nul), message révélé par la recherche compris, ou un de ses messages, lu ou non lu. Remis en non lu, il le reste tant que le fil est ouvert, sauf si tout le fil est relu. */
+  async function setUnread(messageId: number | null, unread: boolean) {
+    const shown = thread.value
+    if (!shown) return
+    // Relire un seul message ne relit pas les autres messages remis en non lu.
+    if (unread) markOnLoad = false
+    else if (messageId === null) markOnLoad = true
+    await commands.setUnread(shown.id, messageId, unread, revealed)
+  }
+
+  /** Marque un fil (`messageId` nul) ou un de ses messages depuis la liste, sans l'ouvrir. S'il est ouvert, le marquage passe par la lecture. */
+  async function markThread(threadId: number, messageId: number | null, unread: boolean) {
+    if (thread.value?.id === threadId) await setUnread(messageId, unread)
+    else await commands.setUnread(threadId, messageId, unread, null)
   }
 
   async function setViewMode(mode: ViewMode) {
@@ -122,5 +156,5 @@ export const useReaderStore = defineStore('reader', () => {
     unlisteners.splice(0).forEach(unlisten => unlisten())
   }
 
-  return { thread, focusId, focusRequests, error, viewMode, open, close, setViewMode, init, dispose }
+  return { thread, shownThread, focusId, focusRequests, error, viewMode, open, close, setUnread, markThread, setViewMode, init, dispose }
 })

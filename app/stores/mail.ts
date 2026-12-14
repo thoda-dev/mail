@@ -19,6 +19,7 @@ export const useMailStore = defineStore('mail', () => {
     drawerPinned: false,
     updateChannel: 'stable',
     language: 'system',
+    notifications: true,
   })
   const accounts = ref<Account_Serialize[]>([])
   const groups = ref<AccountGroup_Serialize[]>([])

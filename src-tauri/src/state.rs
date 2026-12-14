@@ -161,6 +161,11 @@ impl EventSink for TauriSink {
         })
         .emit(&self.app);
     }
+
+    fn new_mail(&self, _: AccountId, mails: Vec<thoda_store::NewMail>) {
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move { crate::notify::announce(&app, mails).await });
+    }
 }
 
 #[cfg(test)]

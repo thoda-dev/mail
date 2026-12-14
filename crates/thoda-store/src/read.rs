@@ -59,6 +59,8 @@ pub struct MessageSummary {
     /// Hors de la boîte de réception, rangé dans les archives.
     pub archived: bool,
     pub in_inbox: bool,
+    /// Dans la corbeille : affiché seulement trouvé par la recherche (`dans:corbeille`).
+    pub in_trash: bool,
 }
 
 /// Marquage à envoyer au serveur pour des emplacements d'un même dossier.
@@ -164,7 +166,8 @@ impl Store {
                  CASE WHEN b.quoted_text IS NULL THEN NULL ELSE COALESCE(b.quote_in_thread, 0) END AS quote_in_thread, ",
             archived_message!(),
             " AS archived,
-                 EXISTS (SELECT 1 FROM message_locations il JOIN folders inf ON inf.id = il.folder_id WHERE il.message_id = m.id AND inf.role = 'inbox') AS in_inbox, ",
+                 EXISTS (SELECT 1 FROM message_locations il JOIN folders inf ON inf.id = il.folder_id WHERE il.message_id = m.id AND inf.role = 'inbox') AS in_inbox,
+                 EXISTS (SELECT 1 FROM message_locations tl JOIN folders tf ON tf.id = tl.folder_id WHERE tl.message_id = m.id AND tf.role = 'trash') AS in_trash, ",
             folders_of!("fm.id = m.id"),
             " AS folders_json FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
              WHERE m.thread_id = ?1 AND (m.id IS ?2 OR ",
@@ -200,6 +203,7 @@ impl Store {
                     quote_in_thread: r.get::<Option<i64>, _>("quote_in_thread").map(|n| n as u32),
                     archived: r.get("archived"),
                     in_inbox: r.get("in_inbox"),
+                    in_trash: r.get("in_trash"),
                 })
             })
             .collect::<Result<_>>()?;
@@ -300,13 +304,19 @@ impl Store {
 
     /// Marque lus les messages visibles du fil, et met en attente leur marquage sur le serveur. Renvoie `true` s'il y avait du non lu.
     pub async fn mark_thread_read(&self, id: ThreadId) -> Result<bool> {
+        self.mark_thread_read_revealing(id, None).await
+    }
+
+    /// [`Self::mark_thread_read`], message révélé par la recherche compris (voir [`Self::thread_revealing`]).
+    pub async fn mark_thread_read_revealing(&self, id: ThreadId, reveal: Option<MessageId>) -> Result<bool> {
         let mut tx = self.write_tx().await?;
         let marked: Vec<MessageId> = sqlx::query_scalar(concat!(
-            "UPDATE messages AS m SET is_unread = 0 WHERE m.thread_id = ?1 AND m.is_unread = 1 AND ",
+            "UPDATE messages AS m SET is_unread = 0 WHERE m.thread_id = ?1 AND m.is_unread = 1 AND (m.id IS ?2 OR ",
             visible_message!(),
-            " RETURNING id"
+            ") RETURNING id"
         ))
         .bind(id)
+        .bind(reveal)
         .fetch_all(&mut **tx)
         .await?;
         if marked.is_empty() {
@@ -323,6 +333,57 @@ impl Store {
         refresh_threads(&mut tx, &BTreeSet::from([id])).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Marque `messages` lus ou non lus (seulement ceux à changer), et met en attente leur marquage sur le serveur. Choisis un par un, ils peuvent être dans le spam ou la corbeille, trouvés par la recherche. Renvoie les fils touchés.
+    pub async fn mark_messages(&self, messages: &[MessageId], unread: bool) -> Result<BTreeSet<ThreadId>> {
+        let mut tx = self.write_tx().await?;
+        let marked: Vec<(MessageId, ThreadId)> = sqlx::query_as(
+            "UPDATE messages AS m SET is_unread = ?2 WHERE m.id IN (SELECT value FROM json_each(?1)) AND m.is_unread <> ?2
+             RETURNING id, thread_id",
+        )
+        .bind(serde_json::to_string(messages)?)
+        .bind(unread)
+        .fetch_all(&mut **tx)
+        .await?;
+        if marked.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let ids: Vec<MessageId> = marked.iter().map(|(id, _)| *id).collect();
+        sqlx::query(
+            // `WHERE true` : sans lui, SQLite lit ON CONFLICT comme une jointure du SELECT.
+            "INSERT INTO pending_flags (message_id, seen) SELECT value, ?2 FROM json_each(?1) WHERE true
+             ON CONFLICT (message_id) DO UPDATE SET seen = excluded.seen",
+        )
+        .bind(serde_json::to_string(&ids)?)
+        .bind(!unread)
+        .execute(&mut **tx)
+        .await?;
+        let threads: BTreeSet<ThreadId> = marked.into_iter().map(|(_, thread)| thread).collect();
+        refresh_threads(&mut tx, &threads).await?;
+        tx.commit().await?;
+        Ok(threads)
+    }
+
+    /// Remet le fil en non lu, pour y revenir : son dernier message visible reçu (le dernier tout court s'il n'y a que les miens) redevient non lu. Le message révélé par la recherche compte parmi les visibles.
+    pub async fn mark_thread_unread(
+        &self,
+        id: ThreadId,
+        reveal: Option<MessageId>,
+    ) -> Result<BTreeSet<ThreadId>> {
+        let last: Option<MessageId> = sqlx::query_scalar(concat!(
+            "SELECT m.id FROM messages m WHERE m.thread_id = ?1 AND (m.id IS ?2 OR ",
+            visible_message!(),
+            ") ORDER BY m.is_from_me, m.date DESC, m.id DESC LIMIT 1"
+        ))
+        .bind(id)
+        .bind(reveal)
+        .fetch_optional(&self.pool)
+        .await?;
+        match last {
+            Some(message) => self.mark_messages(&[message], true).await,
+            None => Ok(BTreeSet::new()),
+        }
     }
 
     /// Marquages en attente d'un compte, regroupés par dossier et par valeur.

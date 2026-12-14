@@ -391,6 +391,20 @@ export const useComposerStore = defineStore('composer', () => {
     composingNew.value = true
   }
 
+  /** Transfère un message : un nouveau message avec son en-tête, son texte cité et ses pièces jointes, destinataires à choisir. Le message en cours est rangé sur le serveur d'abord, comme pour une reprise. */
+  async function forward(message: number) {
+    const ticket = ++resumes
+    if (fresh.value) await keepBeforeReplacing(fresh.value)
+    const accounts = identities
+    const prepared = await commands.forwardDraft(message)
+    if (ticket !== resumes) return
+    if (!accounts.has(prepared.accountId) || accounts.get(prepared.accountId) !== identities.get(prepared.accountId)) return
+    if (fresh.value) await keepBeforeReplacing(fresh.value)
+    if (ticket !== resumes) return
+    fresh.value = { ...emptyDraft(prepared.accountId), subject: prepared.subject, body: prepared.body, attachments: prepared.attachments }
+    composingNew.value = true
+  }
+
   /** Numéro de la dernière reprise de nouveau message demandée. */
   let resumes = 0
 
@@ -625,5 +639,5 @@ export const useComposerStore = defineStore('composer', () => {
     }
   })
 
-  return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, discardReply, reply, prepareReply, attach, send, saveDraft, flushDrafts, resumeNew, loadReplyDraft, chosenReply, shownReply }
+  return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, discardReply, reply, prepareReply, attach, send, forward, saveDraft, flushDrafts, resumeNew, loadReplyDraft, chosenReply, shownReply }
 })

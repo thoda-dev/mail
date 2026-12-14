@@ -371,6 +371,14 @@ async fn live_messages_move_between_inbox_archive_and_junk() {
     assert_eq!(back.role, Some(FolderRole::Inbox));
     assert_eq!(count(&mut admin, "INBOX").await, 1);
     assert_eq!(count(&mut admin, &archive.remote_name).await, 0);
+
+    let trash = provider
+        .move_to(&inbox, &["3".into()], FolderRole::Trash, None)
+        .await
+        .unwrap();
+    assert_eq!(trash.role, Some(FolderRole::Trash));
+    assert_eq!(count(&mut admin, "INBOX").await, 0);
+    assert_eq!(count(&mut admin, &trash.remote_name).await, 1);
 }
 
 fn draft(id: &str, body: &str) -> String {

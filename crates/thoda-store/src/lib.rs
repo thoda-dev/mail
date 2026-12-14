@@ -6,6 +6,7 @@ mod contacts;
 mod ingest;
 mod list;
 mod moves;
+mod notify;
 mod read;
 mod reply;
 mod search;
@@ -26,6 +27,7 @@ pub use addresses::AccountAddress;
 pub use contacts::{Contact, ContactId, RecipientSuggestion};
 pub use list::{ListFilter, ListMode, ListQuery, ListRow};
 pub use moves::{MAX_MOVE_BATCH, MoveBatch};
+pub use notify::NewMail;
 pub use read::{
     MessageSource, MessageSummary, PendingFlags, QuoteKind, StoredBody, StoredQuote, ThreadDraft, ThreadView,
 };

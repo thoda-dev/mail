@@ -1259,6 +1259,240 @@ async fn marking_a_thread_read_queues_the_server_flags() {
     assert!(store.pending_flags(account.id).await.unwrap().is_empty());
 }
 
+/// Un fil remis en non lu : son dernier message reçu (pas le mien) redevient non lu, sur le serveur aussi. Un message seul se marque lu ou non lu.
+#[tokio::test]
+async fn marking_unread_keeps_the_thread_for_later() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let sent = folder(&store, &account, "Sent", Some(FolderRole::Sent)).await;
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[
+                msg("p1", "Planning", &[], NOW - 7200),
+                msg("p2", "Re: Planning", &["p1"], NOW - 3600),
+            ],
+        )
+        .await
+        .unwrap();
+    let mut mine = sent_by("p3", "Re: Planning", ME, &[], NOW);
+    mine.references = vec!["p2".into()];
+    store.ingest(&account, sent, &[mine]).await.unwrap();
+    let thread = thread_of(&store, "Planning").await;
+    let unread = |view: ThreadView| -> Vec<bool> { view.messages.iter().map(|m| m.unread).collect() };
+
+    let touched = store.mark_thread_unread(thread, None).await.unwrap();
+    assert_eq!(touched, std::collections::BTreeSet::from([thread]));
+    assert_eq!(
+        unread(store.thread(thread).await.unwrap()),
+        [false, true, false],
+        "le dernier reçu, pas ma réponse"
+    );
+    assert_eq!(store.unread_thread_count(None).await.unwrap(), 1);
+    assert_eq!(
+        pending_summary(store.pending_flags(account.id).await.unwrap()),
+        vec![("INBOX".to_owned(), false, vec!["p2".to_owned()])]
+    );
+
+    let first = store.thread(thread).await.unwrap().messages[0].id;
+    store.mark_messages(&[first], true).await.unwrap();
+    assert_eq!(unread(store.thread(thread).await.unwrap()), [true, true, false]);
+    store.mark_messages(&[first], false).await.unwrap();
+    assert_eq!(unread(store.thread(thread).await.unwrap()), [false, true, false]);
+    assert!(
+        store.mark_messages(&[first], false).await.unwrap().is_empty(),
+        "rien à changer"
+    );
+}
+
+/// Seuls les mails arrivés après le premier appel sont annoncés, une fois : ni le contenu initial, ni un ancien mail rapatrié plus tard, ni mes envois, le spam, les expéditeurs bloqués ou le déjà lu.
+#[tokio::test]
+async fn only_new_unread_inbox_mail_is_announced_once() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    let unread = |id: &str, subject: &str, date: i64| IncomingMessage {
+        is_unread: true,
+        ..msg(id, subject, &[], date)
+    };
+    store
+        .ingest(&account, inbox, &[unread("old", "Déjà là", NOW - 3600)])
+        .await
+        .unwrap();
+    assert!(
+        store.unannounced_mail(account.id, NOW).await.unwrap().is_empty(),
+        "le premier appel fixe le départ"
+    );
+
+    store.block_sender("pub@exemple.fr").await.unwrap();
+    let mut blocked = unread("b", "Promo", NOW + 60);
+    blocked.from = Address::new("Pub", "pub@exemple.fr");
+    let mut mine = unread("m", "Mon envoi", NOW + 60);
+    mine.from = Address::new("Moi", ME);
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[
+                unread("n", "Nouveau", NOW + 60),
+                msg("r", "Déjà lu ailleurs", &[], NOW + 60),
+                unread("backfill", "Ancien rapatrié", NOW - 86_400),
+                blocked,
+                mine,
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .ingest(&account, junk, &[unread("s", "Spam", NOW + 60)])
+        .await
+        .unwrap();
+
+    let announced = store.unannounced_mail(account.id, NOW + 120).await.unwrap();
+    assert_eq!(
+        announced.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(),
+        ["Nouveau"]
+    );
+    assert!(
+        store
+            .unannounced_mail(account.id, NOW + 180)
+            .await
+            .unwrap()
+            .is_empty(),
+        "une seule fois"
+    );
+}
+
+/// Un message trouvé par la recherche dans le spam ou la corbeille se marque lu ou non lu, sur le serveur aussi.
+#[tokio::test]
+async fn a_message_found_in_the_spam_or_trash_can_be_marked() {
+    let (store, account) = setup().await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    let trash = folder(&store, &account, "Trash", Some(FolderRole::Trash)).await;
+    store
+        .ingest(&account, junk, &[msg("s", "Spam", &[], NOW)])
+        .await
+        .unwrap();
+    store
+        .ingest(&account, trash, &[msg("t", "Supprimé", &[], NOW)])
+        .await
+        .unwrap();
+    let s = message_with(&store, "Spam").await;
+    let t = message_with(&store, "Supprimé").await;
+
+    let touched = store.mark_messages(&[s, t], true).await.unwrap();
+    assert_eq!(touched.len(), 2);
+    assert_eq!(
+        pending_summary(store.pending_flags(account.id).await.unwrap()),
+        vec![
+            ("Junk".to_owned(), false, vec!["s".to_owned()]),
+            ("Trash".to_owned(), false, vec!["t".to_owned()]),
+        ]
+    );
+}
+
+/// Un message révélé par la recherche dans le spam se marque avec son fil quand on le demande ; l'ouverture seule ne le marque pas.
+#[tokio::test]
+async fn marking_the_thread_includes_the_message_the_search_revealed() {
+    let (store, account) = setup().await;
+    let junk = folder(&store, &account, "Junk", Some(FolderRole::Junk)).await;
+    let unread = IncomingMessage {
+        is_unread: true,
+        ..msg("s", "Spam", &[], NOW)
+    };
+    store.ingest(&account, junk, &[unread]).await.unwrap();
+    let s = message_with(&store, "Spam").await;
+    let thread = store.message_thread(s).await.unwrap().unwrap();
+    let is_unread = |view: ThreadView| view.messages[0].unread;
+
+    assert!(
+        !store.mark_thread_read(thread).await.unwrap(),
+        "à l'ouverture : rien"
+    );
+    assert!(is_unread(store.thread_revealing(thread, Some(s)).await.unwrap()));
+
+    assert!(store.mark_thread_read_revealing(thread, Some(s)).await.unwrap());
+    assert!(!is_unread(store.thread_revealing(thread, Some(s)).await.unwrap()));
+
+    let touched = store.mark_thread_unread(thread, Some(s)).await.unwrap();
+    assert_eq!(touched, std::collections::BTreeSet::from([thread]));
+    assert!(is_unread(store.thread_revealing(thread, Some(s)).await.unwrap()));
+}
+
+/// Un compte retiré emporte son point de départ des annonces : un compte ajouté ensuite, même s'il reprend son identifiant, repart de zéro.
+#[tokio::test]
+async fn a_removed_account_forgets_what_it_announced() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Ancien", &[], NOW)])
+        .await
+        .unwrap();
+    store.unannounced_mail(account.id, NOW).await.unwrap();
+    store.delete_account(account.id).await.unwrap();
+    assert!(
+        store
+            .setting::<serde_json::Value>(&format!("notified:{}", account.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store.unannounced_mail(account.id, NOW).await.unwrap().is_empty(),
+        "compte disparu : rien n'est retenu"
+    );
+    assert!(
+        store
+            .setting::<serde_json::Value>(&format!("notified:{}", account.id))
+            .await
+            .unwrap()
+            .is_none(),
+        "ni recréé pour lui"
+    );
+}
+
+/// Un identifiant de message libéré puis repris par SQLite ne fait pas manquer l'annonce du mail qui le reprend.
+#[tokio::test]
+async fn a_reused_message_id_is_still_announced() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    let unread = |id: &str, subject: &str, date: i64| IncomingMessage {
+        is_unread: true,
+        ..msg(id, subject, &[], date)
+    };
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[unread("a", "Premier", NOW), unread("b", "Second", NOW)],
+        )
+        .await
+        .unwrap();
+    store.unannounced_mail(account.id, NOW).await.unwrap();
+    let b = message_with(&store, "Second").await;
+    sqlx::query("DELETE FROM messages WHERE id = ?1")
+        .bind(b)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    store
+        .ingest(&account, inbox, &[unread("c", "Nouveau", NOW + 60)])
+        .await
+        .unwrap();
+    assert_eq!(
+        message_with(&store, "Nouveau").await,
+        b,
+        "SQLite reprend l'identifiant"
+    );
+    let announced = store.unannounced_mail(account.id, NOW + 120).await.unwrap();
+    assert_eq!(
+        announced.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(),
+        ["Nouveau"]
+    );
+}
+
 /// Tant que le serveur n'a pas reçu le marquage, la synchro ne remet pas le message en non lu.
 #[tokio::test]
 async fn sync_does_not_undo_a_flag_still_pending() {
@@ -1978,7 +2212,7 @@ async fn message_with(store: &Store, subject: &str) -> MessageId {
         .unwrap()
 }
 
-/// Archiver quitte la boîte de réception ; désarchiver quitte les archives ; le spam quitte tout sauf Envoyés.
+/// Archiver quitte la boîte de réception ; désarchiver quitte les archives ; le spam quitte tout sauf Envoyés ; supprimer quitte tout.
 #[tokio::test]
 async fn moves_leave_the_right_folders() {
     let (store, account) = setup().await;
@@ -2053,6 +2287,56 @@ async fn moves_leave_the_right_folders() {
             ("INBOX".to_owned(), vec!["a".to_owned()]),
             ("Projets".to_owned(), vec!["p".to_owned()])
         ]
+    );
+    assert_eq!(
+        names(
+            store
+                .move_sources(&[a, b, g, p, m], FolderRole::Trash)
+                .await
+                .unwrap()
+        ),
+        [
+            ("INBOX".to_owned(), vec!["a".to_owned()]),
+            ("Archive".to_owned(), vec!["b".to_owned()]),
+            ("Projets".to_owned(), vec!["p".to_owned()]),
+            ("Sent".to_owned(), vec!["m".to_owned()]),
+            ("All".to_owned(), vec!["g".to_owned()])
+        ],
+        "supprimer quitte tous les dossiers, mes envois compris"
+    );
+}
+
+/// Un message supprimé se remet dans la boîte de réception depuis la corbeille.
+#[tokio::test]
+async fn a_deleted_message_comes_back_from_the_trash() {
+    let (store, account) = setup().await;
+    let trash = folder(&store, &account, "Trash", Some(FolderRole::Trash)).await;
+    store
+        .ingest(&account, trash, &[msg("t", "Supprimé", &[], 100)])
+        .await
+        .unwrap();
+    let t = message_with(&store, "Supprimé").await;
+    let batches = store.trash_sources(&[t]).await.unwrap();
+    assert_eq!(
+        batches
+            .iter()
+            .map(|b| b.folder.remote_name.as_str())
+            .collect::<Vec<_>>(),
+        ["Trash"]
+    );
+    assert!(
+        store
+            .move_sources(&[t], FolderRole::Trash)
+            .await
+            .unwrap()
+            .is_empty(),
+        "déjà dans la corbeille"
+    );
+    let thread = store.message_thread(t).await.unwrap().unwrap();
+    let shown = store.thread_revealing(thread, Some(t)).await.unwrap();
+    assert!(
+        shown.messages[0].in_trash,
+        "trouvé par la recherche, il se sait dans la corbeille"
     );
 }
 

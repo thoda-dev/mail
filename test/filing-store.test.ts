@@ -6,6 +6,7 @@ import { useReaderStore } from '../app/stores/reader'
 
 const backend = vi.hoisted(() => ({
   moves: [] as [number[], string][],
+  restored: [] as number[][],
   blocked: [] as string[],
   failure: null as string | null,
 }))
@@ -15,6 +16,10 @@ vi.mock('~/bindings', () => ({
     moveMessages: async (messages: number[], to: string) => {
       if (backend.failure) throw backend.failure
       backend.moves.push([messages, to])
+      return null
+    },
+    restoreFromTrash: async (messages: number[]) => {
+      backend.restored.push(messages)
       return null
     },
     blockSender: async (address: string) => {
@@ -41,6 +46,7 @@ describe('useFilingStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     backend.moves = []
+    backend.restored = []
     backend.blocked = []
     backend.failure = null
     useMailStore().accounts = [{ id: 1, kind: 'imap', email: 'moi@exemple.fr', label: 'Travail', viewMode: 'clean' }] as never
@@ -53,6 +59,17 @@ describe('useFilingStore', () => {
     await useFilingStore().fileThread(thread, 'archive')
     expect(backend.moves).toEqual([[[10, 11], 'archive']])
     expect(reader.thread).toBeNull()
+  })
+
+  it('supprimer le fil ouvert envoie ses messages à la corbeille et ferme la lecture ; un message supprimé se remet', async () => {
+    const reader = useReaderStore()
+    await reader.open(5)
+    const filing = useFilingStore()
+    await filing.fileThread(thread, 'trash')
+    expect(backend.moves).toEqual([[[10, 11], 'trash']])
+    expect(reader.thread).toBeNull()
+    await filing.restoreFromTrash({ id: 10 } as never)
+    expect(backend.restored).toEqual([[10]])
   })
 
   it('remettre un fil dans la boîte de réception le laisse ouvert', async () => {

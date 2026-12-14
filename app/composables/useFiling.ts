@@ -66,6 +66,30 @@ export function useFiling() {
     if (ok) await run(() => filing.fileMessage(message, 'junk'), t('reader.filing.messageSpammed'), 'i-lucide-shield-alert')
   }
 
+  async function deleteThread(thread: ThreadView_Serialize) {
+    const ok = await confirm({
+      title: t('reader.filing.deleteThreadTitle'),
+      description: t('reader.filing.deleteThreadText', { account: accountLabel(thread.accountId) }),
+      confirmLabel: t('reader.filing.delete'),
+      color: 'error',
+    })
+    if (ok) await run(() => filing.fileThread(thread, 'trash'), t('reader.filing.threadDeleted'), 'i-lucide-trash-2')
+  }
+
+  async function deleteMessage(message: MessageSummary_Serialize) {
+    const ok = await confirm({
+      title: t('reader.filing.deleteMessageTitle'),
+      description: t('reader.filing.deleteMessageText'),
+      confirmLabel: t('reader.filing.delete'),
+      color: 'error',
+    })
+    if (ok) await run(() => filing.fileMessage(message, 'trash'), t('reader.filing.messageDeleted'), 'i-lucide-trash-2')
+  }
+
+  async function restoreFromTrash(message: MessageSummary_Serialize) {
+    await run(() => filing.restoreFromTrash(message), t('reader.filing.messageUndeleted'), 'i-lucide-inbox')
+  }
+
   async function blockSender(address: string) {
     const ok = await confirm({
       title: t('reader.filing.blockTitle', { address }),
@@ -76,5 +100,5 @@ export function useFiling() {
     if (ok) await run(() => filing.block(address), t('reader.filing.blocked', { address }), 'i-lucide-ban')
   }
 
-  return { archiveThread, restoreThread, spamThread, archiveMessage, restoreMessage, spamMessage, blockSender }
+  return { archiveThread, restoreThread, spamThread, deleteThread, archiveMessage, restoreMessage, spamMessage, deleteMessage, restoreFromTrash, blockSender }
 }

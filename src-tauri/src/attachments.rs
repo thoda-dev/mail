@@ -260,6 +260,20 @@ async fn download(state: &AppState, message: MessageId, index: u32) -> CmdResult
         .iter()
         .find(|a| a.index == index)
         .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
+    let raw = message_source(state, message).await?;
+    let (name, data) = thoda_imap::attachment_of(&raw, index)
+        .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
+    if name != expected.filename {
+        return Err(tr!(
+            "Ce message a changé sur le serveur : rouvre-le.",
+            "This message has changed on the server: reopen it."
+        ));
+    }
+    Ok((name, data))
+}
+
+/// Source brute d'un message, relue sur le serveur, vérifiée par son `Message-ID` : l'identifiant distant a pu changer de message entre-temps.
+pub async fn message_source(state: &AppState, message: MessageId) -> CmdResult<Vec<u8>> {
     let target = state.store.reply_target(message).await.map_err(err)?;
     let provider = state.engine.provider(target.account_id).ok_or_else(|| {
         tr!(
@@ -282,22 +296,13 @@ async fn download(state: &AppState, message: MessageId, index: u32) -> CmdResult
         .fetch_raw(&source.folder, &source.remote_id, source.validity)
         .await
         .map_err(|e| tr!("Téléchargement impossible : {e}", "Download failed: {e}"))?;
-    // L'identifiant distant a pu changer de message entre-temps.
     if !source.matches(&thoda_imap::reply_to_of(&raw).0) {
         return Err(tr!(
             "Ce message a changé sur le serveur : rouvre-le.",
             "This message has changed on the server: reopen it."
         ));
     }
-    let (name, data) = thoda_imap::attachment_of(&raw, index)
-        .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
-    if name != expected.filename {
-        return Err(tr!(
-            "Ce message a changé sur le serveur : rouvre-le.",
-            "This message has changed on the server: reopen it."
-        ));
-    }
-    Ok((name, data))
+    Ok(raw)
 }
 
 /// Copie locale d'une pièce jointe, téléchargée une fois, sous son nom assaini. Le verrou du compte, rendu avec elle, empêche son retrait tant que la copie sert.

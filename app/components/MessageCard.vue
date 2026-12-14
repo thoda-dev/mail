@@ -34,7 +34,7 @@ const recipients = computed(() =>
 const now = useNow()
 const date = computed(() => formatMessageDate(props.message.date, now.value))
 
-const filing = useFiling()
+const reader = useReaderStore()
 const mail = useMailStore()
 const contacts = useContactsStore()
 const toast = useToast()
@@ -49,15 +49,10 @@ async function saveContact(person: { name: string | null, email: string }) {
   }
 }
 
+const actions = useMailActions()
 const menu = computed(() => {
   const m = props.message
-  const items: DropdownMenuItem[] = []
-  if (m.archived) items.push({ label: t('reader.message.restore'), icon: 'i-lucide-inbox', onSelect: () => filing.restoreMessage(m) })
-  else if (m.inInbox) items.push({ label: t('reader.message.archive'), icon: 'i-lucide-archive', onSelect: () => filing.archiveMessage(m) })
-  if (!m.fromMe) {
-    items.push({ label: t('reader.message.spam'), icon: 'i-lucide-shield-alert', onSelect: () => filing.spamMessage(m) })
-    items.push({ label: t('reader.message.block', { address: m.from.email }), icon: 'i-lucide-ban', onSelect: () => filing.blockSender(m.from.email) })
-  }
+  const items: DropdownMenuItem[] = reader.thread ? actions.messageItems(reader.thread.id, m) : []
   const people = peopleToSave(m, mail.myEmails, contacts.isSaved)
   if (people.length) {
     items.push({
@@ -81,40 +76,43 @@ const menu = computed(() => {
       focused ? 'border-primary ring-3 ring-primary/15' : 'border-default',
     ]"
   >
-    <header class="mb-2.5 flex items-center gap-2.5">
-      <span
-        class="flex size-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
-        :class="message.fromMe ? 'bg-primary text-inverted' : 'bg-accented text-toned'"
-      >{{ initials }}</span>
-      <div class="selectable min-w-0 flex-1">
-        <div class="truncate text-[13px] font-semibold">
-          {{ name }}
+    <!-- Clic droit sur l'en-tête : les actions du menu. Dans le texte, le clic droit reste celui du système (copier…). -->
+    <UContextMenu :items="menu">
+      <header class="mb-2.5 flex items-center gap-2.5">
+        <span
+          class="flex size-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
+          :class="message.fromMe ? 'bg-primary text-inverted' : 'bg-accented text-toned'"
+        >{{ initials }}</span>
+        <div class="selectable min-w-0 flex-1">
+          <div class="truncate text-[13px] font-semibold">
+            {{ name }}
+          </div>
+          <div class="truncate text-xs text-muted">
+            {{ message.from.email }}<span v-if="recipients"> → {{ recipients }}</span>
+          </div>
         </div>
-        <div class="truncate text-xs text-muted">
-          {{ message.from.email }}<span v-if="recipients"> → {{ recipients }}</span>
-        </div>
-      </div>
-      <UIcon
-        v-if="message.hasAttachments"
-        name="i-lucide-paperclip"
-        class="size-3.5 shrink-0 text-muted"
-        :title="t('reader.message.attachments')"
-      />
-      <span class="shrink-0 text-xs text-muted">{{ date }}</span>
-      <UDropdownMenu
-        v-if="menu.length"
-        :items="menu"
-        :content="{ align: 'end' }"
-      >
-        <UButton
-          icon="i-lucide-ellipsis"
-          color="neutral"
-          variant="ghost"
-          size="xs"
-          :aria-label="t('reader.message.actions')"
+        <UIcon
+          v-if="message.hasAttachments"
+          name="i-lucide-paperclip"
+          class="size-3.5 shrink-0 text-muted"
+          :title="t('reader.message.attachments')"
         />
-      </UDropdownMenu>
-    </header>
+        <span class="shrink-0 text-xs text-muted">{{ date }}</span>
+        <UDropdownMenu
+          v-if="menu.length"
+          :items="menu"
+          :content="{ align: 'end' }"
+        >
+          <UButton
+            icon="i-lucide-ellipsis"
+            color="neutral"
+            variant="ghost"
+            size="xs"
+            :aria-label="t('reader.message.actions')"
+          />
+        </UDropdownMenu>
+      </header>
+    </UContextMenu>
 
     <div
       v-if="blocked || backgrounds"

@@ -283,15 +283,59 @@ pub async fn mark_thread_read(app: AppHandle, state: State<'_, AppState>, id: Th
         return Ok(());
     }
     emit_changed(&app, account, id);
+    push_flags_later(&state, account);
+    Ok(())
+}
+
+/// Marque un message (`message`), ou le fil `thread` entier, lu ou non lu. Un fil remis en non lu l'est par son dernier message reçu ; marqué lu, il l'est en entier. `revealed`, le message que la recherche a fait afficher (spam, corbeille), compte dans le fil. Le serveur suit en tâche de fond, comme pour [`mark_thread_read`].
+#[tauri::command]
+pub async fn set_unread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread: ThreadId,
+    message: Option<MessageId>,
+    unread: bool,
+    revealed: Option<MessageId>,
+) -> CmdResult<()> {
+    let account = state
+        .store
+        .thread(thread)
+        .await
+        .map_err(|e| e.to_string())?
+        .account_id;
+    let touched = match (message, unread) {
+        (Some(message), _) => state.store.mark_messages(&[message], unread).await,
+        (None, true) => state.store.mark_thread_unread(thread, revealed).await,
+        (None, false) => state
+            .store
+            .mark_thread_read_revealing(thread, revealed)
+            .await
+            .map(|marked| {
+                if marked {
+                    [thread].into()
+                } else {
+                    Default::default()
+                }
+            }),
+    }
+    .map_err(|e| e.to_string())?;
+    for id in touched {
+        emit_changed(&app, account, id);
+    }
+    push_flags_later(&state, account);
+    Ok(())
+}
+
+/// Envoie au serveur les marquages en attente du compte, en tâche de fond. Un marquage qu'il ne reçoit pas reste en attente et repart à chaque passe.
+fn push_flags_later(state: &AppState, account: AccountId) {
     if let Some(provider) = state.engine.provider(account) {
         let store = state.store.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(e) = thoda_sync::push_pending_flags(&store, provider.as_ref(), account).await {
-                log::info!("compte {account} : marquage lu en attente du serveur ({e})");
+                log::info!("compte {account} : marquage en attente du serveur ({e})");
             }
         });
     }
-    Ok(())
 }
 
 /// Mode d'affichage par défaut des messages d'un compte.

@@ -34,6 +34,7 @@ const overlays = useOverlay().overlays
 const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || contactsOpen.value || sendingAddressesOpen.value || overlays.some(o => o.isOpen))
 
 const filing = useFiling()
+const forwarding = useForward()
 const openRow = useOpenRow()
 const shown = useShown()
 const confirm = useConfirm()
@@ -59,6 +60,10 @@ function whenFree(action: () => unknown) {
   }
 }
 
+function deleteShown() {
+  if (reader.shownThread) void filing.deleteThread(reader.shownThread)
+}
+
 defineShortcuts({
   'meta_k': () => { paletteOpen.value = !paletteOpen.value },
   '/': whenFree(() => { paletteOpen.value = true }),
@@ -67,10 +72,22 @@ defineShortcuts({
     if (mail.hasAccounts) composer.openNew()
   }),
   'r': whenFree(() => {
-    if (reader.thread && !composer.composingNew) composer.replyRequests++
+    if (reader.shownThread) composer.replyRequests++
   }),
   'e': whenFree(() => {
-    if (reader.thread?.inInbox && !reader.thread.archived) void filing.archiveThread(reader.thread)
+    const thread = reader.shownThread
+    if (thread?.inInbox && !thread.archived) void filing.archiveThread(thread)
+  }),
+  '#': whenFree(deleteShown),
+  'delete': whenFree(deleteShown),
+  'backspace': whenFree(deleteShown),
+  'f': whenFree(() => {
+    const message = forwarding.shown()
+    if (message !== null) void forwarding.forward(message)
+  }),
+  'u': whenFree(() => {
+    const thread = reader.shownThread
+    if (thread) void reader.setUnread(null, !thread.messages.some(m => m.unread))
   }),
   'j': whenFree(() => openNeighbour(1)),
   'k': whenFree(() => openNeighbour(-1)),
