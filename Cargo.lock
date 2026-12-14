@@ -5552,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "thoda-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -5562,7 +5562,7 @@ dependencies = [
 
 [[package]]
 name = "thoda-html"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ammonia",
  "html5ever",
@@ -5576,7 +5576,7 @@ dependencies = [
 
 [[package]]
 name = "thoda-imap"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -5604,7 +5604,7 @@ dependencies = [
 
 [[package]]
 name = "thoda-mail"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -5640,7 +5640,7 @@ dependencies = [
 
 [[package]]
 name = "thoda-store"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5654,7 +5654,7 @@ dependencies = [
 
 [[package]]
 name = "thoda-sync"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
