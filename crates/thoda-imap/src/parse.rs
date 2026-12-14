@@ -109,10 +109,12 @@ pub fn draft_of(raw: &[u8]) -> Option<DraftSource> {
         })
         .unwrap_or_default()
     };
-    let text = match m.body_text(0).filter(|_| {
-        m.text_body()
-            .next()
-            .is_some_and(|p| !p.is_content_type("text", "html"))
+    // La partie texte, si elle a quelque chose ; sinon le HTML ramené au texte (certains webmails rangent une partie texte vide à côté).
+    let text = match m.body_text(0).filter(|text| {
+        !text.trim().is_empty()
+            && m.text_body()
+                .next()
+                .is_some_and(|p| !p.is_content_type("text", "html"))
     }) {
         Some(text) => text.into_owned(),
         None => m

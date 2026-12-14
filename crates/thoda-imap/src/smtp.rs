@@ -231,6 +231,14 @@ pub(crate) mod tests {
         assert!(crate::parse::draft_of(b"").is_none());
     }
 
+    /// Un webmail qui range une partie texte vide à côté du HTML : le texte vient du HTML.
+    #[test]
+    fn a_draft_with_an_empty_text_part_reads_its_html() {
+        let raw = "From: moi@exemple.fr\r\nSubject: Projet\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n \r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Bonjour Julien</p>\r\n--b--\r\n";
+        let read = crate::parse::draft_of(raw.as_bytes()).unwrap();
+        assert_eq!(read.text.trim(), "Bonjour Julien");
+    }
+
     fn formatted(message: &Message) -> String {
         String::from_utf8(message.formatted()).unwrap()
     }
