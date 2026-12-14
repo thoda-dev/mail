@@ -1,6 +1,7 @@
 import { computed, ref, watch } from 'vue'
 import type { Ref } from 'vue'
 import { commands } from '~/bindings'
+import { t } from '~/i18n'
 import type { ImapAccountConfig_Deserialize, ServerConfig, Source } from '~/bindings'
 
 /** Formulaire d'ajout de compte : recherche des réglages, puis connexion. Une réponse arrivée après une remise à zéro (adresse changée, fenêtre fermée ou rouverte) ne touche plus au formulaire. */
@@ -71,7 +72,7 @@ export function useAddAccount(open: Ref<boolean>, onAdded: (email: string) => vo
       if (found.kind === 'notFound') {
         config.value = guessed(address)
         editServers.value = true
-        error.value = 'Réglages introuvables automatiquement. Vérifie-les ci-dessous, puis réessaie.'
+        error.value = t('accounts.add.notFound')
         return
       }
       config.value = found.config

@@ -67,7 +67,14 @@ pub async fn set_prefs(app: AppHandle, state: State<'_, AppState>, prefs: Prefs)
     if previous.update_channel != prefs.update_channel {
         crate::updater::channel_changed(&app);
     }
+    thoda_core::set_lang(prefs.language.resolve());
     Ok(())
+}
+
+/// Langue du système, que suit l'appli sauf langue imposée dans les préférences.
+#[tauri::command]
+pub fn system_language() -> thoda_core::Lang {
+    crate::prefs::system_lang()
 }
 
 /// Ajoute les comptes de démonstration (les fils de la maquette) et les synchronise.

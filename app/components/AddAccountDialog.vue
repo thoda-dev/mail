@@ -1,29 +1,24 @@
 <script setup lang="ts">
-import type { Security, ServerConfig, Source } from '~/bindings'
+import { useI18n } from 'vue-i18n'
+import type { Security, ServerConfig } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
+const { t } = useI18n()
 const toast = useToast()
 
 const { email, password, displayName, busy, error, oauthOnly, config, source, editServers, canSubmit, submit } = useAddAccount(
   open,
-  address => toast.add({ title: 'Compte ajouté', description: `${address} se synchronise.`, icon: 'i-lucide-check' }),
+  address => toast.add({ title: t('accounts.add.added'), description: t('accounts.add.syncing', { address }), icon: 'i-lucide-check' }),
 )
 
-const securityItems: { label: string, value: Security }[] = [
+const securityItems = computed<{ label: string, value: Security }[]>(() => [
   { label: 'TLS', value: 'tls' },
   { label: 'STARTTLS', value: 'starttls' },
-  { label: 'Aucun (serveur local)', value: 'none' },
-]
-
-const sourceLabels: Record<Source, string> = {
-  autoconfig: 'publiés par ton fournisseur',
-  ispdb: 'base de Thunderbird',
-  dns: 'annoncés dans le DNS',
-  guess: 'devinés, à vérifier',
-}
+  { label: t('accounts.add.securityNone'), value: 'none' },
+])
 
 function describe(server: ServerConfig) {
-  const security = securityItems.find(s => s.value === server.security)?.label ?? server.security
+  const security = securityItems.value.find(s => s.value === server.security)?.label ?? server.security
   return `${server.host}:${server.port} · ${security}`
 }
 </script>
@@ -31,8 +26,8 @@ function describe(server: ServerConfig) {
 <template>
   <UModal
     v-model:open="open"
-    title="Ajouter un compte"
-    description="Une adresse et son mot de passe : Thoda Mail trouve les réglages des serveurs."
+    :title="t('accounts.add.title')"
+    :description="t('accounts.add.description')"
     :ui="{ content: 'sm:max-w-lg' }"
   >
     <template #body>
@@ -41,20 +36,20 @@ function describe(server: ServerConfig) {
         class="flex flex-col gap-4"
         @submit.prevent="submit"
       >
-        <UFormField label="Adresse">
+        <UFormField :label="t('accounts.add.address')">
           <UInput
             v-model="email"
             type="email"
             autocomplete="email"
-            placeholder="prenom@exemple.fr"
+            :placeholder="t('accounts.add.addressPlaceholder')"
             :disabled="busy !== null"
             autofocus
             class="w-full"
           />
         </UFormField>
         <UFormField
-          label="Mot de passe"
-          help="Gmail, iCloud, Yahoo et Fastmail demandent un mot de passe d’application. Il reste dans le trousseau de ton système."
+          :label="t('accounts.add.password')"
+          :help="t('accounts.add.passwordHelp')"
         >
           <UInput
             v-model="password"
@@ -64,9 +59,9 @@ function describe(server: ServerConfig) {
           />
         </UFormField>
         <UFormField
-          label="Ton nom"
-          hint="Facultatif"
-          help="Affiché à tes destinataires quand tu écris depuis ce compte."
+          :label="t('accounts.add.yourName')"
+          :hint="t('accounts.add.optional')"
+          :help="t('accounts.add.yourNameHelp')"
         >
           <UInput
             v-model="displayName"
@@ -80,8 +75,8 @@ function describe(server: ServerConfig) {
           color="warning"
           variant="subtle"
           icon="i-lucide-lock"
-          :title="`${oauthOnly} n’accepte que la connexion par son propre site`"
-          description="Cette méthode (OAuth) n’est pas encore prise en charge. Elle est prévue : voir la feuille de route."
+          :title="t('accounts.add.oauthTitle', { provider: oauthOnly })"
+          :description="t('accounts.add.oauthDescription')"
         />
         <UAlert
           v-else-if="error"
@@ -98,22 +93,22 @@ function describe(server: ServerConfig) {
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0">
               <p class="font-medium">
-                Serveurs
+                {{ t('accounts.add.servers') }}
                 <span
                   v-if="source"
                   class="font-normal text-muted"
-                >· {{ sourceLabels[source] }}</span>
+                >· {{ t(`accounts.add.source.${source}`) }}</span>
               </p>
               <p
                 v-if="!editServers"
                 class="truncate text-muted"
               >
-                Réception {{ describe(config.imap) }}
+                {{ t('accounts.add.incoming', { server: describe(config.imap) }) }}
               </p>
             </div>
             <UButton
               v-if="!editServers"
-              label="Modifier"
+              :label="t('common.edit')"
               size="xs"
               color="neutral"
               variant="ghost"
@@ -126,16 +121,16 @@ function describe(server: ServerConfig) {
             class="mt-3 flex flex-col gap-3"
           >
             <p class="text-xs font-semibold uppercase text-muted">
-              Réception (IMAP)
+              {{ t('accounts.add.incomingImap') }}
             </p>
             <div class="grid grid-cols-[1fr_6rem] gap-2">
-              <UFormField label="Serveur">
+              <UFormField :label="t('accounts.add.server')">
                 <UInput
                   v-model="config.imap.host"
                   class="w-full"
                 />
               </UFormField>
-              <UFormField label="Port">
+              <UFormField :label="t('accounts.add.port')">
                 <UInput
                   v-model.number="config.imap.port"
                   type="number"
@@ -144,14 +139,14 @@ function describe(server: ServerConfig) {
               </UFormField>
             </div>
             <div class="grid grid-cols-2 gap-2">
-              <UFormField label="Chiffrement">
+              <UFormField :label="t('accounts.add.encryption')">
                 <USelect
                   v-model="config.imap.security"
                   :items="securityItems"
                   class="w-full"
                 />
               </UFormField>
-              <UFormField label="Identifiant">
+              <UFormField :label="t('accounts.add.username')">
                 <UInput
                   v-model="config.imap.username"
                   class="w-full"
@@ -161,23 +156,23 @@ function describe(server: ServerConfig) {
 
             <template v-if="config.smtp">
               <p class="mt-1 text-xs font-semibold uppercase text-muted">
-                Envoi (SMTP)
+                {{ t('accounts.add.outgoingSmtp') }}
               </p>
               <div class="grid grid-cols-[1fr_6rem_8rem] gap-2">
-                <UFormField label="Serveur">
+                <UFormField :label="t('accounts.add.server')">
                   <UInput
                     v-model="config.smtp.host"
                     class="w-full"
                   />
                 </UFormField>
-                <UFormField label="Port">
+                <UFormField :label="t('accounts.add.port')">
                   <UInput
                     v-model.number="config.smtp.port"
                     type="number"
                     class="w-full"
                   />
                 </UFormField>
-                <UFormField label="Chiffrement">
+                <UFormField :label="t('accounts.add.encryption')">
                   <USelect
                     v-model="config.smtp.security"
                     :items="securityItems"
@@ -194,7 +189,7 @@ function describe(server: ServerConfig) {
     <template #footer>
       <div class="flex w-full justify-end gap-2">
         <UButton
-          label="Annuler"
+          :label="t('common.cancel')"
           color="neutral"
           variant="ghost"
           @click="open = false"
@@ -202,7 +197,7 @@ function describe(server: ServerConfig) {
         <UButton
           type="submit"
           form="add-account"
-          :label="busy === 'searching' ? 'Recherche des réglages…' : busy === 'connecting' ? 'Connexion…' : 'Ajouter'"
+          :label="busy === 'searching' ? t('accounts.add.searching') : busy === 'connecting' ? t('accounts.add.connecting') : t('common.add')"
           :loading="busy !== null"
           :disabled="!canSubmit"
         />

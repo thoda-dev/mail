@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import { commands } from '~/bindings'
 import type { AccountAddress_Serialize, Address_Serialize } from '~/bindings'
 
 /** Adresses d'envoi des comptes, en plus de leur principale (alias, domaine perso…). La liste se relit à l'événement `accountsChanged`. */
 const open = defineModel<boolean>('open', { default: false })
 
+const { t } = useI18n()
 const mail = useMailStore()
 const toast = useToast()
 /** Saisie d'ajout de chaque compte. */
@@ -44,7 +46,7 @@ async function act(action: () => Promise<unknown>, failure: string) {
 
 async function add(accountId: number, email: string, name: string | null) {
   if (!email.trim()) return
-  if (await act(() => commands.addAccountAddress(accountId, email, name?.trim() || null), 'Adresse non ajoutée')) {
+  if (await act(() => commands.addAccountAddress(accountId, email, name?.trim() || null), t('accounts.sending.addFailed'))) {
     adding.value[accountId] = { email: '', name: '' }
     void loadSuggestions()
   }
@@ -53,19 +55,19 @@ async function add(accountId: number, email: string, name: string | null) {
 async function rename(address: AccountAddress_Serialize) {
   const name = names.value[address.id]?.trim() ?? ''
   if (name === (address.displayName ?? '')) return
-  await act(() => commands.renameAccountAddress(address.id, name || null), 'Nom non enregistré')
+  await act(() => commands.renameAccountAddress(address.id, name || null), t('accounts.sending.renameFailed'))
 }
 
 async function remove(address: AccountAddress_Serialize) {
-  if (await act(() => commands.removeAccountAddress(address.id), 'Adresse non retirée')) void loadSuggestions()
+  if (await act(() => commands.removeAccountAddress(address.id), t('accounts.sending.removeFailed'))) void loadSuggestions()
 }
 </script>
 
 <template>
   <UModal
     v-model:open="open"
-    title="Adresses d'envoi"
-    description="Les autres adresses d'un compte (alias, domaine perso) : choisies dans « De », reprises pour répondre à un mail qui leur était adressé, et reconnues comme les tiennes."
+    :title="t('accounts.sending.title')"
+    :description="t('accounts.sending.description')"
     :ui="{ content: 'sm:max-w-xl' }"
   >
     <template #body>
@@ -73,7 +75,7 @@ async function remove(address: AccountAddress_Serialize) {
         v-if="!accounts.length"
         class="text-sm text-muted"
       >
-        Ajoute d’abord un compte.
+        {{ t('accounts.sending.addAccountFirst') }}
       </p>
       <div
         v-else
@@ -104,8 +106,8 @@ async function remove(address: AccountAddress_Serialize) {
               <span class="selectable min-w-0 flex-1 truncate text-sm">{{ address.email }}</span>
               <UInput
                 v-model="names[address.id]"
-                :placeholder="account.displayName ?? 'Nom affiché'"
-                :aria-label="`Nom affiché pour ${address.email}`"
+                :placeholder="account.displayName ?? t('common.displayName')"
+                :aria-label="t('accounts.sending.displayNameFor', { email: address.email })"
                 size="sm"
                 class="w-44"
                 @blur="rename(address)"
@@ -116,7 +118,7 @@ async function remove(address: AccountAddress_Serialize) {
                 color="neutral"
                 variant="ghost"
                 size="sm"
-                :aria-label="`Retirer ${address.email}`"
+                :aria-label="t('accounts.sending.removeAddress', { email: address.email })"
                 @click="remove(address)"
               />
             </li>
@@ -130,9 +132,17 @@ async function remove(address: AccountAddress_Serialize) {
               name="i-lucide-lightbulb"
               class="size-3.5 shrink-0 text-muted"
             />
-            <span class="min-w-0 flex-1 truncate">Déjà utilisée pour envoyer : <strong>{{ found.email }}</strong></span>
+            <i18n-t
+              keypath="accounts.sending.alreadyUsed"
+              tag="span"
+              class="min-w-0 flex-1 truncate"
+            >
+              <template #email>
+                <strong>{{ found.email }}</strong>
+              </template>
+            </i18n-t>
             <UButton
-              label="Ajouter"
+              :label="t('common.add')"
               color="neutral"
               variant="outline"
               size="xs"
@@ -146,15 +156,15 @@ async function remove(address: AccountAddress_Serialize) {
           >
             <UInput
               v-model="adding[account.id]!.email"
-              placeholder="contact@mondomaine.fr"
-              :aria-label="`Nouvelle adresse pour ${account.label}`"
+              :placeholder="t('accounts.sending.newAddressPlaceholder')"
+              :aria-label="t('accounts.sending.newAddressFor', { label: account.label })"
               size="sm"
               class="min-w-0 flex-1"
             />
             <UInput
               v-model="adding[account.id]!.name"
-              :placeholder="account.displayName ?? 'Nom affiché'"
-              aria-label="Nom affiché"
+              :placeholder="account.displayName ?? t('common.displayName')"
+              :aria-label="t('common.displayName')"
               size="sm"
               class="w-44"
             />
@@ -164,7 +174,7 @@ async function remove(address: AccountAddress_Serialize) {
               color="neutral"
               variant="outline"
               size="sm"
-              :aria-label="`Ajouter l'adresse à ${account.label}`"
+              :aria-label="t('accounts.sending.addTo', { label: account.label })"
               :disabled="!adding[account.id]!.email.trim()"
             />
           </form>

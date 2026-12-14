@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import type { DropdownMenuItem } from '@nuxt/ui'
+import { useI18n } from 'vue-i18n'
 import type { MessageSummary_Serialize, ViewMode } from '~/bindings'
 
 const props = defineProps<{ message: MessageSummary_Serialize, mode: ViewMode, focused: boolean }>()
+
+const { t } = useI18n()
 
 /** Images distantes chargées à la demande, pour ce message seulement. */
 const remoteImages = ref(false)
@@ -21,7 +24,7 @@ const quote = computed(() => liveQuote(content.value?.quote ?? null, props.messa
 const quoteOpen = computed(() => quote.value !== null && (quoteChoice.value ?? quoteOpenByDefault(quote.value)))
 const mono = computed(() => props.mode === 'text' ? 'font-mono text-[13px]' : '')
 
-const name = computed(() => props.message.fromMe ? 'Moi' : (props.message.from.name?.trim() || props.message.from.email))
+const name = computed(() => props.message.fromMe ? t('reader.message.me') : (props.message.from.name?.trim() || props.message.from.email))
 const initials = computed(() =>
   name.value.split(/[\s.@_-]+/).filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase(),
 )
@@ -39,26 +42,26 @@ const toast = useToast()
 async function saveContact(person: { name: string | null, email: string }) {
   try {
     await contacts.saveAddress(person.name, person.email)
-    toast.add({ title: `${person.name?.trim() || person.email} est dans tes contacts`, icon: 'i-lucide-contact' })
+    toast.add({ title: t('reader.message.inContacts', { name: person.name?.trim() || person.email }), icon: 'i-lucide-contact' })
   }
   catch (e) {
-    toast.add({ title: 'Contact non enregistré', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('reader.message.contactNotSaved'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
 }
 
 const menu = computed(() => {
   const m = props.message
   const items: DropdownMenuItem[] = []
-  if (m.archived) items.push({ label: 'Remettre dans la boîte de réception', icon: 'i-lucide-inbox', onSelect: () => filing.restoreMessage(m) })
-  else if (m.inInbox) items.push({ label: 'Archiver ce message', icon: 'i-lucide-archive', onSelect: () => filing.archiveMessage(m) })
+  if (m.archived) items.push({ label: t('reader.message.restore'), icon: 'i-lucide-inbox', onSelect: () => filing.restoreMessage(m) })
+  else if (m.inInbox) items.push({ label: t('reader.message.archive'), icon: 'i-lucide-archive', onSelect: () => filing.archiveMessage(m) })
   if (!m.fromMe) {
-    items.push({ label: 'Signaler comme spam', icon: 'i-lucide-shield-alert', onSelect: () => filing.spamMessage(m) })
-    items.push({ label: `Bloquer ${m.from.email}`, icon: 'i-lucide-ban', onSelect: () => filing.blockSender(m.from.email) })
+    items.push({ label: t('reader.message.spam'), icon: 'i-lucide-shield-alert', onSelect: () => filing.spamMessage(m) })
+    items.push({ label: t('reader.message.block', { address: m.from.email }), icon: 'i-lucide-ban', onSelect: () => filing.blockSender(m.from.email) })
   }
   const people = peopleToSave(m, mail.myEmails, contacts.isSaved)
   if (people.length) {
     items.push({
-      label: 'Enregistrer dans les contacts',
+      label: t('reader.message.saveContacts'),
       icon: 'i-lucide-contact',
       children: people.map(person => ({
         label: person.name?.trim() ? `${person.name.trim()} · ${person.email}` : person.email,
@@ -95,7 +98,7 @@ const menu = computed(() => {
         v-if="message.hasAttachments"
         name="i-lucide-paperclip"
         class="size-3.5 shrink-0 text-muted"
-        title="Pièces jointes"
+        :title="t('reader.message.attachments')"
       />
       <span class="shrink-0 text-xs text-muted">{{ date }}</span>
       <UDropdownMenu
@@ -108,7 +111,7 @@ const menu = computed(() => {
           color="neutral"
           variant="ghost"
           size="xs"
-          aria-label="Actions sur ce message"
+          :aria-label="t('reader.message.actions')"
         />
       </UDropdownMenu>
     </header>
@@ -127,7 +130,7 @@ const menu = computed(() => {
         class="font-semibold underline"
         @click="remoteImages = true"
       >
-        Charger
+        {{ t('reader.message.load') }}
       </button>
     </div>
 
@@ -139,13 +142,13 @@ const menu = computed(() => {
         name="i-lucide-cloud-off"
         class="size-3.5 shrink-0"
       />
-      <span class="flex-1">Version en cache, peut-être incomplète : le message n’a pas pu être téléchargé ({{ content.incomplete }}).</span>
+      <span class="flex-1">{{ t('reader.message.incomplete', { reason: content.incomplete }) }}</span>
       <button
         type="button"
         class="font-semibold underline"
         @click="retry()"
       >
-        Réessayer
+        {{ t('reader.message.retry') }}
       </button>
     </div>
 
@@ -159,7 +162,7 @@ const menu = computed(() => {
         class="font-semibold underline"
         @click="retry()"
       >
-        Réessayer
+        {{ t('reader.message.retry') }}
       </button>
     </p>
     <MessageFrame
@@ -181,18 +184,18 @@ const menu = computed(() => {
         name="i-lucide-loader-circle"
         class="size-4 animate-spin"
       />
-      Chargement du message…
+      {{ t('reader.message.loading') }}
     </p>
     <p
       v-else-if="content && !quote"
       class="text-sm text-muted italic"
     >
-      Message vide.
+      {{ t('reader.message.empty') }}
     </p>
 
     <template v-if="content?.signature">
       <FoldToggle
-        label="Signature"
+        :label="t('reader.message.signature')"
         :open="signatureOpen"
         @toggle="signatureOpen = !signatureOpen"
       />

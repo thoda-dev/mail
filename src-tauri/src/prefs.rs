@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use thoda_core::AccountId;
+use thoda_core::{AccountId, Lang};
 use thoda_store::{ListFilter, ListMode, Store};
 
 const KEY: &str = "ui";
@@ -14,6 +14,33 @@ pub enum UpdateChannel {
     #[default]
     Stable,
     Beta,
+}
+
+/// Langue choisie : celle du système, ou une langue imposée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguagePref {
+    #[default]
+    System,
+    Fr,
+    En,
+}
+
+impl LanguagePref {
+    /// Langue de l'appli : imposée, sinon la première langue du système prise en charge, l'anglais à défaut.
+    pub fn resolve(self) -> Lang {
+        match self {
+            LanguagePref::Fr => Lang::Fr,
+            LanguagePref::En => Lang::En,
+            LanguagePref::System => system_lang(),
+        }
+    }
+}
+
+/// Première langue des préférences du système prise en charge.
+pub fn system_lang() -> Lang {
+    let locales: Vec<String> = sys_locale::get_locales().collect();
+    Lang::from_preferred(locales.iter().map(String::as_str))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -28,6 +55,7 @@ pub struct Prefs {
     pub drawer_width: u32,
     pub drawer_pinned: bool,
     pub update_channel: UpdateChannel,
+    pub language: LanguagePref,
 }
 
 impl Default for Prefs {
@@ -40,6 +68,7 @@ impl Default for Prefs {
             drawer_width: DEFAULT_DRAWER_WIDTH,
             drawer_pinned: false,
             update_channel: UpdateChannel::Stable,
+            language: LanguagePref::System,
         }
     }
 }

@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use thoda_core::ProviderError;
+use thoda_core::{ProviderError, tr};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -33,14 +33,18 @@ fn tls_config() -> Result<Arc<ClientConfig>, ProviderError> {
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .and_then(|b| b.with_platform_verifier())
-        .map_err(|e| ProviderError::Other(format!("configuration TLS : {e}")))?
+        .map_err(|e| ProviderError::Other(tr!("configuration TLS : {e}", "TLS configuration: {e}")))?
         .with_no_client_auth();
     Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
 async fn tls_wrap(tcp: TcpStream, host: &str) -> Result<Stream, ProviderError> {
-    let name = ServerName::try_from(host.to_owned())
-        .map_err(|_| ProviderError::Other(format!("nom de serveur invalide : {host}")))?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| {
+        ProviderError::Other(tr!(
+            "nom de serveur invalide : {host}",
+            "invalid server name: {host}"
+        ))
+    })?;
     let tls = TlsConnector::from(tls_config()?)
         .connect(name, tcp)
         .await
@@ -51,9 +55,15 @@ async fn tls_wrap(tcp: TcpStream, host: &str) -> Result<Stream, ProviderError> {
 fn tls_message(e: &std::io::Error) -> String {
     let text = e.to_string();
     if text.contains("certificate") || text.contains("Certificate") {
-        format!("certificat du serveur refusé ({text})")
+        tr!(
+            "certificat du serveur refusé ({text})",
+            "the server’s certificate was rejected ({text})"
+        )
     } else {
-        format!("échec de la connexion sécurisée ({text})")
+        tr!(
+            "échec de la connexion sécurisée ({text})",
+            "secure connection failed ({text})"
+        )
     }
 }
 
@@ -61,7 +71,7 @@ fn tls_message(e: &std::io::Error) -> String {
 pub async fn connect(server: &ServerConfig, password: &str) -> Result<Session, ProviderError> {
     tokio::time::timeout(LOGIN_TIMEOUT, connect_inner(server, password))
         .await
-        .map_err(|_| ProviderError::Network(format!("{} ne répond pas", server.host)))?
+        .map_err(|_| ProviderError::Network(tr!("{} ne répond pas", "{} isn’t responding", server.host)))?
 }
 
 async fn connect_inner(server: &ServerConfig, password: &str) -> Result<Session, ProviderError> {
@@ -76,15 +86,30 @@ async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, Provi
         TcpStream::connect((server.host.as_str(), server.port)),
     )
     .await
-    .map_err(|_| ProviderError::Network(format!("{}:{} ne répond pas", server.host, server.port)))?
-    .map_err(|e| ProviderError::Network(format!("{}:{} injoignable ({e})", server.host, server.port)))?;
+    .map_err(|_| {
+        ProviderError::Network(tr!(
+            "{}:{} ne répond pas",
+            "{}:{} isn’t responding",
+            server.host,
+            server.port
+        ))
+    })?
+    .map_err(|e| {
+        ProviderError::Network(tr!(
+            "{}:{} injoignable ({e})",
+            "{}:{} is unreachable ({e})",
+            server.host,
+            server.port
+        ))
+    })?;
     let _ = tcp.set_nodelay(true);
     // L'adresse réellement jointe, pas le nom : un nom local qui pointerait ailleurs ne passe pas.
     if server.security == Security::None && !tcp.peer_addr().is_ok_and(|peer| plaintext_allowed(peer.ip())) {
         // Le message est préfixé par l'hôte à l'ajout du compte.
-        return Err(ProviderError::Other(
-            "connexion sans chiffrement refusée hors de cet ordinateur, choisis TLS ou STARTTLS".into(),
-        ));
+        return Err(ProviderError::Other(tr!(
+            "connexion sans chiffrement refusée hors de cet ordinateur, choisis TLS ou STARTTLS",
+            "unencrypted connections are refused outside this computer, choose TLS or STARTTLS"
+        )));
     }
 
     let mut client = match server.security {
@@ -96,7 +121,9 @@ async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, Provi
             plain
                 .run_command_and_check_ok("STARTTLS", None)
                 .await
-                .map_err(|e| ProviderError::Network(format!("STARTTLS refusé ({e})")))?;
+                .map_err(|e| {
+                    ProviderError::Network(tr!("STARTTLS refusé ({e})", "STARTTLS was refused ({e})"))
+                })?;
             let stream = tls_wrap(plain.into_inner(), &server.host).await?;
             // Pas de nouveau message d'accueil après STARTTLS.
             return Ok(async_imap::Client::new(stream));
@@ -121,7 +148,10 @@ pub async fn probe(server: &ServerConfig) -> bool {
 async fn read_greeting<T: ImapIo>(client: &mut async_imap::Client<T>) -> Result<(), ProviderError> {
     match client.read_response().await {
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(ProviderError::Network("connexion fermée par le serveur".into())),
+        Ok(None) => Err(ProviderError::Network(tr!(
+            "connexion fermée par le serveur",
+            "connection closed by the server"
+        ))),
         Err(e) => Err(ProviderError::Network(e.to_string())),
     }
 }
@@ -144,11 +174,12 @@ pub fn command_error(e: async_imap::error::Error) -> ProviderError {
     use async_imap::error::Error;
     match e {
         // Message de rustls peu parlant (« peer closed connection without sending TLS close_notify »).
-        Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            ProviderError::Network("connexion coupée par le serveur".into())
-        }
+        Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => ProviderError::Network(tr!(
+            "connexion coupée par le serveur",
+            "connection dropped by the server"
+        )),
         Error::Io(e) => ProviderError::Network(e.to_string()),
-        Error::ConnectionLost => ProviderError::Network("connexion perdue".into()),
+        Error::ConnectionLost => ProviderError::Network(tr!("connexion perdue", "connection lost")),
         other => ProviderError::Other(other.to_string()),
     }
 }

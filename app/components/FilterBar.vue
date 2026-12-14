@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { ListFilter, ListMode } from '~/bindings'
 
+const { t } = useI18n()
 const mail = useMailStore()
 
 const filter = computed({
@@ -18,23 +20,23 @@ const unreadFirst = computed({
   set: (value: boolean) => { mail.setUnreadFirst(value) },
 })
 
-const orderOptions = [
-  { value: false, label: 'Par date' },
-  { value: true, label: 'Non lus d’abord' },
-]
-
-const filterOptions = computed<{ value: ListFilter, label: string }[]>(() => [
-  { value: 'all', label: 'Tous' },
-  { value: 'unread', label: `Non lus · ${mail.unreadCount}` },
-  { value: 'sent', label: 'Envoyés' },
-  { value: 'archived', label: 'Archivés' },
-  { value: 'drafts', label: 'Brouillons' },
+const orderOptions = computed(() => [
+  { value: false, label: t('app.filters.byDate') },
+  { value: true, label: t('app.filters.unreadFirst') },
 ])
 
-const modeOptions: { value: ListMode, label: string }[] = [
-  { value: 'threads', label: 'Fils' },
-  { value: 'lines', label: 'Lignes' },
-]
+const filterOptions = computed<{ value: ListFilter, label: string }[]>(() => [
+  { value: 'all', label: t('app.filters.all') },
+  { value: 'unread', label: t('app.filters.unread', { n: mail.unreadCount }) },
+  { value: 'sent', label: t('app.filters.sent') },
+  { value: 'archived', label: t('app.filters.archived') },
+  { value: 'drafts', label: t('app.filters.drafts') },
+])
+
+const modeOptions = computed<{ value: ListMode, label: string }[]>(() => [
+  { value: 'threads', label: t('app.filters.threads') },
+  { value: 'lines', label: t('app.filters.lines') },
+])
 </script>
 
 <template>
@@ -43,21 +45,21 @@ const modeOptions: { value: ListMode, label: string }[] = [
 
     <SegmentedControl
       v-model="filter"
-      label="Filtre des messages"
+      :label="t('app.filters.filterLabel')"
       :options="filterOptions"
     />
 
     <SegmentedControl
       v-if="mail.prefs.filter !== 'unread' && mail.prefs.filter !== 'drafts'"
       v-model="unreadFirst"
-      label="Ordre de la liste"
+      :label="t('app.filters.orderLabel')"
       :options="orderOptions"
     />
 
     <SegmentedControl
       v-model="mode"
       class="ml-auto"
-      label="Présentation de la liste"
+      :label="t('app.filters.modeLabel')"
       :options="modeOptions"
     />
   </div>

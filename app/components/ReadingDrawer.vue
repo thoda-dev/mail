@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { ViewMode } from '~/bindings'
 
+const { t } = useI18n()
 const mail = useMailStore()
 const reader = useReaderStore()
 const composer = useComposerStore()
@@ -25,7 +27,7 @@ watch(() => reader.thread, (thread) => {
   const wanted = chosen ?? thread.draft
   if (!wanted) return
   composer.loadReplyDraft(replyKey.value, wanted, { replace: chosen !== null }).catch((e) => {
-    toast.add({ title: 'Brouillon non repris', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('reader.drawer.draftNotResumed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   })
 }, { immediate: true })
 const reply = computed(() => (replyKey.value ? composer.replies[replyKey.value] : undefined))
@@ -61,16 +63,16 @@ const threadMenu = computed(() => {
   if (!thread) return []
   const senders = [...new Set(thread.messages.filter(m => !m.fromMe).map(m => m.from.email))]
   return [
-    ...(senders.length ? [{ label: 'Signaler le fil comme spam', icon: 'i-lucide-shield-alert', onSelect: () => filing.spamThread(thread) }] : []),
-    ...senders.map(address => ({ label: `Bloquer ${address}`, icon: 'i-lucide-ban', onSelect: () => filing.blockSender(address) })),
+    ...(senders.length ? [{ label: t('reader.drawer.spamThread'), icon: 'i-lucide-shield-alert', onSelect: () => filing.spamThread(thread) }] : []),
+    ...senders.map(address => ({ label: t('reader.drawer.block', { address }), icon: 'i-lucide-ban', onSelect: () => filing.blockSender(address) })),
   ]
 })
 
-const modeOptions: { value: ViewMode, label: string }[] = [
-  { value: 'text', label: 'Texte seul' },
-  { value: 'clean', label: 'HTML assaini' },
-  { value: 'full', label: 'HTML complet' },
-]
+const modeOptions = computed<{ value: ViewMode, label: string }[]>(() => [
+  { value: 'text', label: t('reader.drawer.modeText') },
+  { value: 'clean', label: t('reader.drawer.modeClean') },
+  { value: 'full', label: t('reader.drawer.modeFull') },
+])
 const mode = computed({
   get: () => reader.viewMode,
   set: (value: ViewMode) => { void reader.setViewMode(value) },
@@ -153,7 +155,7 @@ function onScroll() {
   <button
     v-if="!docked"
     type="button"
-    aria-label="Fermer la lecture"
+    :aria-label="t('reader.drawer.close')"
     class="absolute inset-0 z-10 bg-black/15"
     @click="close()"
   />
@@ -166,8 +168,8 @@ function onScroll() {
     <button
       type="button"
       class="group absolute inset-y-0 -left-[5px] z-10 flex w-2.5 cursor-col-resize items-center justify-center"
-      aria-label="Redimensionner le panneau (flèches gauche et droite, double-clic pour réinitialiser)"
-      title="Glisser pour redimensionner · double-clic : taille par défaut"
+      :aria-label="t('reader.drawer.resizeLabel')"
+      :title="t('reader.drawer.resizeTitle')"
       @pointerdown="startResize"
       @keydown="resizeKey"
       @dblclick="resetWidth"
@@ -178,7 +180,7 @@ function onScroll() {
     <header class="flex items-start gap-3 border-b border-default bg-default px-5 pt-4 pb-3">
       <div class="min-w-0 flex-1">
         <h2 class="selectable mb-1.5 text-[17px] leading-snug font-semibold">
-          {{ composing ? 'Nouveau message' : reader.thread?.subject || '(sans objet)' }}
+          {{ composing ? t('reader.drawer.newMessage') : reader.thread?.subject || t('reader.drawer.noSubject') }}
         </h2>
         <div
           v-if="!composing"
@@ -195,7 +197,7 @@ function onScroll() {
             v-for="folder in folders"
             :key="folder"
             class="rounded-full border border-default bg-elevated px-[7px] py-px text-[11px]"
-          >{{ folder }}</span>
+          >{{ folderLabel(folder) }}</span>
         </div>
       </div>
       <template v-if="!composing && reader.thread">
@@ -205,8 +207,8 @@ function onScroll() {
           color="neutral"
           variant="outline"
           size="sm"
-          aria-label="Remettre dans la boîte de réception"
-          title="Remettre dans la boîte de réception"
+          :aria-label="t('reader.drawer.restore')"
+          :title="t('reader.drawer.restore')"
           @click="filing.restoreThread(reader.thread)"
         />
         <UButton
@@ -215,8 +217,8 @@ function onScroll() {
           color="neutral"
           variant="outline"
           size="sm"
-          aria-label="Archiver le fil"
-          title="Archiver le fil"
+          :aria-label="t('reader.drawer.archiveThread')"
+          :title="t('reader.drawer.archiveThread')"
           @click="filing.archiveThread(reader.thread)"
         />
         <UDropdownMenu
@@ -229,7 +231,7 @@ function onScroll() {
             color="neutral"
             variant="outline"
             size="sm"
-            aria-label="Autres actions sur le fil"
+            :aria-label="t('reader.drawer.moreActions')"
           />
         </UDropdownMenu>
       </template>
@@ -238,9 +240,9 @@ function onScroll() {
         color="neutral"
         :variant="pinned ? 'solid' : 'outline'"
         size="sm"
-        :aria-label="pinned ? 'Détacher la colonne' : 'Épingler en colonne'"
+        :aria-label="pinned ? t('reader.drawer.unpin') : t('reader.drawer.pin')"
         :aria-pressed="pinned"
-        :title="pinned && !docked ? 'Fenêtre trop étroite : le panneau passe par-dessus la liste' : undefined"
+        :title="pinned && !docked ? t('reader.drawer.tooNarrow') : undefined"
         @click="togglePin"
       />
       <UButton
@@ -248,7 +250,7 @@ function onScroll() {
         color="neutral"
         variant="outline"
         size="sm"
-        aria-label="Fermer"
+        :aria-label="t('reader.drawer.closeButton')"
         @click="close()"
       />
     </header>
@@ -267,10 +269,10 @@ function onScroll() {
       v-if="!composing"
       class="flex items-center gap-2.5 border-b border-default bg-default px-5 py-2 text-xs text-muted"
     >
-      <span>Affichage</span>
+      <span>{{ t('reader.drawer.view') }}</span>
       <SegmentedControl
         v-model="mode"
-        label="Affichage des messages de ce compte"
+        :label="t('reader.drawer.viewLabel')"
         :options="modeOptions"
       />
     </div>

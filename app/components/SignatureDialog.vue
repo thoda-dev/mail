@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
 /** Signature HTML de chaque compte, avec son aperçu. Enregistrée au fil de la saisie. */
 const open = defineModel<boolean>('open', { default: false })
 
+const { t } = useI18n()
 const mail = useMailStore()
 const accountId = ref<number>()
 const { html, preview, error, ready, loadError, edit, load, commit } = useSignatureEditor()
@@ -28,8 +31,8 @@ watch(accountId, (id) => {
 <template>
   <UModal
     v-model:open="open"
-    title="Signatures des comptes"
-    description="Ajoutée à la fin des messages envoyés depuis ce compte."
+    :title="t('composer.signature.title')"
+    :description="t('composer.signature.description')"
     :ui="{ content: 'sm:max-w-2xl' }"
   >
     <template #body>
@@ -37,7 +40,7 @@ watch(accountId, (id) => {
         <USelect
           v-model="accountId"
           :items="accountItems"
-          aria-label="Compte"
+          :aria-label="t('composer.signature.account')"
           class="w-full"
         />
         <UTextarea
@@ -47,7 +50,7 @@ watch(accountId, (id) => {
           autoresize
           :maxrows="14"
           placeholder="<p><b>Thomas</b><br>thoda.dev</p>"
-          aria-label="Signature en HTML"
+          :aria-label="t('composer.signature.htmlLabel')"
           class="w-full"
           :ui="{ base: 'font-mono text-[13px]' }"
           @update:model-value="edit"
@@ -56,9 +59,9 @@ watch(accountId, (id) => {
           v-if="loadError"
           class="flex items-center gap-2 text-xs text-error"
         >
-          <span class="flex-1">{{ loadError }} Rien n’est modifiable tant qu’elle n’a pas pu être lue.</span>
+          <span class="flex-1">{{ t('composer.signature.loadFailed', { error: loadError }) }}</span>
           <UButton
-            label="Réessayer"
+            :label="t('common.retry')"
             color="neutral"
             variant="outline"
             size="xs"
@@ -75,7 +78,7 @@ watch(accountId, (id) => {
           v-if="!loadError"
           class="flex flex-col gap-1.5"
         >
-          <span class="text-xs font-semibold text-muted">Aperçu</span>
+          <span class="text-xs font-semibold text-muted">{{ t('composer.signature.preview') }}</span>
           <MessageFrame
             v-if="preview"
             :html="preview"
@@ -84,7 +87,7 @@ watch(accountId, (id) => {
             v-else
             class="rounded-md border border-dashed border-default p-4 text-center text-sm text-muted"
           >
-            Pas de signature pour ce compte.
+            {{ t('composer.signature.none') }}
           </p>
         </div>
       </div>

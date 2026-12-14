@@ -7,7 +7,7 @@ use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use thoda_core::{Address, OutgoingMessage, ProviderError};
+use thoda_core::{Address, OutgoingMessage, ProviderError, tr};
 
 use crate::config::{Security, ServerConfig};
 
@@ -33,12 +33,14 @@ pub fn draft(message: &OutgoingMessage) -> Result<Vec<u8>, ProviderError> {
         ..message.clone()
     };
     let formatted = String::from_utf8(mime(&with_envelope, false)?.formatted())
-        .map_err(|e| ProviderError::Other(format!("brouillon illisible : {e}")))?;
+        .map_err(|e| ProviderError::Other(tr!("brouillon illisible : {e}", "unreadable draft: {e}")))?;
     Ok(formatted.into_bytes())
 }
 
 fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderError> {
-    let invalid = |e: &dyn std::fmt::Display| ProviderError::Other(format!("adresse invalide : {e}"));
+    let invalid = |e: &dyn std::fmt::Display| {
+        ProviderError::Other(tr!("adresse invalide : {e}", "invalid address: {e}"))
+    };
     let mailbox = |a: &Address| -> Result<Mailbox, ProviderError> {
         let email = a
             .email
@@ -107,14 +109,14 @@ fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderEr
     }
     builder
         .multipart(body)
-        .map_err(|e| ProviderError::Other(format!("message incomplet : {e}")))
+        .map_err(|e| ProviderError::Other(tr!("message incomplet : {e}", "incomplete message: {e}")))
 }
 
 /// Remet le message au serveur d'envoi.
 pub async fn send(server: &ServerConfig, password: &str, message: &Message) -> Result<(), ProviderError> {
     let tls = || {
         TlsParameters::new(server.host.clone())
-            .map_err(|e| ProviderError::Other(format!("configuration TLS : {e}")))
+            .map_err(|e| ProviderError::Other(tr!("configuration TLS : {e}", "TLS configuration: {e}")))
     };
     let builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server.host)
         .port(server.port)
@@ -139,12 +141,15 @@ fn smtp_error(host: &str, e: &lettre::transport::smtp::Error) -> ProviderError {
         return ProviderError::Auth;
     }
     if e.is_permanent() {
-        return ProviderError::Other(format!("le serveur d'envoi a refusé le message ({e})"));
+        return ProviderError::Other(tr!(
+            "le serveur d'envoi a refusé le message ({e})",
+            "the sending server rejected the message ({e})"
+        ));
     }
     if e.is_timeout() {
-        return ProviderError::Network(format!("{host} ne répond plus"));
+        return ProviderError::Network(tr!("{host} ne répond plus", "{host} isn’t responding"));
     }
-    ProviderError::Network(format!("envoi impossible ({e})"))
+    ProviderError::Network(tr!("envoi impossible ({e})", "couldn’t send ({e})"))
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
 defineEmits<{ openPalette: [], compose: [] }>()
 
+const { t } = useI18n()
 const mail = useMailStore()
 
 const { reserveTrafficLights } = useWindowChrome()
@@ -34,7 +37,7 @@ const { reserveTrafficLights } = useWindowChrome()
         name="i-lucide-search"
         class="size-4"
       />
-      <span class="flex-1">Rechercher un mail ou lancer une action…</span>
+      <span class="flex-1">{{ t('app.header.searchPlaceholder') }}</span>
       <UKbd value="meta" />
       <UKbd value="K" />
     </button>
@@ -42,7 +45,7 @@ const { reserveTrafficLights } = useWindowChrome()
     <div class="ml-auto flex items-center gap-4">
       <ThemeSwitch />
       <UButton
-        label="Nouveau"
+        :label="t('app.header.new')"
         size="lg"
         :disabled="!mail.hasAccounts"
         class="font-semibold"

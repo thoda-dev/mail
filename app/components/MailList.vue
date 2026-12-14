@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
 defineEmits<{ addAccount: [] }>()
 
+const { t } = useI18n()
 const mail = useMailStore()
 const reader = useReaderStore()
 const loadingDemo = ref(false)
@@ -93,18 +96,18 @@ async function loadDemo() {
         class="size-8 text-muted"
       />
       <p class="text-base font-semibold">
-        Aucun compte pour l’instant
+        {{ t('list.empty.noAccountTitle') }}
       </p>
       <p class="text-muted">
-        Ajoute une adresse et son mot de passe : Thoda Mail trouve les réglages et télécharge tes messages, les plus récents d’abord.
+        {{ t('list.empty.noAccountText') }}
       </p>
       <UButton
-        label="Ajouter un compte"
+        :label="t('list.empty.addAccount')"
         icon="i-lucide-user-plus"
         @click="$emit('addAccount')"
       />
       <UButton
-        label="Ou voir l’interface avec des données de démonstration"
+        :label="t('list.empty.demo')"
         color="neutral"
         variant="link"
         size="sm"
@@ -121,35 +124,35 @@ async function loadDemo() {
         name="i-lucide-loader-circle"
         class="size-4 animate-spin"
       />
-      Synchronisation de {{ syncingLabels.join(', ') }}…
+      {{ t('list.empty.syncing', { accounts: syncingLabels.join(', ') }) }}
     </p>
 
     <p
       v-else-if="mail.ready && mail.prefs.filter === 'unread'"
       class="mx-5 my-16 text-center text-muted"
     >
-      Rien de non lu dans les comptes affichés.
+      {{ t('list.empty.unread') }}
     </p>
 
     <p
       v-else-if="mail.ready && mail.prefs.filter === 'drafts'"
       class="mx-5 my-16 text-center text-muted"
     >
-      Aucun brouillon dans les comptes affichés. Ce que tu écris s’y range tout seul, sur le serveur.
+      {{ t('list.empty.drafts') }}
     </p>
 
     <p
       v-else-if="mail.ready && mail.prefs.filter === 'sent'"
       class="mx-5 my-16 text-center text-muted"
     >
-      Aucun message envoyé dans les comptes affichés.
+      {{ t('list.empty.sent') }}
     </p>
 
     <p
       v-else-if="mail.ready"
       class="mx-5 my-16 text-center text-muted"
     >
-      Aucun message dans les comptes affichés.
+      {{ t('list.empty.all') }}
     </p>
   </main>
 </template>

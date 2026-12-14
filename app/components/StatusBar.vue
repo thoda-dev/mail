@@ -1,29 +1,35 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { Account_Serialize } from '~/bindings'
+import { intlLocale } from '~/i18n'
 
+const { t } = useI18n()
 const mail = useMailStore()
 const updates = useUpdates()
 
-const time = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' })
+/** Créé à l'usage : la langue peut changer en cours de route. */
+function formatTime(at: number) {
+  return new Intl.DateTimeFormat(intlLocale(), { hour: '2-digit', minute: '2-digit' }).format(at)
+}
 
 function state(account: Account_Serialize) {
-  if (mail.syncing.has(account.id)) return { icon: 'i-lucide-loader-circle', class: 'animate-spin text-muted', tip: 'Synchronisation en cours' }
+  if (mail.syncing.has(account.id)) return { icon: 'i-lucide-loader-circle', class: 'animate-spin text-muted', tip: t('app.statusBar.syncing') }
   const error = mail.syncErrors[account.id]
   if (error) return { icon: 'i-lucide-circle-alert', class: 'text-warning', tip: error }
   const at = mail.lastSynced[account.id]
-  return { icon: 'i-lucide-check', class: 'text-muted', tip: at ? `À jour à ${time.format(at)}` : 'En attente de synchronisation' }
+  return { icon: 'i-lucide-check', class: 'text-muted', tip: at ? t('app.statusBar.upToDate', { time: formatTime(at) }) : t('app.statusBar.waiting') }
 }
 
 const allSyncing = computed(() => mail.accounts.every(a => mail.syncing.has(a.id)))
 
 const summary = computed(() => {
   const busy = mail.accounts.filter(a => mail.syncing.has(a.id)).length
-  if (busy) return `Synchronisation de ${busy} compte${busy > 1 ? 's' : ''}…`
+  if (busy) return t('app.statusBar.syncingAccounts', { n: busy }, busy)
   const failed = mail.accounts.filter(a => mail.syncErrors[a.id]).length
-  if (failed) return `${failed} compte${failed > 1 ? 's' : ''} en erreur`
+  if (failed) return t('app.statusBar.failedAccounts', { n: failed }, failed)
   const times = mail.accounts.map(a => mail.lastSynced[a.id]).filter((t): t is number => t !== undefined)
   // L'heure du compte synchronisé le moins récemment : tout est à jour depuis.
-  return times.length === mail.accounts.length && times.length ? `À jour à ${time.format(Math.min(...times))}` : ''
+  return times.length === mail.accounts.length && times.length ? t('app.statusBar.upToDate', { time: formatTime(Math.min(...times)) }) : ''
 })
 </script>
 
@@ -35,7 +41,7 @@ const summary = computed(() => {
     <UTooltip
       v-for="account in mail.accounts"
       :key="account.id"
-      :text="[account.email, state(account).tip, mail.syncing.has(account.id) ? null : 'Cliquer pour synchroniser'].filter(Boolean).join(' · ')"
+      :text="[account.email, state(account).tip, mail.syncing.has(account.id) ? null : t('app.statusBar.clickToSync')].filter(Boolean).join(' · ')"
     >
       <button
         type="button"
@@ -67,13 +73,13 @@ const summary = computed(() => {
         name="i-lucide-circle-arrow-up"
         class="size-3"
       />
-      Redémarrer pour passer à la {{ updates.ready.value }}
+      {{ t('app.statusBar.restartToUpdate', { version: updates.ready.value }) }}
     </button>
-    <UTooltip text="Synchroniser tous les comptes">
+    <UTooltip :text="t('app.statusBar.syncAll')">
       <button
         type="button"
         class="flex shrink-0 items-center hover:text-default disabled:cursor-default disabled:opacity-50 disabled:hover:text-muted"
-        aria-label="Synchroniser tous les comptes"
+        :aria-label="t('app.statusBar.syncAll')"
         :disabled="allSyncing"
         @click="mail.syncNow()"
       >

@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+thoda-core.workspace = true
 ammonia = "4"
 mail-parser = "1"
 lol_html = "3"

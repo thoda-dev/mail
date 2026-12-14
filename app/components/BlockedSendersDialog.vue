@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
 /** Expéditeurs bloqués, à débloquer. Leurs messages déjà rangés restent dans le spam. */
 const open = defineModel<boolean>('open', { default: false })
 
+const { t } = useI18n()
 const filing = useFilingStore()
 const toast = useToast()
 const loading = ref(false)
@@ -13,7 +16,7 @@ watch(open, async (isOpen) => {
     await filing.loadBlocked()
   }
   catch (e) {
-    toast.add({ title: 'Liste indisponible', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('accounts.blocked.listFailed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
   finally {
     loading.value = false
@@ -25,7 +28,7 @@ async function unblock(address: string) {
     await filing.unblock(address)
   }
   catch (e) {
-    toast.add({ title: 'Déblocage impossible', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('accounts.blocked.unblockFailed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
 }
 </script>
@@ -33,8 +36,8 @@ async function unblock(address: string) {
 <template>
   <UModal
     v-model:open="open"
-    title="Expéditeurs bloqués"
-    description="Leurs messages partent dans le spam de tous tes comptes. Débloquer ne ressort pas ceux déjà rangés."
+    :title="t('accounts.blocked.title')"
+    :description="t('accounts.blocked.description')"
     :ui="{ content: 'sm:max-w-md' }"
   >
     <template #body>
@@ -42,7 +45,7 @@ async function unblock(address: string) {
         v-if="!loading && filing.blocked.length === 0"
         class="text-sm text-muted"
       >
-        Aucun expéditeur bloqué. Pour en bloquer un, ouvre un de ses messages et choisis « Bloquer » dans son menu.
+        {{ t('accounts.blocked.empty') }}
       </p>
       <ul
         v-else
@@ -55,7 +58,7 @@ async function unblock(address: string) {
         >
           <span class="selectable min-w-0 flex-1 truncate text-sm">{{ address }}</span>
           <UButton
-            label="Débloquer"
+            :label="t('accounts.blocked.unblock')"
             color="neutral"
             variant="outline"
             size="xs"

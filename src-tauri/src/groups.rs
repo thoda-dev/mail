@@ -2,6 +2,7 @@
 
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
+use thoda_core::tr;
 use thoda_core::{AccountId, GroupId};
 
 use crate::events::AccountsChanged;
@@ -19,17 +20,23 @@ fn err(e: impl std::fmt::Display) -> String {
 fn group_label(label: &str) -> CmdResult<String> {
     let label = label.trim();
     if label.is_empty() {
-        return Err("Donne un nom au groupe.".into());
+        return Err(tr!("Donne un nom au groupe.", "Give the group a name."));
     }
     if label.chars().count() > MAX_LABEL {
-        return Err(format!("Nom trop long : {MAX_LABEL} caractères au plus."));
+        return Err(tr!(
+            "Nom trop long : {MAX_LABEL} caractères au plus.",
+            "Name too long: {MAX_LABEL} characters at most."
+        ));
     }
     Ok(label.to_owned())
 }
 
 fn check_hotkey(hotkey: Option<u8>) -> CmdResult<Option<u8>> {
     match hotkey {
-        Some(key) if !(1..=9).contains(&key) => Err("Le raccourci va de 1 à 9.".into()),
+        Some(key) if !(1..=9).contains(&key) => Err(tr!(
+            "Le raccourci va de 1 à 9.",
+            "The shortcut ranges from 1 to 9."
+        )),
         _ => Ok(hotkey),
     }
 }

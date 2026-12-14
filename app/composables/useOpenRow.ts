@@ -1,4 +1,5 @@
 import type { ListRow_Serialize } from '~/bindings'
+import { t } from '~/i18n'
 
 /** Ouvre une ligne de la liste : le fil dans la lecture, ou, dans le filtre Brouillons, la rédaction du brouillon. Une réponse en brouillon s'ouvre dans son fil, qui la reprend. */
 export function useOpenRow() {
@@ -22,7 +23,7 @@ export function useOpenRow() {
       await composer.resumeNew(row.messageId, row.draftId)
     }
     catch (e) {
-      toast.add({ title: 'Brouillon non repris', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+      toast.add({ title: t('reader.drawer.draftNotResumed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
     }
   }
 }

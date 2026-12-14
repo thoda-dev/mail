@@ -1,12 +1,13 @@
 import type { QuoteKind } from '~/bindings'
+import { t } from '~/i18n'
 
 type Quote = { kind: QuoteKind, inThread: number }
 
 /** Libellé de la pastille d'une citation : sa nature, et si le fil contient déjà ce qu'elle reprend. */
 export function quoteLabel({ kind, inThread }: Quote) {
-  if (kind === 'forward') return `Message transféré · ${inThread ? 'déjà dans le fil' : 'absent de ce fil'}`
-  if (!inThread) return 'Historique cité · absent de ce fil'
-  return `Historique cité · ${inThread} message${inThread > 1 ? 's' : ''} déjà dans le fil`
+  if (kind === 'forward') return t(inThread ? 'reader.quote.forwardInThread' : 'reader.quote.forwardMissing')
+  if (!inThread) return t('reader.quote.replyMissing')
+  return t('reader.quote.replyInThread', { n: inThread }, inThread)
 }
 
 /** Une citation est repliée si le fil contient déjà ce qu'elle reprend ; un transfert ou un message absent du cache reste visible. */

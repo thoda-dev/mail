@@ -3,7 +3,8 @@ import { defineStore } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { commands, events } from '~/bindings'
-import type { AccountAddress_Serialize, AccountGroup_Serialize, Account_Serialize, ListFilter, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
+import type { AccountAddress_Serialize, AccountGroup_Serialize, Account_Serialize, LanguagePref, ListFilter, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
+import { setLang, t } from '~/i18n'
 
 /** État de l'écran principal. Le cache SQLite côté Rust fait foi : la liste est relue à chaque `mailChanged`, jamais par polling. */
 export const useMailStore = defineStore('mail', () => {
@@ -17,6 +18,7 @@ export const useMailStore = defineStore('mail', () => {
     drawerWidth: 560,
     drawerPinned: false,
     updateChannel: 'stable',
+    language: 'system',
   })
   const accounts = ref<Account_Serialize[]>([])
   const groups = ref<AccountGroup_Serialize[]>([])
@@ -51,7 +53,7 @@ export const useMailStore = defineStore('mail', () => {
     if (!unreadFirst.value) return null
     const unread = rows.value.filter(r => r.unread || r.threadId === rowsKept.value)
     const read = rows.value.filter(r => !(r.unread || r.threadId === rowsKept.value))
-    return [{ key: 'unread', label: 'Non lus', rows: unread }, { key: 'read', label: 'Lus', rows: read }].filter(s => s.rows.length > 0)
+    return [{ key: 'unread', label: t('list.sections.unread'), rows: unread }, { key: 'read', label: t('list.sections.read'), rows: read }].filter(s => s.rows.length > 0)
   })
   const selectedAccounts = computed(() => {
     const ids = prefs.value.accounts
@@ -122,7 +124,18 @@ export const useMailStore = defineStore('mail', () => {
   function savePrefs(patch: Partial<Prefs_Serialize>): Promise<void> {
     if ('accounts' in patch) selectionVersion++
     prefs.value = { ...prefs.value, ...patch }
+    if ('language' in patch) void applyLanguage(patch.language)
     return queued(() => commands.setPrefs({ ...prefs.value })).then(() => {})
+  }
+
+  /** Langue de l'interface : imposée, sinon celle du système, que Rust connaît mieux que la webview. */
+  async function applyLanguage(pref: LanguagePref | undefined) {
+    try {
+      setLang(pref === 'fr' || pref === 'en' ? pref : await commands.systemLanguage())
+    }
+    catch {
+      // La langue en cours reste.
+    }
   }
 
   /** Retrait côté backend, qui nettoie aussi la sélection des comptes enregistrée. Dans la file des sauvegardes, pour qu'une sauvegarde plus ancienne ne la réécrive pas. */
@@ -240,6 +253,7 @@ export const useMailStore = defineStore('mail', () => {
     )
 
     prefs.value = await commands.getPrefs()
+    await applyLanguage(prefs.value.language)
     // Ce qui est arrivé avant ces écouteurs (passes lancées au démarrage, trousseau…) n'est connu que du backend.
     for (const [key, state] of Object.entries(await commands.syncStates())) {
       const id = Number(key)

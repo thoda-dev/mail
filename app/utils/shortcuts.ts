@@ -1,30 +1,34 @@
-/** Raccourcis clavier de l'appli, pour la fenêtre d'aide. Les touches sont celles de `UKbd`. */
-export const SHORTCUTS: { title: string, items: { keys: string[], label: string }[] }[] = [
-  {
-    title: 'Général',
-    items: [
-      { keys: ['meta', 'K'], label: 'Palette de commandes' },
-      { keys: ['/'], label: 'Rechercher un mail' },
-      { keys: ['?'], label: 'Cette aide' },
-      { keys: ['escape'], label: 'Fermer la lecture ou la rédaction' },
-    ],
-  },
-  {
-    title: 'Liste',
-    items: [
-      { keys: ['J'], label: 'Fil suivant' },
-      { keys: ['K'], label: 'Fil précédent' },
-      { keys: ['1', '…', '9'], label: 'Afficher un groupe de comptes' },
-      { keys: ['0'], label: 'Afficher tous les comptes' },
-    ],
-  },
-  {
-    title: 'Mails',
-    items: [
-      { keys: ['C'], label: 'Nouveau message' },
-      { keys: ['R'], label: 'Répondre dans le fil ouvert' },
-      { keys: ['E'], label: 'Archiver le fil ouvert' },
-      { keys: ['meta', 'enter'], label: 'Envoyer' },
-    ],
-  },
-]
+import { t } from '~/i18n'
+
+/** Raccourcis clavier de l'appli, pour la fenêtre d'aide. Les touches sont celles de `UKbd`. Une fonction : les libellés suivent la langue. */
+export function shortcuts(): { title: string, items: { keys: string[], label: string }[] }[] {
+  return [
+    {
+      title: t('app.shortcuts.general.title'),
+      items: [
+        { keys: ['meta', 'K'], label: t('app.shortcuts.general.palette') },
+        { keys: ['/'], label: t('app.shortcuts.general.search') },
+        { keys: ['?'], label: t('app.shortcuts.general.help') },
+        { keys: ['escape'], label: t('app.shortcuts.general.escape') },
+      ],
+    },
+    {
+      title: t('app.shortcuts.list.title'),
+      items: [
+        { keys: ['J'], label: t('app.shortcuts.list.next') },
+        { keys: ['K'], label: t('app.shortcuts.list.previous') },
+        { keys: ['1', '…', '9'], label: t('app.shortcuts.list.group') },
+        { keys: ['0'], label: t('app.shortcuts.list.all') },
+      ],
+    },
+    {
+      title: t('app.shortcuts.mails.title'),
+      items: [
+        { keys: ['C'], label: t('app.shortcuts.mails.compose') },
+        { keys: ['R'], label: t('app.shortcuts.mails.reply') },
+        { keys: ['E'], label: t('app.shortcuts.mails.archive') },
+        { keys: ['meta', 'enter'], label: t('app.shortcuts.mails.send') },
+      ],
+    },
+  ]
+}

@@ -6,6 +6,7 @@
 
 use std::sync::Mutex;
 use std::time::Duration;
+use thoda_core::tr;
 
 use tauri::{AppHandle, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -236,7 +237,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<Option<String>, String>
 #[tauri::command]
 pub async fn restart_to_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<(), String> {
     let Some((update, bytes)) = pending.slot.lock().expect("verrou").take() else {
-        return Err("aucune mise à jour prête".into());
+        return Err(tr!("aucune mise à jour prête", "no update ready"));
     };
     install(update, bytes).map_err(|e| e.to_string())?;
     app.restart();

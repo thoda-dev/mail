@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use thoda_core::{
     Capabilities, FlagChange, FlagUpdate, FolderDelta, FolderRole, IncomingMessage, MailProvider,
-    OutgoingMessage, ProviderError, RemoteFolder, SendReport, SyncCursor, WatchHint,
+    OutgoingMessage, ProviderError, RemoteFolder, SendReport, SyncCursor, WatchHint, tr,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -218,8 +218,9 @@ impl ImapProvider {
         };
         let result = match tokio::time::timeout(self.timeout, run).await {
             Ok(r) => r,
-            Err(_) => Err(ProviderError::Network(format!(
+            Err(_) => Err(ProviderError::Network(tr!(
                 "{} ne répond plus",
+                "{} isn’t responding",
                 self.server.host
             ))),
         };
@@ -237,7 +238,10 @@ impl ImapProvider {
 async fn confirm(session: &mut Session) -> Result<(), ProviderError> {
     match tokio::time::timeout(NOOP_TIMEOUT, session.run_command_and_check_ok("NOOP")).await {
         Ok(r) => r.map_err(command_error),
-        Err(_) => Err(ProviderError::Network("le serveur ne répond plus".into())),
+        Err(_) => Err(ProviderError::Network(tr!(
+            "le serveur ne répond plus",
+            "the server isn’t responding"
+        ))),
     }
 }
 
@@ -544,13 +548,16 @@ impl MailProvider for ImapProvider {
                 .try_collect()
                 .await
                 .map_err(command_error)?;
-            let size = sized
-                .iter()
-                .find_map(|f| f.size)
-                .ok_or_else(|| ProviderError::Other("message introuvable sur le serveur".into()))?;
+            let size = sized.iter().find_map(|f| f.size).ok_or_else(|| {
+                ProviderError::Other(tr!(
+                    "message introuvable sur le serveur",
+                    "message not found on the server"
+                ))
+            })?;
             if size > self.max_raw {
-                return Err(ProviderError::Other(format!(
+                return Err(ProviderError::Other(tr!(
                     "message trop lourd pour être téléchargé ({} Mo)",
+                    "message too large to download ({} MB)",
                     size / (1024 * 1024)
                 )));
             }
@@ -565,7 +572,12 @@ impl MailProvider for ImapProvider {
             fetched
                 .iter()
                 .find_map(|f| f.body().map(<[u8]>::to_vec))
-                .ok_or_else(|| ProviderError::Other("message introuvable sur le serveur".into()))
+                .ok_or_else(|| {
+                    ProviderError::Other(tr!(
+                        "message introuvable sur le serveur",
+                        "message not found on the server"
+                    ))
+                })
         })
         .await
     }
@@ -618,9 +630,10 @@ impl MailProvider for ImapProvider {
         self.with_conn(async |conn| {
             // Sans MOVE ni UIDPLUS, il faudrait un EXPUNGE de tout le dossier, qui effacerait aussi ce qu'un autre client a marqué supprimé.
             if folder.role != Some(FolderRole::All) && !conn.can_move && !conn.uidplus {
-                return Err(ProviderError::Other(
-                    "ce serveur ne sait pas déplacer un message sans risquer d'en effacer d'autres".into(),
-                ));
+                return Err(ProviderError::Other(tr!(
+                    "ce serveur ne sait pas déplacer un message sans risquer d'en effacer d'autres",
+                    "this server can’t move a message without risking deleting others"
+                )));
             }
             let destination = destination_on(conn, target, gmail).await?;
             if uids.is_empty() {
@@ -649,9 +662,10 @@ impl MailProvider for ImapProvider {
 
     async fn send(&self, message: &OutgoingMessage) -> Result<SendReport, ProviderError> {
         let Some(smtp) = &self.smtp else {
-            return Err(ProviderError::Other(
-                "aucun serveur d'envoi configuré pour ce compte".into(),
-            ));
+            return Err(ProviderError::Other(tr!(
+                "aucun serveur d'envoi configuré pour ce compte",
+                "no sending server is set up for this account"
+            )));
         };
         let mime = crate::smtp::build(message)?;
         crate::smtp::send(smtp, &self.password, &mime).await?;
@@ -708,8 +722,9 @@ async fn drafts_folders(conn: &mut Conn) -> Result<Vec<String>, ProviderError> {
 /// UID des messages du dossier sélectionné dont le `Message-ID` est exactement `<message_id>` : HEADER cherche une sous-chaîne, sans tenir compte de la casse.
 async fn drafts_with_id(conn: &mut Conn, message_id: &str) -> Result<Vec<u32>, ProviderError> {
     if message_id.is_empty() || message_id.contains(['"', '\\', '\r', '\n']) {
-        return Err(ProviderError::Other(format!(
-            "identifiant de brouillon invalide : {message_id}"
+        return Err(ProviderError::Other(tr!(
+            "identifiant de brouillon invalide : {message_id}",
+            "invalid draft identifier: {message_id}"
         )));
     }
     let found: Vec<u32> = conn
@@ -799,9 +814,10 @@ async fn copy_then_expunge(
         let _ = store_flag(conn, &restored, "-FLAGS.SILENT (\\Deleted)").await;
         if !deleted_among(conn, &restored).await?.is_empty() {
             restore_deleted(conn, folder, validity, &[], &deleted_elsewhere).await;
-            return Err(ProviderError::Other(
-                "ces messages sont marqués supprimés et le serveur ne permet pas de les rétablir".into(),
-            ));
+            return Err(ProviderError::Other(tr!(
+                "ces messages sont marqués supprimés et le serveur ne permet pas de les rétablir",
+                "these messages are marked as deleted and the server doesn’t allow restoring them"
+            )));
         }
     }
     if let Err(e) = copy_missing(conn, folder, uids, &message_ids, to, validity).await {
@@ -817,8 +833,12 @@ async fn copy_then_expunge(
         .copied()
         .filter(|u| !deleted_elsewhere.contains(u))
         .collect();
-    let refused =
-        || ProviderError::Other("le serveur ne permet pas d'effacer ces messages de leur dossier".into());
+    let refused = || {
+        ProviderError::Other(tr!(
+            "le serveur ne permet pas d'effacer ces messages de leur dossier",
+            "the server doesn’t allow deleting these messages from their folder"
+        ))
+    };
     if present.iter().any(|u| !deleted.contains(u)) {
         // Marqués en partie : la source reste telle quelle, la copie faite sera retrouvée au prochain essai.
         restore_deleted(conn, folder, validity, &mine, &deleted_elsewhere).await;
@@ -977,7 +997,10 @@ async fn list_on(conn: &mut Conn) -> Result<Vec<Listed>, ProviderError> {
         .collect();
     // INBOX existe toujours : une liste sans elle est incomplète, et ses dossiers absents seraient retirés du cache.
     if !listed.iter().any(|l| l.name.eq_ignore_ascii_case("INBOX")) {
-        return Err(ProviderError::Network("liste des dossiers incomplète".into()));
+        return Err(ProviderError::Network(tr!(
+            "liste des dossiers incomplète",
+            "incomplete folder list"
+        )));
     }
     Ok(listed)
 }
@@ -1005,8 +1028,9 @@ async fn destination_on(
         FolderRole::Junk => "Junk",
         FolderRole::Drafts => "Drafts",
         other => {
-            return Err(ProviderError::Other(format!(
+            return Err(ProviderError::Other(tr!(
                 "aucun dossier « {} » sur le serveur",
+                "no “{}” folder on the server",
                 other.as_str()
             )));
         }
@@ -1025,8 +1049,12 @@ async fn destination_on(
             break;
         }
     }
-    let created =
-        created.ok_or_else(|| ProviderError::Other(format!("dossier « {name} » impossible à créer")))?;
+    let created = created.ok_or_else(|| {
+        ProviderError::Other(tr!(
+            "dossier « {name} » impossible à créer",
+            "couldn’t create the “{name}” folder"
+        ))
+    })?;
     remote_folders(&list_on(conn).await?)
         .into_iter()
         .find(|f| f.remote_name == created)
@@ -1034,7 +1062,12 @@ async fn destination_on(
             f.role = Some(target);
             f
         })
-        .ok_or_else(|| ProviderError::Other(format!("dossier « {name} » créé mais introuvable")))
+        .ok_or_else(|| {
+            ProviderError::Other(tr!(
+                "dossier « {name} » créé mais introuvable",
+                "the “{name}” folder was created but can’t be found"
+            ))
+        })
 }
 
 /// Les UID connus de l'appelant valent-ils encore dans ce dossier ? Sinon, ils désigneraient d'autres messages.
@@ -1044,8 +1077,9 @@ fn check_validity(
     folder: &RemoteFolder,
 ) -> Result<(), ProviderError> {
     match expected {
-        Some(v) if mailbox.uid_validity.map(i64::from) != Some(v) => Err(ProviderError::Other(format!(
+        Some(v) if mailbox.uid_validity.map(i64::from) != Some(v) => Err(ProviderError::Other(tr!(
             "les identifiants de {} ont changé : réessaie après la prochaine synchro",
+            "the identifiers in {} have changed: try again after the next sync",
             folder.display_name
         ))),
         _ => Ok(()),
@@ -1125,7 +1159,11 @@ async fn bounded<T>(
 ) -> Result<T, ProviderError> {
     match tokio::time::timeout(IDLE_COMMAND_TIMEOUT, command).await {
         Ok(r) => r.map_err(command_error),
-        Err(_) => Err(ProviderError::Network(format!("{} ne répond plus", server.host))),
+        Err(_) => Err(ProviderError::Network(tr!(
+            "{} ne répond plus",
+            "{} isn’t responding",
+            server.host
+        ))),
     }
 }
 

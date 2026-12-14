@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { commands } from '~/bindings'
 import type { PickedFile, ResumedDraft_Serialize, ThreadDraft } from '~/bindings'
 import { formatAddress } from '~/utils/address'
+import { t } from '~/i18n'
 import { useMailStore } from './mail'
 
 /** Message en cours de rédaction. Les adresses sont telles que saisies, le corps en Markdown. */
@@ -34,13 +35,17 @@ export type ComposeDraft = {
 }
 
 /** Début du message d'une copie restée sur le serveur (compte quitté, réponse fusionnée). */
-const LEFT_BEHIND = 'Une ancienne copie du brouillon est restée sur le serveur'
+const leftBehindMessage = () => t('composer.store.leftBehind')
+/** Le message d'erreur a pu être écrit dans l'autre langue avant un changement de langue : son début se reconnaît dans les deux. */
+function isLeftBehindMessage(message: string | null): boolean {
+  return message !== null && (['fr', 'en'] as const).some(locale => message.startsWith(t('composer.store.leftBehind', {}, { locale })))
+}
 /** Brouillon envoyé ou abandonné dont la copie est encore listée. */
-const ALREADY_GONE = 'Ce brouillon a déjà été envoyé ou supprimé : seule sa copie est restée sur le serveur.'
+const alreadyGoneMessage = () => t('composer.store.alreadyGone')
 /** Copie d'un brouillon parti, retirée en le rouvrant. */
-const COPY_REMOVED = 'Ce brouillon a déjà été envoyé ou supprimé : sa copie restée sur le serveur vient d’être retirée.'
+const copyRemovedMessage = () => t('composer.store.copyRemoved')
 /** Brouillon passé sur un compte qui ne garde pas de brouillons. */
-const NOT_KEPT = 'Ce compte ne garde pas de brouillons sur le serveur : seule une version précédente reste, sur l’autre compte.'
+const notKeptMessage = () => t('composer.store.notKept')
 
 /** Au-delà, la plupart des serveurs refusent le message. */
 export const MAX_ATTACHMENTS = 25 * 1024 * 1024
@@ -87,9 +92,7 @@ export type ReplyThread = { accountId: number, messages: { id: number, messageId
 /** Rédaction : la réponse de chaque fil et le nouveau message. Les brouillons se rangent aussi sur le serveur ([`saveDraft`]), d'où ils se reprennent. */
 /** Avertissement avant de quitter ou de redémarrer avec `count` brouillons qui n'ont pas pu être rangés. */
 export function unsavedWarning(count: number): string {
-  return count === 1
-    ? 'Un brouillon n’a pas pu être enregistré sur le serveur : son texte sera perdu.'
-    : `${count} brouillons n’ont pas pu être enregistrés sur le serveur : leur texte sera perdu.`
+  return t('composer.store.unsaved', { n: count }, count)
 }
 
 export const useComposerStore = defineStore('composer', () => {
@@ -177,15 +180,15 @@ export const useComposerStore = defineStore('composer', () => {
   /** Brouillon parti, rouvert depuis la liste : sa copie restée sur le serveur est retirée au lieu d'être reprise. Rejette toujours, avec ce qu'il en est. */
   async function refuseGone(id: string): Promise<never> {
     const account = orphans.get(id)
-    if (account === undefined) throw new Error(ALREADY_GONE)
+    if (account === undefined) throw new Error(alreadyGoneMessage())
     try {
       await commands.discardDraft(account, id)
     }
     catch (e) {
-      throw new Error(`${ALREADY_GONE} (${e})`, { cause: e })
+      throw new Error(t('composer.store.alreadyGoneFailed', { error: String(e) }), { cause: e })
     }
     orphans.delete(id)
-    throw new Error(COPY_REMOVED)
+    throw new Error(copyRemovedMessage())
   }
 
   /** Contenu du dernier enregistrement de chaque brouillon. */
@@ -243,7 +246,7 @@ export const useComposerStore = defineStore('composer', () => {
       if (moved && !id) {
         // Le nouveau compte ne garde pas de brouillons (démonstration) : la copie reste sur l'ancien, seule à survivre à un redémarrage. La version courante n'est rangée nulle part.
         draft.savedAt = null
-        draft.saveError = leftWarning(draft) ?? NOT_KEPT
+        draft.saveError = leftWarning(draft) ?? notKeptMessage()
         lastSaved.set(draft, content)
         return
       }
@@ -306,7 +309,7 @@ export const useComposerStore = defineStore('composer', () => {
 
   /** L'avertissement des copies restées, tant qu'il en reste : un enregistrement réussi ne l'efface pas. */
   function leftWarning(draft: ComposeDraft): string | null {
-    return leftBehind.get(draft)?.length ? leftErrors.get(draft) ?? LEFT_BEHIND : null
+    return leftBehind.get(draft)?.length ? leftErrors.get(draft) ?? leftBehindMessage() : null
   }
 
   async function retireLeftBehind(draft: ComposeDraft) {
@@ -325,10 +328,10 @@ export const useComposerStore = defineStore('composer', () => {
       }
     }
     leftBehind.set(draft, [...failed, ...(leftBehind.get(draft) ?? []).filter(c => !left.includes(c))])
-    if (failed.length) leftErrors.set(draft, `${LEFT_BEHIND} (${error}).`)
+    if (failed.length) leftErrors.set(draft, t('composer.store.leftBehindFailed', { error: String(error) }))
     const warning = leftWarning(draft)
     if (warning) draft.saveError = warning
-    else if (draft.saveError?.startsWith(LEFT_BEHIND)) draft.saveError = null
+    else if (isLeftBehindMessage(draft.saveError)) draft.saveError = null
   }
 
   /** Rangé partout, flush compris : à la fermeture de l'appli, ce qui attend encore son enregistrement automatique. Renvoie le nombre de brouillons qui n'ont pas pu être rangés. */
@@ -354,7 +357,7 @@ export const useComposerStore = defineStore('composer', () => {
   async function keepBeforeReplacing(draft: ComposeDraft) {
     if (!written(draft) && draft.draftId === null) return
     await saveDraft(draft)
-    if (!keptOnServer(draft)) throw new Error(`Le message en cours n’est pas enregistré sur le serveur : il reste ouvert${draft.saveError ? ` (${draft.saveError})` : ''}.`)
+    if (!keptOnServer(draft)) throw new Error(draft.saveError ? t('composer.store.notSavedOpenWhy', { reason: draft.saveError }) : t('composer.store.notSavedOpen'))
   }
 
   /** Brouillon tel que relu : rien à réenregistrer tant qu'il ne change pas. */

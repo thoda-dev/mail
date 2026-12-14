@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
+const { t } = useI18n()
 type Preference = 'light' | 'system' | 'dark'
 
 const colorMode = useColorMode()
@@ -8,17 +11,17 @@ const preference = computed<Preference>({
   set: (value) => { colorMode.preference = value },
 })
 
-const options: { value: Preference, icon: string, title: string }[] = [
-  { value: 'light', icon: 'i-lucide-sun', title: 'Thème clair' },
-  { value: 'system', icon: 'i-lucide-monitor', title: 'Thème du système' },
-  { value: 'dark', icon: 'i-lucide-moon', title: 'Thème sombre' },
-]
+const options = computed<{ value: Preference, icon: string, title: string }[]>(() => [
+  { value: 'light', icon: 'i-lucide-sun', title: t('app.theme.light') },
+  { value: 'system', icon: 'i-lucide-monitor', title: t('app.theme.system') },
+  { value: 'dark', icon: 'i-lucide-moon', title: t('app.theme.dark') },
+])
 </script>
 
 <template>
   <SegmentedControl
     v-model="preference"
     :options="options"
-    label="Thème"
+    :label="t('app.theme.label')"
   />
 </template>

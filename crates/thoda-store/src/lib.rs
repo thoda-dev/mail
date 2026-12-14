@@ -36,17 +36,36 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("base de données : {0}")]
     Sqlx(#[from] sqlx::Error),
-    #[error("migration : {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
-    #[error("JSON : {0}")]
     Json(#[from] serde_json::Error),
-    #[error("introuvable : {0}")]
     NotFound(&'static str),
     /// Refus à montrer tel quel.
-    #[error("{0}")]
     Refused(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use thoda_core::{Lang, lang, tr};
+        match self {
+            StoreError::Sqlx(e) => f.write_str(&tr!("base de données : {e}", "database: {e}")),
+            StoreError::Migrate(e) => f.write_str(&tr!("migration : {e}", "migration: {e}")),
+            StoreError::Json(e) => f.write_str(&format!("JSON : {e}")),
+            StoreError::NotFound(what) => {
+                let what = match (lang(), *what) {
+                    (Lang::En, "compte") => "account",
+                    (Lang::En, "type de compte") => "account type",
+                    (Lang::En, "message") => "message",
+                    (Lang::En, "fil") => "thread",
+                    (Lang::En, "adresse") => "address",
+                    (Lang::En, "contact") => "contact",
+                    _ => what,
+                };
+                f.write_str(&tr!("introuvable : {what}", "not found: {what}"))
+            }
+            StoreError::Refused(e) => f.write_str(e),
+        }
+    }
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;

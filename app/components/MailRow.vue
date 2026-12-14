@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { ListRow_Serialize } from '~/bindings'
 
 const props = defineProps<{ row: ListRow_Serialize, expanded: boolean }>()
 const emit = defineEmits<{ toggle: [] }>()
 
+const { t } = useI18n()
 const mail = useMailStore()
 const openRow = useOpenRow()
 const shown = useShown()
@@ -11,7 +13,7 @@ const shown = useShown()
 const isDraft = computed(() => mail.prefs.filter === 'drafts' && props.row.messageId !== null)
 const from = computed(() => {
   if (!isDraft.value) return props.row.senders.join(', ')
-  return props.row.senders.length ? `À ${props.row.senders.join(', ')}` : 'Sans destinataire'
+  return props.row.senders.length ? t('list.row.toRecipients', { recipients: props.row.senders.join(', ') }) : t('list.row.noRecipient')
 })
 const now = useNow()
 const time = computed(() => formatListDate(props.row.date, now.value))
@@ -52,7 +54,7 @@ watch(current, (now) => {
         v-if="foldable"
         type="button"
         class="flex size-8 shrink-0 items-center justify-center rounded-md text-muted hover:text-default"
-        :aria-label="expanded ? 'Replier le fil' : 'Déplier le fil'"
+        :aria-label="expanded ? t('list.row.fold') : t('list.row.unfold')"
         :aria-expanded="expanded"
         @click="emit('toggle')"
       >
@@ -74,7 +76,7 @@ watch(current, (now) => {
         <span
           v-if="row.unread"
           class="sr-only"
-        >Non lu</span>
+        >{{ t('list.row.unread') }}</span>
         <span
           class="size-2 shrink-0 rounded-[2px]"
           :style="{ background: row.accountColor }"
@@ -100,15 +102,15 @@ watch(current, (now) => {
           v-if="row.hasAttachments"
           name="i-lucide-paperclip"
           class="size-3.5 shrink-0 text-muted"
-          title="Pièces jointes"
-          aria-label="Pièces jointes"
+          :title="t('list.row.attachments')"
+          :aria-label="t('list.row.attachments')"
         />
         <span class="flex shrink-0 gap-1">
           <span
             v-for="folder in row.folders"
             :key="folder"
             class="rounded-full border border-default bg-elevated px-[7px] py-0.5 text-[11px] font-medium text-toned"
-          >{{ folder }}</span>
+          >{{ folderLabel(folder) }}</span>
         </span>
         <span class="w-[52px] shrink-0 text-right text-xs text-muted">{{ time }}</span>
       </button>
@@ -128,14 +130,14 @@ watch(current, (now) => {
         <span
           class="w-[120px] shrink-0 truncate font-semibold"
           :class="message.fromMe ? 'text-primary' : 'text-toned'"
-        >{{ message.fromMe ? 'moi' : (message.from.name?.trim() || message.from.email) }}</span>
+        >{{ message.fromMe ? t('list.row.me') : (message.from.name?.trim() || message.from.email) }}</span>
         <span class="min-w-0 flex-1 truncate">{{ message.snippet }}</span>
         <UIcon
           v-if="message.hasAttachments"
           name="i-lucide-paperclip"
           class="size-3 shrink-0"
-          title="Pièces jointes"
-          aria-label="Pièces jointes"
+          :title="t('list.row.attachments')"
+          :aria-label="t('list.row.attachments')"
         />
         <span class="shrink-0">{{ formatListDate(message.date, now) }}</span>
       </button>

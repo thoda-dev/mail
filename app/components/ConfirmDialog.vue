@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
 /** Confirmation d'une action, ouverte par `useConfirm`. Entrée confirme, Échap annule. */
 defineProps<{
   title: string
@@ -6,6 +8,7 @@ defineProps<{
   confirmLabel: string
   color?: 'primary' | 'error'
 }>()
+const { t } = useI18n()
 const emit = defineEmits<{ close: [confirmed: boolean] }>()
 
 const confirmButton = useTemplateRef<{ $el: HTMLElement }>('confirmButton')
@@ -32,7 +35,7 @@ function focusConfirm(event: Event) {
     <template #footer>
       <div class="flex w-full justify-end gap-2">
         <UButton
-          label="Annuler"
+          :label="t('common.cancel')"
           color="neutral"
           variant="ghost"
           @click="emit('close', false)"
