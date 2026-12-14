@@ -229,6 +229,7 @@ function onScroll() {
           @click="filing.archiveThread(reader.thread)"
         />
         <UButton
+          v-if="deletable(reader.thread)"
           icon="i-lucide-trash-2"
           color="neutral"
           variant="outline"

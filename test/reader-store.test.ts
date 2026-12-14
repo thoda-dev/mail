@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useMailStore } from '../app/stores/mail'
 import { useReaderStore } from '../app/stores/reader'
 import { useComposerStore } from '../app/stores/composer'
+import { useShown } from '../app/composables/useShown'
 
 type Thread = { id: number, accountId: number, subject: string, messages: { id: number, messageId: string, unread: boolean }[] }
 
@@ -373,6 +374,18 @@ describe('useReaderStore', () => {
     expect(reader.shownThread).toBeNull()
     composer.closeNew()
     expect(reader.shownThread?.id).toBe(1)
+  })
+
+  it('pendant la rédaction d’un nouveau message, la liste ne situe plus le fil masqué (j / k partent du début)', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1)
+    const shown = useShown()
+    expect(shown.value.thread?.threadId).toBe(1)
+    useComposerStore().openNew()
+    expect(shown.value.thread).toBeNull()
   })
 
   it('une ouverture qui échoue laisse au fil affiché son non-lu et son message révélé', async () => {

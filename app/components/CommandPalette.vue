@@ -56,7 +56,7 @@ const threadItems = computed<CommandPaletteItem[]>(() => {
   return [
     ...archiving,
     ...(forwarding.shown() === null ? [] : [{ label: t('app.palette.forward'), icon: 'i-lucide-forward', kbds: ['F'], onSelect: run(() => forwarding.forward(forwarding.shown()!)) }]),
-    { label: t('app.palette.deleteThread'), icon: 'i-lucide-trash-2', kbds: ['#'], onSelect: run(() => filing.deleteThread(thread)) },
+    ...(deletable(thread) ? [{ label: t('app.palette.deleteThread'), icon: 'i-lucide-trash-2', kbds: ['#'], onSelect: run(() => filing.deleteThread(thread)) }] : []),
     unread
       ? { label: t('app.palette.markThreadRead'), icon: 'i-lucide-mail-open', kbds: ['U'], onSelect: run(() => reader.setUnread(null, false)) }
       : { label: t('app.palette.markThreadUnread'), icon: 'i-lucide-mail', kbds: ['U'], onSelect: run(() => reader.setUnread(null, true)) },

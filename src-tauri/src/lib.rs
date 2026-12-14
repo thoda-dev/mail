@@ -169,10 +169,13 @@ pub fn run() {
             };
             attachments::drop_legacy_cache(app.handle());
             attachments::drop_draft_files(app.handle());
-            for account in tauri::async_runtime::block_on(state.store.accounts())? {
+            let accounts = tauri::async_runtime::block_on(state.store.accounts())?;
+            // L'état d'abord : une passe terminée l'utilise aussitôt (notifications).
+            app.manage(state);
+            let state = app.state::<AppState>();
+            for account in accounts {
                 state.start_sync(account);
             }
-            app.manage(state);
             app.manage(updater::PendingUpdate::default());
             app.manage(quit::Quit::default());
             let handle = app.handle().clone();

@@ -37,7 +37,7 @@ export function useMailActions() {
       : { label: t('reader.drawer.markUnread'), icon: 'i-lucide-mail', onSelect: () => reader.markThread(thread.id, null, true) })
     if (thread.archived) items.push({ label: t('reader.drawer.restore'), icon: 'i-lucide-inbox', onSelect: () => filing.restoreThread(thread) })
     else if (thread.inInbox) items.push({ label: t('reader.drawer.archiveThread'), icon: 'i-lucide-archive', onSelect: () => filing.archiveThread(thread) })
-    items.push({ label: t('reader.drawer.deleteThread'), icon: 'i-lucide-trash-2', onSelect: () => filing.deleteThread(thread) })
+    if (deletable(thread)) items.push({ label: t('reader.drawer.deleteThread'), icon: 'i-lucide-trash-2', onSelect: () => filing.deleteThread(thread) })
     if (thread.messages.some(m => !m.fromMe)) items.push({ label: t('reader.drawer.spamThread'), icon: 'i-lucide-shield-alert', onSelect: () => filing.spamThread(thread) })
     return items
   }

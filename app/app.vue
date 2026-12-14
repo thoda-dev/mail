@@ -61,7 +61,8 @@ function whenFree(action: () => unknown) {
 }
 
 function deleteShown() {
-  if (reader.shownThread) void filing.deleteThread(reader.shownThread)
+  const thread = reader.shownThread
+  if (thread && deletable(thread)) void filing.deleteThread(thread)
 }
 
 defineShortcuts({
