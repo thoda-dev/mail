@@ -90,7 +90,10 @@ impl Store {
     ) -> Result<ContactId> {
         let emails = clean_emails(emails);
         let Some(first) = emails.first() else {
-            return Err(StoreError::Refused("Ajoute au moins une adresse.".into()));
+            return Err(StoreError::Refused(thoda_core::tr!(
+                "Ajoute au moins une adresse.",
+                "Add at least one address."
+            )));
         };
         let name = match name.trim() {
             "" => local_part(first).to_owned(),
@@ -107,8 +110,9 @@ impl Store {
         .await?;
         if let Some(r) = taken {
             let (email, owner): (String, String) = (r.get("email"), r.get("name"));
-            return Err(StoreError::Refused(format!(
-                "{email} est déjà dans le contact {owner}."
+            return Err(StoreError::Refused(thoda_core::tr!(
+                "{email} est déjà dans le contact {owner}.",
+                "{email} is already in the contact {owner}."
             )));
         }
         let id = match id {

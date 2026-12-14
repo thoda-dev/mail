@@ -3,6 +3,7 @@
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
+use thoda_core::tr;
 use thoda_core::{Account, AccountId, Address, MessageId, OutgoingMessage, ProviderError};
 use thoda_imap::DraftSource;
 use thoda_store::{AccountAddress, ReplyTarget};
@@ -64,10 +65,12 @@ pub async fn save_draft(state: State<'_, AppState>, draft: Draft) -> CmdResult<S
     )?;
     let mut message = draft_message(from, &draft, target.as_ref(), now())?;
     message.attachments = crate::attachments::read_attachments(&state.picked_files, &draft.attachments)?;
-    let provider = state
-        .engine
-        .provider(account.id)
-        .ok_or("Ce compte n'est pas connecté : brouillon gardé dans l'appli.")?;
+    let provider = state.engine.provider(account.id).ok_or_else(|| {
+        tr!(
+            "Ce compte n'est pas connecté : brouillon gardé dans l'appli.",
+            "This account isn’t connected: the draft is kept in the app."
+        )
+    })?;
     let result = provider.save_draft(&message).await;
     Ok(saved(message.message_id, result, || {
         // Le filtre Brouillons le montre après cette passe.
@@ -90,7 +93,10 @@ fn saved(message_id: String, result: Result<(), ProviderError>, done: impl FnOnc
         },
         Err(e) => SavedDraft {
             draft_id: Some(message_id),
-            failure: Some(format!("Brouillon non enregistré sur le serveur : {e}")),
+            failure: Some(tr!(
+                "Brouillon non enregistré sur le serveur : {e}",
+                "Draft not saved on the server: {e}"
+            )),
         },
     }
 }
@@ -103,10 +109,16 @@ pub async fn discard_draft(
     draft_id: String,
 ) -> CmdResult<()> {
     if !valid_draft_id(&draft_id) {
-        return Err(format!("Identifiant de brouillon invalide : {draft_id}"));
+        return Err(tr!(
+            "Identifiant de brouillon invalide : {draft_id}",
+            "Invalid draft identifier: {draft_id}"
+        ));
     }
     let Some(provider) = state.engine.provider(account) else {
-        return Err("Ce compte n'est pas connecté : le brouillon reste sur le serveur.".into());
+        return Err(tr!(
+            "Ce compte n'est pas connecté : le brouillon reste sur le serveur.",
+            "This account isn’t connected: the draft stays on the server."
+        ));
     };
     match provider.delete_draft(&draft_id).await {
         Ok(()) => {
@@ -114,7 +126,10 @@ pub async fn discard_draft(
             Ok(())
         }
         Err(ProviderError::Unsupported) => Ok(()),
-        Err(e) => Err(format!("Brouillon non supprimé du serveur : {e}")),
+        Err(e) => Err(tr!(
+            "Brouillon non supprimé du serveur : {e}",
+            "Draft not deleted from the server: {e}"
+        )),
     }
 }
 
@@ -130,19 +145,30 @@ pub async fn open_draft(
         .message_location(message)
         .await
         .map_err(err)?
-        .ok_or("Ce brouillon n'est plus sur le serveur.")?;
+        .ok_or_else(|| {
+            tr!(
+                "Ce brouillon n'est plus sur le serveur.",
+                "This draft is no longer on the server."
+            )
+        })?;
     let account = state.store.account(source.account()).await.map_err(err)?;
-    let provider = state
-        .engine
-        .provider(account.id)
-        .ok_or("Ce compte n'est pas connecté : réessaie dans un instant.")?;
+    let provider = state.engine.provider(account.id).ok_or_else(|| {
+        tr!(
+            "Ce compte n'est pas connecté : réessaie dans un instant.",
+            "This account isn’t connected: try again in a moment."
+        )
+    })?;
     let raw = provider
         .fetch_raw(&source.folder, &source.remote_id, source.validity)
         .await
-        .map_err(|e| format!("Brouillon illisible : {e}"))?;
-    let mut parsed = thoda_imap::draft_of(&raw).ok_or("Brouillon illisible.")?;
+        .map_err(|e| tr!("Brouillon illisible : {e}", "Unreadable draft: {e}"))?;
+    let mut parsed =
+        thoda_imap::draft_of(&raw).ok_or_else(|| tr!("Brouillon illisible.", "Unreadable draft."))?;
     if !source.matches(&parsed.message_id) {
-        return Err("Ce brouillon a changé sur le serveur : réessaie après la synchro.".into());
+        return Err(tr!(
+            "Ce brouillon a changé sur le serveur : réessaie après la synchro.",
+            "This draft has changed on the server: try again after the sync."
+        ));
     }
     let reply_to = match &parsed.in_reply_to {
         Some(header) => state
@@ -172,7 +198,12 @@ pub fn draft_message(
 ) -> CmdResult<OutgoingMessage> {
     let message_id = match &draft.draft_id {
         Some(id) if valid_draft_id(id) => id.clone(),
-        Some(id) => return Err(format!("Identifiant de brouillon invalide : {id}")),
+        Some(id) => {
+            return Err(tr!(
+                "Identifiant de brouillon invalide : {id}",
+                "Invalid draft identifier: {id}"
+            ));
+        }
         None => new_message_id(&from),
     };
     let lenient = |list: &[String]| list.iter().filter_map(|a| parse_address(a)).collect::<Vec<_>>();

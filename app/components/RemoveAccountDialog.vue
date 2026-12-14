@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
 const props = defineProps<{ account: Account_Serialize | null }>()
 
+const { t } = useI18n()
 const mail = useMailStore()
 const toast = useToast()
 const busy = ref(false)
@@ -16,7 +18,7 @@ async function confirm() {
     open.value = false
   }
   catch (e) {
-    toast.add({ title: 'Impossible de retirer le compte', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('accounts.remove.failed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
   finally {
     busy.value = false
@@ -27,27 +29,34 @@ async function confirm() {
 <template>
   <UModal
     v-model:open="open"
-    :title="account ? `Retirer ${account.label} ?` : 'Retirer le compte ?'"
+    :title="account ? t('accounts.remove.title', { label: account.label }) : t('accounts.remove.titleNoAccount')"
     :ui="{ content: 'sm:max-w-md' }"
   >
     <template #body>
-      <p
+      <i18n-t
         v-if="account"
+        keypath="accounts.remove.body"
+        tag="p"
         class="text-sm"
       >
-        {{ account.email }} et sa copie locale des messages quittent Thoda Mail, ainsi que son mot de passe enregistré dans le trousseau. <strong>Rien n’est supprimé sur le serveur</strong> : tu peux ajouter le compte de nouveau à tout moment.
-      </p>
+        <template #email>
+          {{ account.email }}
+        </template>
+        <template #strong>
+          <strong>{{ t('accounts.remove.bodyStrong') }}</strong>
+        </template>
+      </i18n-t>
     </template>
     <template #footer>
       <div class="flex w-full justify-end gap-2">
         <UButton
-          label="Annuler"
+          :label="t('common.cancel')"
           color="neutral"
           variant="ghost"
           @click="open = false"
         />
         <UButton
-          label="Retirer le compte"
+          :label="t('accounts.remove.confirm')"
           color="error"
           :loading="busy"
           @click="confirm"

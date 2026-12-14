@@ -6,19 +6,35 @@ use crate::model::{
     WatchHint,
 };
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ProviderError {
-    #[error("authentification refusée")]
     Auth,
-    #[error("réseau : {0}")]
     Network(String),
-    #[error("le dossier « {0} » n'existe plus")]
     FolderGone(String),
-    #[error("opération non prise en charge par ce type de compte")]
     Unsupported,
-    #[error("{0}")]
     Other(String),
 }
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::tr;
+        match self {
+            ProviderError::Auth => f.write_str(&tr!("authentification refusée", "authentication failed")),
+            ProviderError::Network(e) => f.write_str(&tr!("réseau : {e}", "network: {e}")),
+            ProviderError::FolderGone(name) => f.write_str(&tr!(
+                "le dossier « {name} » n'existe plus",
+                "the folder “{name}” no longer exists"
+            )),
+            ProviderError::Unsupported => f.write_str(&tr!(
+                "opération non prise en charge par ce type de compte",
+                "this operation isn’t supported by this type of account"
+            )),
+            ProviderError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
 
 /// Abstraction d'un type de compte (IMAP/SMTP, Resend, plus tard Proton, JMAP…).
 ///

@@ -140,61 +140,75 @@ fn placeholders(html: &str) -> (String, usize) {
     let rewritten = rewrite_str(
         html,
         RewriteStrSettings::new().append_element_content_handler(element!("img", |el| {
-                let src = el.get_attribute("src");
-                if src.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_remote(v)) {
-                    // Image intégrée (`data:`, `cid:`) : elle reste, seules ses variantes distantes partent.
-                    if el.get_attribute("srcset").is_some_and(|set| set.split(',').any(is_remote)) {
-                        el.remove_attribute("srcset");
-                    }
-                    return Ok(());
+            let src = el.get_attribute("src");
+            if src
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty() && !is_remote(v))
+            {
+                // Image intégrée (`data:`, `cid:`) : elle reste, seules ses variantes distantes partent.
+                if el
+                    .get_attribute("srcset")
+                    .is_some_and(|set| set.split(',').any(is_remote))
+                {
+                    el.remove_attribute("srcset");
                 }
-                let src = src.filter(|v| is_remote(v));
-                let candidate = el.get_attribute("srcset").and_then(|set| {
-                    set.split(',')
-                        .filter_map(|c| c.split_whitespace().next())
-                        .find(|u| is_remote(u))
-                        .map(str::to_owned)
-                });
-                let Some(url) = src.or(candidate) else {
-                    return Ok(());
-                };
-                count += 1;
-                let width = el.get_attribute("width").and_then(|w| css_length(&w));
-                let height = el.get_attribute("height").and_then(|h| css_length(&h));
-                if [&width, &height].iter().any(|l| l.as_deref().is_some_and(is_tiny)) {
-                    el.remove();
-                    return Ok(());
-                }
-                let url = if url.starts_with("//") { format!("https:{url}") } else { url };
-                let style = el.get_attribute("style").unwrap_or_default();
-                let class = el.get_attribute("class").unwrap_or_default();
-                // Taille des attributs, ou par défaut, puis le style de l'image, qui l'emporte comme sur une image.
-                let mut sizes = Vec::new();
-                match width {
-                    Some(w) => sizes.push(format!("width:{w}")),
-                    None if !declares(&style, "width") => sizes.push("width:160px".into()),
-                    None => {}
-                }
-                sizes.push(height.map_or("min-height:96px".into(), |h| format!("height:{h}")));
-                let placeholder_style = [sizes.join(";"), style.clone()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(";");
-                let alt = el.get_attribute("alt").filter(|a| !a.trim().is_empty());
-                let label = alt.clone().unwrap_or_else(|| host(&url).to_owned());
-                // Tout ce qui vient du mail est échappé : le fragment ne doit rien pouvoir ajouter au document assaini.
-                el.replace(
-                    &format!(
-                        r#"<span class="{classes}" title="Image distante bloquée" style="{placeholder_style}">{label}</span>"#,
-                        classes = escape(format!("thoda-image {class}").trim_end()),
-                        placeholder_style = escape(&placeholder_style),
-                        label = escape(&label),
-                    ),
-                    ContentType::Html,
-                );
-                Ok(())
-            })),
+                return Ok(());
+            }
+            let src = src.filter(|v| is_remote(v));
+            let candidate = el.get_attribute("srcset").and_then(|set| {
+                set.split(',')
+                    .filter_map(|c| c.split_whitespace().next())
+                    .find(|u| is_remote(u))
+                    .map(str::to_owned)
+            });
+            let Some(url) = src.or(candidate) else {
+                return Ok(());
+            };
+            count += 1;
+            let width = el.get_attribute("width").and_then(|w| css_length(&w));
+            let height = el.get_attribute("height").and_then(|h| css_length(&h));
+            if [&width, &height]
+                .iter()
+                .any(|l| l.as_deref().is_some_and(is_tiny))
+            {
+                el.remove();
+                return Ok(());
+            }
+            let url = if url.starts_with("//") {
+                format!("https:{url}")
+            } else {
+                url
+            };
+            let style = el.get_attribute("style").unwrap_or_default();
+            let class = el.get_attribute("class").unwrap_or_default();
+            // Taille des attributs, ou par défaut, puis le style de l'image, qui l'emporte comme sur une image.
+            let mut sizes = Vec::new();
+            match width {
+                Some(w) => sizes.push(format!("width:{w}")),
+                None if !declares(&style, "width") => sizes.push("width:160px".into()),
+                None => {}
+            }
+            sizes.push(height.map_or("min-height:96px".into(), |h| format!("height:{h}")));
+            let placeholder_style = [sizes.join(";"), style.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(";");
+            let alt = el.get_attribute("alt").filter(|a| !a.trim().is_empty());
+            let label = alt.clone().unwrap_or_else(|| host(&url).to_owned());
+            // Tout ce qui vient du mail est échappé : le fragment ne doit rien pouvoir ajouter au document assaini.
+            el.replace(
+                &format!(
+                    r#"<span class="{classes}" title="{title}" style="{placeholder_style}">{label}</span>"#,
+                    title = escape(&thoda_core::tr!("Image distante bloquée", "Remote image blocked")),
+                    classes = escape(format!("thoda-image {class}").trim_end()),
+                    placeholder_style = escape(&placeholder_style),
+                    label = escape(&label),
+                ),
+                ContentType::Html,
+            );
+            Ok(())
+        })),
     );
     match rewritten {
         Ok(html) => (html, count),

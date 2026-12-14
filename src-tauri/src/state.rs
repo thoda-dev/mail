@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use thoda_core::tr;
 
 use serde::Serialize;
 use specta::Type;
@@ -64,8 +65,12 @@ async fn imap_provider(store: &Store, account: &Account) -> Result<Arc<dyn MailP
         .account_config(account.id)
         .await
         .map_err(|e| e.to_string())?;
-    let config: ImapAccountConfig =
-        serde_json::from_str(&json).map_err(|e| format!("configuration du compte illisible : {e}"))?;
+    let config: ImapAccountConfig = serde_json::from_str(&json).map_err(|e| {
+        tr!(
+            "configuration du compte illisible : {e}",
+            "unreadable account configuration: {e}"
+        )
+    })?;
     let password = credentials::load(AccountKind::Imap, &account.email).await?;
     Ok(Arc::new(
         ImapProvider::new(config.imap, password).with_smtp(config.smtp),

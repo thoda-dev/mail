@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import type { Attachment_Serialize } from '~/bindings'
 import { commands } from '~/bindings'
+import { useI18n } from 'vue-i18n'
 
 /** Pièces jointes d'un message reçu : un clic l'ouvre, l'icône de téléchargement l'enregistre dans Téléchargements. */
 const props = defineProps<{ messageId: number, attachments: Attachment_Serialize[] }>()
 
+const { t } = useI18n()
 const toast = useToast()
 /** Pièce jointe en cours de téléchargement. */
 const busy = ref<number | null>(null)
@@ -18,11 +20,11 @@ async function run(index: number, action: 'open' | 'save') {
     }
     else {
       const path = await commands.saveAttachment(props.messageId, index)
-      toast.add({ title: 'Enregistrée dans Téléchargements', description: path.split(/[\\/]/).pop(), icon: 'i-lucide-download' })
+      toast.add({ title: t('reader.attachment.saved'), description: path.split(/[\\/]/).pop(), icon: 'i-lucide-download' })
     }
   }
   catch (e) {
-    toast.add({ title: action === 'open' ? 'Ouverture impossible' : 'Enregistrement impossible', description: String(e), color: 'error', icon: 'i-lucide-triangle-alert' })
+    toast.add({ title: action === 'open' ? t('reader.attachment.openFailed') : t('reader.attachment.saveFailed'), description: String(e), color: 'error', icon: 'i-lucide-triangle-alert' })
   }
   finally {
     busy.value = null
@@ -33,7 +35,7 @@ async function run(index: number, action: 'open' | 'save') {
 <template>
   <ul
     class="mt-3 flex flex-wrap gap-2"
-    aria-label="Pièces jointes"
+    :aria-label="t('reader.attachment.list')"
   >
     <li
       v-for="a in attachments"
@@ -43,7 +45,7 @@ async function run(index: number, action: 'open' | 'save') {
       <button
         type="button"
         class="flex min-w-0 items-center gap-2 py-1.5 pr-1 pl-2.5 hover:text-highlighted"
-        :title="`Ouvrir ${a.filename}`"
+        :title="t('reader.attachment.open', { filename: a.filename })"
         @click="run(a.index, 'open')"
       >
         <UIcon
@@ -59,8 +61,8 @@ async function run(index: number, action: 'open' | 'save') {
         color="neutral"
         variant="ghost"
         size="xs"
-        :aria-label="`Enregistrer ${a.filename}`"
-        title="Enregistrer dans Téléchargements"
+        :aria-label="t('reader.attachment.save', { filename: a.filename })"
+        :title="t('reader.attachment.saveTitle')"
         class="mr-0.5"
         @click="run(a.index, 'save')"
       />

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
+const { t } = useI18n()
 /** Aide des raccourcis clavier, ouverte par « ? » ou depuis la palette. */
 const open = defineModel<boolean>('open', { default: false })
 </script>
@@ -6,14 +9,14 @@ const open = defineModel<boolean>('open', { default: false })
 <template>
   <UModal
     v-model:open="open"
-    title="Raccourcis clavier"
-    description="Ils marchent quand aucun champ de saisie n’a le focus."
+    :title="t('app.shortcuts.title')"
+    :description="t('app.shortcuts.description')"
     :ui="{ content: 'sm:max-w-md' }"
   >
     <template #body>
       <div class="flex flex-col gap-5">
         <section
-          v-for="section in SHORTCUTS"
+          v-for="section in shortcuts()"
           :key="section.title"
           class="flex flex-col gap-1.5"
         >

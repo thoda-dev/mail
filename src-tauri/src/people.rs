@@ -2,6 +2,7 @@
 
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
+use thoda_core::tr;
 use thoda_core::{AccountId, Address};
 use thoda_store::{AccountAddress, Contact, ContactId, RecipientSuggestion};
 
@@ -23,7 +24,7 @@ fn bare_email(input: &str) -> CmdResult<String> {
     parse_address(input)
         .filter(|a| a.name.as_deref().unwrap_or_default().is_empty())
         .map(|a| a.email.to_lowercase())
-        .ok_or_else(|| format!("Adresse invalide : {}", input.trim()))
+        .ok_or_else(|| tr!("Adresse invalide : {}", "Invalid address: {}", input.trim()))
 }
 
 #[tauri::command]

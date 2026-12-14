@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+
 /**
  * HTML d'un message dans une iframe sandboxée : aucun script n'y tourne (pas d'`allow-scripts`), la CSP du document fixe ce qui peut se charger.
  * `allow-same-origin` sert seulement à mesurer sa hauteur. Un lien demande une nouvelle fenêtre (`allow-popups`, `<base target="_blank">`) : l'appli la refuse et ouvre l'adresse dans le navigateur.
  * WebKit ne déclenche pas les écouteurs posés sur un document sans scripts : un clic ne peut pas être intercepté ici.
  */
 const props = defineProps<{ html: string }>()
+
+const { t } = useI18n()
 
 const frame = ref<HTMLIFrameElement>()
 const height = ref(0)
@@ -43,7 +47,7 @@ onBeforeUnmount(() => observer?.disconnect())
     :srcdoc="html"
     sandbox="allow-same-origin allow-popups"
     referrerpolicy="no-referrer"
-    title="Contenu du message"
+    :title="t('reader.message.frameTitle')"
     class="block w-full rounded-md border-0 bg-white"
     :style="{ height: `${height || 80}px` }"
     @load="onLoad"

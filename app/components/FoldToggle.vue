@@ -1,6 +1,9 @@
 <script setup lang="ts">
 /** Pastille qui replie ou déplie une partie d'un message (historique cité, transfert, signature). */
+import { useI18n } from 'vue-i18n'
+
 defineProps<{ label: string, open: boolean }>()
+const { t } = useI18n()
 defineEmits<{ toggle: [] }>()
 </script>
 
@@ -13,6 +16,6 @@ defineEmits<{ toggle: [] }>()
   >
     <span class="font-bold tracking-widest">···</span>
     <span class="truncate">{{ label }}</span>
-    <span class="shrink-0 font-medium text-primary">{{ open ? 'Masquer' : 'Afficher' }}</span>
+    <span class="shrink-0 font-medium text-primary">{{ open ? t('app.fold.hide') : t('app.fold.show') }}</span>
   </button>
 </template>

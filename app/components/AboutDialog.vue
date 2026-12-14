@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { getVersion } from '@tauri-apps/api/app'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const open = defineModel<boolean>('open', { default: false })
 const version = ref('')
 const repoUrl = 'https://github.com/thoda-dev/mail'
@@ -14,7 +16,7 @@ watch(open, async (isOpen) => {
   <!-- Mentions légales (GPL-3.0, articles 5 d et 7 b) : les versions modifiées doivent les conserver, crédit compris (voir NOTICE). -->
   <UModal
     v-model:open="open"
-    title="À propos de Thoda Mail"
+    :title="t('app.about.title')"
     :ui="{ content: 'sm:max-w-md' }"
   >
     <template #body>
@@ -25,9 +27,9 @@ watch(open, async (isOpen) => {
             class="font-normal text-muted"
           >{{ version }}</span>
         </p>
-        <p>Client mail de bureau épuré, pensé pour le clavier.</p>
+        <p>{{ t('app.about.tagline') }}</p>
         <p>
-          Basé sur Thoda Mail —
+          {{ t('app.about.basedOn') }}
           <a
             :href="repoUrl"
             class="text-primary hover:underline"
@@ -35,7 +37,7 @@ watch(open, async (isOpen) => {
           >github.com/thoda-dev/mail</a>
         </p>
         <p class="text-toned">
-          © 2026 Thomas — thoda.dev. Logiciel libre sous licence GNU GPL version 3 ou ultérieure, avec une condition d’attribution (fichier NOTICE). Fourni sans aucune garantie.
+          {{ t('app.about.legal') }}
         </p>
       </div>
     </template>

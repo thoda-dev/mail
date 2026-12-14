@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useMailStore } from '../app/stores/mail'
+import { currentLang, setLang } from '../app/i18n'
 
 // Faux backend : un cache en mémoire et des écouteurs d'événements déclenchables à la main.
 const backend = vi.hoisted(() => ({
@@ -28,6 +29,8 @@ const backend = vi.hoisted(() => ({
   onGetPrefs: null as null | (() => void),
   /** Sauvegardes des préférences en cours : chacune attend qu'on la termine. */
   saves: [] as { prefs: { filter: string, mode: string }, done: () => void }[],
+  /** Retient la réponse sur la langue du système jusqu'à sa résolution. */
+  systemLanguageGate: null as Promise<void> | null,
 }))
 
 vi.mock('~/bindings', () => {
@@ -48,6 +51,7 @@ vi.mock('~/bindings', () => {
             resolve(null)
           },
         })),
+      systemLanguage: async () => (await backend.systemLanguageGate, 'fr'),
       listAccounts: async () => [...backend.accounts],
       listGroups: async () => [],
       listAccountAddresses: async () => [],
@@ -387,5 +391,18 @@ describe('useMailStore.init', () => {
     await mail.removeAccount(2)
     expect(mail.lastSynced[2]).toBeDefined()
     expect(mail.syncErrors[2]).toBeUndefined()
+  })
+  it('une langue imposée pendant que celle du système se lit n’est pas écrasée par sa réponse', async () => {
+    setLang('fr')
+    let release!: () => void
+    backend.systemLanguageGate = new Promise(resolve => (release = resolve))
+    const mail = useMailStore()
+    void mail.savePrefs({ language: 'system' })
+    void mail.savePrefs({ language: 'en' })
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(currentLang()).toBe('en')
+    backend.systemLanguageGate = null
+    setLang('fr')
   })
 })

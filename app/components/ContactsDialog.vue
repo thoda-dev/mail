@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { Contact } from '~/bindings'
 
 /** Carnet d'adresses : chercher, créer, modifier (nom, adresses), supprimer. Les gens à qui j'ai écrit sont proposés à la saisie sans y être. */
 const open = defineModel<boolean>('open', { default: false })
 
+const { t } = useI18n()
 const contacts = useContactsStore()
 const confirm = useConfirm()
 const toast = useToast()
@@ -21,7 +23,7 @@ watch(open, async (isOpen) => {
     await contacts.load()
   }
   catch (e) {
-    toast.add({ title: 'Carnet indisponible', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('contacts.loadFailed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
 }, { immediate: true })
 
@@ -45,15 +47,15 @@ async function save() {
     editing.value = null
   }
   catch (e) {
-    toast.add({ title: 'Contact non enregistré', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('contacts.saveFailed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
 }
 
 async function remove(contact: Contact) {
   const ok = await confirm({
-    title: `Supprimer ${contact.name} ?`,
-    description: 'Il quitte le carnet. Ses messages ne bougent pas, et ses adresses restent proposées si tu lui as déjà écrit.',
-    confirmLabel: 'Supprimer',
+    title: t('contacts.deleteTitle', { name: contact.name }),
+    description: t('contacts.deleteDescription'),
+    confirmLabel: t('common.delete'),
     color: 'error',
   })
   if (!ok) return
@@ -61,7 +63,7 @@ async function remove(contact: Contact) {
     await contacts.remove(contact.id)
   }
   catch (e) {
-    toast.add({ title: 'Contact non supprimé', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('contacts.deleteFailed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
 }
 </script>
@@ -69,8 +71,8 @@ async function remove(contact: Contact) {
 <template>
   <UModal
     v-model:open="open"
-    title="Contacts"
-    description="Proposés en premier quand tu tapes un destinataire. Ceux à qui tu as déjà écrit le sont aussi, sans être ici."
+    :title="t('contacts.title')"
+    :description="t('contacts.description')"
     :ui="{ content: 'sm:max-w-xl' }"
   >
     <template #body>
@@ -79,21 +81,21 @@ async function remove(contact: Contact) {
         class="flex flex-col gap-3"
         @submit.prevent="save"
       >
-        <UFormField label="Nom">
+        <UFormField :label="t('contacts.name')">
           <UInput
             v-model="editing.name"
-            placeholder="Julien Martin"
+            :placeholder="t('contacts.namePlaceholder')"
             class="w-full"
             autofocus
           />
         </UFormField>
         <UFormField
-          label="Adresses"
-          :error="invalid.length ? `Adresse à vérifier : ${invalid.join(', ')}` : undefined"
+          :label="t('contacts.addresses')"
+          :error="invalid.length ? t('contacts.invalid', { list: invalid.join(', ') }) : undefined"
         >
           <UInputTags
             v-model="editing.emails"
-            placeholder="julien@exemple.fr"
+            :placeholder="t('contacts.addressesPlaceholder')"
             add-on-blur
             add-on-paste
             class="w-full"
@@ -101,14 +103,14 @@ async function remove(contact: Contact) {
         </UFormField>
         <div class="flex justify-end gap-2">
           <UButton
-            label="Annuler"
+            :label="t('common.cancel')"
             color="neutral"
             variant="ghost"
             @click="editing = null"
           />
           <UButton
             type="submit"
-            label="Enregistrer"
+            :label="t('common.save')"
             :disabled="!editing.emails.length || invalid.length > 0"
           />
         </div>
@@ -122,12 +124,12 @@ async function remove(contact: Contact) {
           <UInput
             v-model="query"
             icon="i-lucide-search"
-            placeholder="Chercher un contact"
-            aria-label="Chercher un contact"
+            :placeholder="t('contacts.search')"
+            :aria-label="t('contacts.search')"
             class="min-w-0 flex-1"
           />
           <UButton
-            label="Nouveau"
+            :label="t('common.new')"
             icon="i-lucide-plus"
             color="neutral"
             variant="outline"
@@ -138,7 +140,7 @@ async function remove(contact: Contact) {
           v-if="!shown.length"
           class="text-sm text-muted"
         >
-          {{ contacts.list.length ? 'Aucun contact ne correspond.' : 'Aucun contact pour l’instant. Enregistre quelqu’un depuis le menu « … » d’un de ses messages, ou crée-le ici.' }}
+          {{ contacts.list.length ? t('contacts.noMatch') : t('contacts.empty') }}
         </p>
         <ul
           v-else
@@ -162,7 +164,7 @@ async function remove(contact: Contact) {
               color="neutral"
               variant="ghost"
               size="sm"
-              :aria-label="`Modifier ${contact.name}`"
+              :aria-label="t('contacts.edit', { name: contact.name })"
               @click="edit(contact)"
             />
             <UButton
@@ -170,7 +172,7 @@ async function remove(contact: Contact) {
               color="neutral"
               variant="ghost"
               size="sm"
-              :aria-label="`Supprimer ${contact.name}`"
+              :aria-label="t('contacts.delete', { name: contact.name })"
               @click="remove(contact)"
             />
           </li>

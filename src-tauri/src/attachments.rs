@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use thoda_core::tr;
 
 use serde::Serialize;
 use specta::Type;
@@ -258,29 +259,43 @@ async fn download(state: &AppState, message: MessageId, index: u32) -> CmdResult
     let expected = listed
         .iter()
         .find(|a| a.index == index)
-        .ok_or("Pièce jointe introuvable.")?;
+        .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
     let target = state.store.reply_target(message).await.map_err(err)?;
-    let provider = state
-        .engine
-        .provider(target.account_id)
-        .ok_or("Ce compte n'est pas connecté : réessaie dans un instant.")?;
+    let provider = state.engine.provider(target.account_id).ok_or_else(|| {
+        tr!(
+            "Ce compte n'est pas connecté : réessaie dans un instant.",
+            "This account isn’t connected: try again in a moment."
+        )
+    })?;
     let source = state
         .store
         .message_location(message)
         .await
         .map_err(err)?
-        .ok_or("Ce message n'est plus sur le serveur.")?;
+        .ok_or_else(|| {
+            tr!(
+                "Ce message n'est plus sur le serveur.",
+                "This message is no longer on the server."
+            )
+        })?;
     let raw = provider
         .fetch_raw(&source.folder, &source.remote_id, source.validity)
         .await
-        .map_err(|e| format!("Téléchargement impossible : {e}"))?;
+        .map_err(|e| tr!("Téléchargement impossible : {e}", "Download failed: {e}"))?;
     // L'identifiant distant a pu changer de message entre-temps.
     if !source.matches(&thoda_imap::reply_to_of(&raw).0) {
-        return Err("Ce message a changé sur le serveur : rouvre-le.".into());
+        return Err(tr!(
+            "Ce message a changé sur le serveur : rouvre-le.",
+            "This message has changed on the server: reopen it."
+        ));
     }
-    let (name, data) = thoda_imap::attachment_of(&raw, index).ok_or("Pièce jointe introuvable.")?;
+    let (name, data) = thoda_imap::attachment_of(&raw, index)
+        .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
     if name != expected.filename {
-        return Err("Ce message a changé sur le serveur : rouvre-le.".into());
+        return Err(tr!(
+            "Ce message a changé sur le serveur : rouvre-le.",
+            "This message has changed on the server: reopen it."
+        ));
     }
     Ok((name, data))
 }
@@ -296,9 +311,12 @@ async fn cached(
     let attachment = listed
         .iter()
         .find(|a| a.index == index)
-        .ok_or("Pièce jointe introuvable.")?;
+        .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
     if attachment.size > MAX_RECEIVED {
-        return Err("Pièce jointe trop lourde pour être ouverte ici (plus de 100 Mo).".into());
+        return Err(tr!(
+            "Pièce jointe trop lourde pour être ouverte ici (plus de 100 Mo).",
+            "Attachment too large to open here (over 100 MB)."
+        ));
     }
     let target = state.store.reply_target(message).await.map_err(err)?;
     let account = state.store.account(target.account_id).await.map_err(err)?;
@@ -307,7 +325,12 @@ async fn cached(
         .message_location(message)
         .await
         .map_err(err)?
-        .ok_or("Ce message n'est plus sur le serveur.")?;
+        .ok_or_else(|| {
+            tr!(
+                "Ce message n'est plus sur le serveur.",
+                "This message is no longer on the server."
+            )
+        })?;
     let key = cache_key(
         &format!("{:?}:{}", account.kind, account.email),
         &source.identity(),
@@ -322,7 +345,7 @@ async fn cached(
         let locked = state.account_locks.lock(&account.email).await;
         match state.store.account(account.id).await {
             Ok(current) if current.kind == account.kind && current.email == account.email => Ok(locked),
-            _ => Err("Ce compte a été retiré.".to_owned()),
+            _ => Err(tr!("Ce compte a été retiré.", "This account was removed.")),
         }
     };
     {
@@ -345,7 +368,10 @@ async fn cached(
     // Marqué avant d'être visible sous son nom : aucune copie sans quarantaine n'est jamais servie.
     if let Err(e) = quarantine(&partial) {
         let _ = std::fs::remove_file(&partial);
-        return Err(format!("Pièce jointe non marquée comme venue d'Internet : {e}"));
+        return Err(tr!(
+            "Pièce jointe non marquée comme venue d'Internet : {e}",
+            "Attachment couldn’t be marked as downloaded from the internet: {e}"
+        ));
     }
     std::fs::rename(&partial, &path).map_err(err)?;
     Ok((path, locked))
@@ -442,23 +468,28 @@ pub async fn open_attachment(
     message: MessageId,
     index: u32,
 ) -> CmdResult<()> {
-    const REFUSED: &str = "Ce type de fichier peut lancer un programme : enregistre-le, puis ouvre-le toi-même si tu lui fais confiance.";
+    let refused = || {
+        tr!(
+            "Ce type de fichier peut lancer un programme : enregistre-le, puis ouvre-le toi-même si tu lui fais confiance.",
+            "This type of file can run a program: save it, then open it yourself if you trust it."
+        )
+    };
     let listed = state.store.attachments(message).await.map_err(err)?;
     let attachment = listed
         .iter()
         .find(|a| a.index == index)
-        .ok_or("Pièce jointe introuvable.")?;
+        .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
     if is_risky(&attachment.filename) || is_risky(&safe_name(&attachment.filename)) {
-        return Err(REFUSED.into());
+        return Err(refused());
     }
     let (path, _locked) = cached(&app, &state, message, index).await?;
     let written = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if written.is_empty() || is_risky(written) {
-        return Err(REFUSED.into());
+        return Err(refused());
     }
     app.opener()
         .open_path(path.to_string_lossy(), None::<&str>)
-        .map_err(|e| format!("Ouverture impossible : {e}"))
+        .map_err(|e| tr!("Ouverture impossible : {e}", "Couldn’t open it: {e}"))
 }
 
 /// Enregistre une pièce jointe dans Téléchargements et la montre dans le Finder. Renvoie son chemin.
@@ -483,7 +514,10 @@ pub async fn save_attachment(
     }
     if let Err(e) = quarantine(&path) {
         let _ = std::fs::remove_file(&path);
-        return Err(format!("Pièce jointe non marquée comme venue d'Internet : {e}"));
+        return Err(tr!(
+            "Pièce jointe non marquée comme venue d'Internet : {e}",
+            "Attachment couldn’t be marked as downloaded from the internet: {e}"
+        ));
     }
     if let Err(e) = app.opener().reveal_item_in_dir(&path) {
         log::warn!("pièce jointe enregistrée mais pas montrée : {e}");
@@ -520,7 +554,7 @@ pub async fn pick_attachments(app: AppHandle, state: State<'_, AppState>) -> Cmd
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Joindre des fichiers")
+        .set_title(tr!("Joindre des fichiers", "Attach files"))
         .pick_files(move |paths| {
             let _ = tx.send(paths);
         });
@@ -556,16 +590,30 @@ pub fn read_attachments(picked: &PickedFiles, paths: &[String]) -> CmdResult<Vec
 fn read_within(picked: &PickedFiles, paths: &[String], limit: u64) -> CmdResult<Vec<OutgoingAttachment>> {
     use std::io::Read;
 
-    let too_heavy =
-        || "Pièces jointes trop lourdes : la plupart des serveurs refusent au-delà de 25 Mo.".to_owned();
+    let too_heavy = || {
+        tr!(
+            "Pièces jointes trop lourdes : la plupart des serveurs refusent au-delà de 25 Mo.",
+            "Attachments too large: most servers reject anything over 25 MB."
+        )
+    };
     let mut remaining = limit;
     let mut out = Vec::new();
     for path in paths {
         let path = PathBuf::from(path);
         if !picked.allowed(&path) {
-            return Err(format!("Fichier non choisi dans l'appli : {}", path.display()));
+            return Err(tr!(
+                "Fichier non choisi dans l'appli : {}",
+                "File not picked in the app: {}",
+                path.display()
+            ));
         }
-        let unreadable = |e: std::io::Error| format!("Lecture impossible de {} : {e}", path.display());
+        let unreadable = |e: std::io::Error| {
+            tr!(
+                "Lecture impossible de {} : {e}",
+                "Couldn’t read {}: {e}",
+                path.display()
+            )
+        };
         let file = std::fs::File::open(&path).map_err(unreadable)?;
         let mut data = Vec::new();
         // Un octet de plus que la place restante suffit à savoir que c'est trop.

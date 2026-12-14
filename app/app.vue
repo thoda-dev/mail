@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import { commands, events } from '~/bindings'
 import type { Account_Serialize } from '~/bindings'
+import { en as uiEn, fr as uiFr } from '@nuxt/ui/locale'
 import { unsavedWarning } from '~/stores/composer'
 
 const mail = useMailStore()
@@ -35,6 +37,9 @@ const filing = useFiling()
 const openRow = useOpenRow()
 const shown = useShown()
 const confirm = useConfirm()
+const { locale, t } = useI18n()
+/** Textes internes de Nuxt UI (fermer, rechercher…) dans la langue de l'appli. */
+const uiLocale = computed(() => (locale.value === 'en' ? uiEn : uiFr))
 
 /** Fil suivant ou précédent de la liste, ouvert à la place de l'actuel. */
 function openNeighbour(delta: 1 | -1) {
@@ -91,7 +96,7 @@ onMounted(async () => {
     if (unsaved) {
       // L'utilisateur décide : la fermeture n'attend plus son délai.
       await commands.cancelQuit()
-      const leave = await confirm({ title: 'Quitter sans enregistrer ?', description: unsavedWarning(unsaved), confirmLabel: 'Quitter quand même', color: 'error' })
+      const leave = await confirm({ title: t('app.quit.title'), description: unsavedWarning(unsaved), confirmLabel: t('app.quit.confirm'), color: 'error' })
       if (!leave) return
     }
     await commands.draftsFlushed()
@@ -104,7 +109,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <UApp :toaster="{ position: 'bottom-right' }">
+  <UApp
+    :toaster="{ position: 'bottom-right' }"
+    :locale="uiLocale"
+  >
     <div class="flex h-screen min-h-[560px] flex-col">
       <AppHeader
         @open-palette="paletteOpen = true"
@@ -120,7 +128,14 @@ onBeforeUnmount(() => {
           v-else
           class="m-auto max-w-md text-center text-muted"
         >
-          Cette page tourne dans un navigateur, sans le backend Rust. Lance l’appli avec <code class="font-mono">pnpm tauri dev</code>.
+          <i18n-t
+            keypath="app.browserOnly"
+            tag="span"
+          >
+            <template #command>
+              <code class="font-mono">pnpm tauri dev</code>
+            </template>
+          </i18n-t>
         </p>
       </div>
       <StatusBar v-if="inTauri" />

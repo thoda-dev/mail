@@ -4,6 +4,7 @@ use chrono::{DateTime, Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
+use thoda_core::tr;
 use thoda_core::{Account, AccountId, Address, MessageId, OutgoingMessage};
 use thoda_html::compose::{Quoted, compose, reply_subject};
 use thoda_store::{AccountAddress, ReplyTarget};
@@ -192,17 +193,22 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
     let signature = state.store.signature(account.id).await.map_err(err)?;
     let mut message = outgoing(from, &draft, target.as_ref(), signature.as_deref(), now())?;
     message.attachments = crate::attachments::read_attachments(&state.picked_files, &draft.attachments)?;
-    let provider = state
-        .engine
-        .provider(account.id)
-        .ok_or("Ce compte n'est pas connecté : réessaie dans un instant.")?;
+    let provider = state.engine.provider(account.id).ok_or_else(|| {
+        tr!(
+            "Ce compte n'est pas connecté : réessaie dans un instant.",
+            "This account isn’t connected: try again in a moment."
+        )
+    })?;
     let report = provider
         .send(&message)
         .await
-        .map_err(|e| format!("Envoi impossible : {e}"))?;
-    let warning = report
-        .sent_copy_error
-        .map(|e| format!("Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e})."));
+        .map_err(|e| tr!("Envoi impossible : {e}", "Couldn’t send: {e}"))?;
+    let warning = report.sent_copy_error.map(|e| {
+        tr!(
+            "Le message est parti, mais sa copie n'a pas pu être rangée dans Envoyés ({e}).",
+            "The message was sent, but its copy couldn’t be filed in Sent ({e})."
+        )
+    });
     // La copie rangée dans Envoyés rejoint le fil à cette passe.
     state.engine.sync_now(account.id);
     Ok(warning)
@@ -212,12 +218,16 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
 pub fn check_target(account: &Account, draft: &Draft, target: Option<&ReplyTarget>) -> CmdResult<()> {
     let Some(target) = target else { return Ok(()) };
     if target.account_id != account.id {
-        return Err("La réponse doit partir du compte qui a reçu le message.".into());
+        return Err(tr!(
+            "La réponse doit partir du compte qui a reçu le message.",
+            "The reply must be sent from the account that received the message."
+        ));
     }
     if draft.reply_to_header.as_deref() != Some(target.message_id.as_str()) {
-        return Err(
-            "Le message auquel tu réponds a changé : rouvre le fil pour reprendre ta réponse.".into(),
-        );
+        return Err(tr!(
+            "Le message auquel tu réponds a changé : rouvre le fil pour reprendre ta réponse.",
+            "The message you’re replying to has changed: reopen the thread to resume your reply."
+        ));
     }
     Ok(())
 }
@@ -238,7 +248,10 @@ pub fn outgoing(
     let cc = addresses(&draft.cc)?;
     let bcc = addresses(&draft.bcc)?;
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
-        return Err("Ajoute au moins un destinataire.".into());
+        return Err(tr!(
+            "Ajoute au moins un destinataire.",
+            "Add at least one recipient."
+        ));
     }
     let quote = target.and_then(|t| {
         let text = t.text.as_deref()?.trim();
@@ -279,7 +292,7 @@ pub fn new_message_id(from: &Address) -> String {
 fn addresses(list: &[String]) -> CmdResult<Vec<Address>> {
     list.iter()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| parse_address(s).ok_or_else(|| format!("Adresse invalide : {s}")))
+        .map(|s| parse_address(s).ok_or_else(|| tr!("Adresse invalide : {s}", "Invalid address: {s}")))
         .collect()
 }
 
@@ -305,14 +318,43 @@ pub fn parse_address(input: &str) -> Option<Address> {
 
 /// « Le mer. 10 déc. 2026 à 14:32, Julien <julien@exemple.fr> a écrit : »
 fn attribution(target: &ReplyTarget) -> String {
+    attribution_in(thoda_core::lang(), target)
+}
+
+fn attribution_in(lang: thoda_core::Lang, target: &ReplyTarget) -> String {
     let who = match target.from.name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => format!("{name} <{}>", target.from.email),
         _ => target.from.email.clone(),
     };
     match DateTime::from_timestamp(target.date, 0) {
-        Some(date) => format!("Le {}, {who} a écrit :", french_date(&date.with_timezone(&Local))),
-        None => format!("{who} a écrit :"),
+        Some(date) => {
+            let date = date.with_timezone(&Local);
+            match lang {
+                thoda_core::Lang::Fr => format!("Le {}, {who} a écrit :", french_date(&date)),
+                thoda_core::Lang::En => format!("On {}, {who} wrote:", english_date(&date)),
+            }
+        }
+        None => match lang {
+            thoda_core::Lang::Fr => format!("{who} a écrit :"),
+            thoda_core::Lang::En => format!("{who} wrote:"),
+        },
     }
+}
+
+fn english_date(date: &DateTime<Local>) -> String {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{}, {} {}, {}, at {:02}:{:02}",
+        DAYS[date.weekday().num_days_from_monday() as usize],
+        MONTHS[date.month0() as usize],
+        date.day(),
+        date.year(),
+        date.hour(),
+        date.minute()
+    )
 }
 
 fn french_date(date: &DateTime<Local>) -> String {
@@ -628,6 +670,16 @@ mod tests {
         ] {
             assert_eq!(parse_address(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_attribution_is_written_in_the_chosen_language() {
+        let text = attribution_in(thoda_core::Lang::En, &target());
+        assert!(
+            text.starts_with("On ") && text.ends_with(", Julien <julien@exemple.fr> wrote:"),
+            "{text}"
+        );
+        assert!(text.contains("Dec ") && text.contains(", 2025, at "), "{text}");
     }
 
     #[test]

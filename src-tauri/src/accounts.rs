@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use thoda_core::tr;
 
 use serde::Deserialize;
 use specta::Type;
@@ -47,7 +48,10 @@ pub async fn add_imap_account(
         .iter()
         .any(|a| a.kind == AccountKind::Imap && a.email.eq_ignore_ascii_case(&email))
     {
-        return Err("Ce compte est déjà dans Thoda Mail.".into());
+        return Err(tr!(
+            "Ce compte est déjà dans Thoda Mail.",
+            "This account is already in Thoda Mail."
+        ));
     }
 
     thoda_imap::check_login(&account.config.imap, &account.password)
@@ -168,10 +172,15 @@ pub async fn sync_states(state: State<'_, AppState>) -> CmdResult<HashMap<Accoun
 
 fn login_message(e: &ProviderError, host: &str) -> String {
     match e {
-        ProviderError::Auth => "Le serveur a refusé l'adresse ou le mot de passe. Gmail, iCloud, Yahoo et Fastmail demandent un mot de passe d'application, à créer dans les réglages de sécurité du compte."
-            .into(),
-        ProviderError::Network(m) => format!("Connexion impossible à {host} : {m}."),
-        other => format!("{host} : {other}."),
+        ProviderError::Auth => tr!(
+            "Le serveur a refusé l'adresse ou le mot de passe. Gmail, iCloud, Yahoo et Fastmail demandent un mot de passe d'application, à créer dans les réglages de sécurité du compte.",
+            "The server rejected the address or password. Gmail, iCloud, Yahoo and Fastmail require an app-specific password, which you can create in the account’s security settings."
+        ),
+        ProviderError::Network(m) => tr!(
+            "Connexion impossible à {host} : {m}.",
+            "Couldn’t connect to {host}: {m}."
+        ),
+        other => tr!("{host} : {other}.", "{host}: {other}."),
     }
 }
 

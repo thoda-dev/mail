@@ -3,6 +3,7 @@
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
+use thoda_core::tr;
 use thoda_core::{AccountId, Attachment, MessageId, ThreadId, ViewMode};
 use thoda_store::{StoredBody, ThreadView};
 
@@ -230,20 +231,32 @@ fn or_cached(
 }
 
 async fn fetch_body(state: &AppState, id: MessageId, account: AccountId) -> CmdResult<ThreadId> {
-    let provider = state
-        .engine
-        .provider(account)
-        .ok_or("Ce compte ne se synchronise pas : impossible de télécharger le message.")?;
+    let provider = state.engine.provider(account).ok_or_else(|| {
+        tr!(
+            "Ce compte ne se synchronise pas : impossible de télécharger le message.",
+            "This account doesn’t sync: the message can’t be downloaded."
+        )
+    })?;
     let source = state
         .store
         .message_location(id)
         .await
         .map_err(|e| e.to_string())?
-        .ok_or("Ce message n'est plus sur le serveur.")?;
+        .ok_or_else(|| {
+            tr!(
+                "Ce message n'est plus sur le serveur.",
+                "This message is no longer on the server."
+            )
+        })?;
     let raw = provider
         .fetch_raw(&source.folder, &source.remote_id, source.validity)
         .await
-        .map_err(|e| format!("Téléchargement du message impossible : {e}"))?;
+        .map_err(|e| {
+            tr!(
+                "Téléchargement du message impossible : {e}",
+                "Couldn’t download the message: {e}"
+            )
+        })?;
     let (text, html, attachments) = thoda_imap::body_of(&raw);
     state
         .store

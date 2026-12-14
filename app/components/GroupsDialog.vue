@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import { commands } from '~/bindings'
 import type { AccountGroup_Serialize, Account_Serialize } from '~/bindings'
 
 /** Groupes de comptes : les créer, les nommer, leur donner une touche, y ranger les comptes. La liste se relit à l'événement `accountsChanged`. */
 const open = defineModel<boolean>('open', { default: false })
 
+const { t } = useI18n()
 const mail = useMailStore()
 const toast = useToast()
 const newLabel = ref('')
@@ -16,8 +18,8 @@ watch(() => mail.groups, (groups) => {
 }, { immediate: true })
 
 /** 0 tient lieu de « aucun » : un menu ne propose pas de valeur nulle. */
-const hotkeyItems = [{ label: 'Aucune', value: 0 }, ...Array.from({ length: 9 }, (_, i) => ({ label: `Touche ${i + 1}`, value: i + 1 }))]
-const groupItems = computed(() => [{ label: 'Sans groupe', value: 0 }, ...mail.groups.map(g => ({ label: g.label, value: g.id }))])
+const hotkeyItems = computed(() => [{ label: t('accounts.groups.hotkeyNone'), value: 0 }, ...Array.from({ length: 9 }, (_, i) => ({ label: t('accounts.groups.hotkeyKey', { n: i + 1 }), value: i + 1 }))])
+const groupItems = computed(() => [{ label: t('accounts.groups.noGroup'), value: 0 }, ...mail.groups.map(g => ({ label: g.label, value: g.id }))])
 
 async function act(action: () => Promise<unknown>, failure: string) {
   try {
@@ -32,52 +34,52 @@ async function act(action: () => Promise<unknown>, failure: string) {
 
 async function add() {
   if (!newLabel.value.trim()) return
-  if (await act(() => commands.createGroup(newLabel.value), 'Groupe non créé')) newLabel.value = ''
+  if (await act(() => commands.createGroup(newLabel.value), t('accounts.groups.createFailed'))) newLabel.value = ''
 }
 
 async function rename(group: AccountGroup_Serialize) {
   const label = labels.value[group.id] ?? ''
   if (label.trim() === group.label) return
-  if (!await act(() => commands.updateGroup(group.id, label, group.hotkey), 'Groupe non renommé')) {
+  if (!await act(() => commands.updateGroup(group.id, label, group.hotkey), t('accounts.groups.renameFailed'))) {
     labels.value[group.id] = group.label
   }
 }
 
 function setHotkey(group: AccountGroup_Serialize, key: number) {
-  return act(() => commands.updateGroup(group.id, group.label, key || null), 'Raccourci non enregistré')
+  return act(() => commands.updateGroup(group.id, group.label, key || null), t('accounts.groups.hotkeyFailed'))
 }
 
 function move(index: number, delta: -1 | 1) {
-  return act(() => commands.reorderGroups(moveItem(mail.groups.map(g => g.id), index, delta)), 'Ordre non enregistré')
+  return act(() => commands.reorderGroups(moveItem(mail.groups.map(g => g.id), index, delta)), t('accounts.groups.reorderFailed'))
 }
 
 function remove(group: AccountGroup_Serialize) {
-  return act(() => commands.deleteGroup(group.id), 'Groupe non supprimé')
+  return act(() => commands.deleteGroup(group.id), t('accounts.groups.deleteFailed'))
 }
 
 function assign(account: Account_Serialize, group: number) {
-  return act(() => commands.setAccountGroup(account.id, group || null), 'Compte non rangé')
+  return act(() => commands.setAccountGroup(account.id, group || null), t('accounts.groups.assignFailed'))
 }
 </script>
 
 <template>
   <UModal
     v-model:open="open"
-    title="Groupes de comptes"
-    description="Coche un groupe d'un coup dans le filtre des comptes. Sa touche (1 à 9) le sélectionne depuis la liste ; 0 revient à tous les comptes."
+    :title="t('accounts.groups.title')"
+    :description="t('accounts.groups.description')"
     :ui="{ content: 'sm:max-w-xl' }"
   >
     <template #body>
       <div class="flex flex-col gap-6">
         <section class="flex flex-col gap-2">
           <h3 class="text-xs font-semibold tracking-wide text-muted uppercase">
-            Groupes
+            {{ t('accounts.groups.groups') }}
           </h3>
           <p
             v-if="mail.groups.length === 0"
             class="text-sm text-muted"
           >
-            Aucun groupe pour l'instant.
+            {{ t('accounts.groups.empty') }}
           </p>
           <ul
             v-else
@@ -90,7 +92,7 @@ function assign(account: Account_Serialize, group: number) {
             >
               <UInput
                 v-model="labels[group.id]"
-                :aria-label="`Nom du groupe ${group.label}`"
+                :aria-label="t('accounts.groups.nameOf', { label: group.label })"
                 size="sm"
                 class="min-w-0 flex-1"
                 @blur="rename(group)"
@@ -99,7 +101,7 @@ function assign(account: Account_Serialize, group: number) {
               <USelect
                 :model-value="group.hotkey ?? 0"
                 :items="hotkeyItems"
-                :aria-label="`Raccourci du groupe ${group.label}`"
+                :aria-label="t('accounts.groups.hotkeyOf', { label: group.label })"
                 size="sm"
                 class="w-32"
                 @update:model-value="setHotkey(group, Number($event))"
@@ -110,7 +112,7 @@ function assign(account: Account_Serialize, group: number) {
                 variant="ghost"
                 size="sm"
                 :disabled="index === 0"
-                :aria-label="`Monter ${group.label}`"
+                :aria-label="t('accounts.groups.moveUp', { label: group.label })"
                 @click="move(index, -1)"
               />
               <UButton
@@ -119,7 +121,7 @@ function assign(account: Account_Serialize, group: number) {
                 variant="ghost"
                 size="sm"
                 :disabled="index === mail.groups.length - 1"
-                :aria-label="`Descendre ${group.label}`"
+                :aria-label="t('accounts.groups.moveDown', { label: group.label })"
                 @click="move(index, 1)"
               />
               <UButton
@@ -127,8 +129,8 @@ function assign(account: Account_Serialize, group: number) {
                 color="neutral"
                 variant="ghost"
                 size="sm"
-                :aria-label="`Supprimer ${group.label}`"
-                title="Supprimer le groupe (ses comptes restent)"
+                :aria-label="t('accounts.groups.delete', { label: group.label })"
+                :title="t('accounts.groups.deleteTitle')"
                 @click="remove(group)"
               />
             </li>
@@ -139,14 +141,14 @@ function assign(account: Account_Serialize, group: number) {
           >
             <UInput
               v-model="newLabel"
-              placeholder="Nouveau groupe"
-              aria-label="Nom du nouveau groupe"
+              :placeholder="t('accounts.groups.newGroup')"
+              :aria-label="t('accounts.groups.newGroupName')"
               size="sm"
               class="min-w-0 flex-1"
             />
             <UButton
               type="submit"
-              label="Ajouter"
+              :label="t('common.add')"
               icon="i-lucide-plus"
               color="neutral"
               variant="outline"
@@ -161,7 +163,7 @@ function assign(account: Account_Serialize, group: number) {
           class="flex flex-col gap-2"
         >
           <h3 class="text-xs font-semibold tracking-wide text-muted uppercase">
-            Comptes
+            {{ t('accounts.groups.accounts') }}
           </h3>
           <ul class="flex flex-col gap-1.5">
             <li
@@ -178,7 +180,7 @@ function assign(account: Account_Serialize, group: number) {
               <USelect
                 :model-value="account.groupId ?? 0"
                 :items="groupItems"
-                :aria-label="`Groupe de ${account.label}`"
+                :aria-label="t('accounts.groups.groupOf', { label: account.label })"
                 size="sm"
                 class="w-40"
                 @update:model-value="assign(account, Number($event))"

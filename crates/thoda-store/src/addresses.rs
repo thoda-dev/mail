@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use sqlx::Row;
-use thoda_core::{AccountId, Address, ThreadId};
+use thoda_core::{AccountId, Address, ThreadId, tr};
 
 use crate::ingest::refresh_threads;
 use crate::{Result, Store, StoreError, WriteTx};
@@ -77,9 +77,10 @@ impl Store {
         match main {
             None => return Err(StoreError::NotFound("compte")),
             Some(main) if main == email => {
-                return Err(StoreError::Refused(
-                    "C'est déjà l'adresse principale du compte.".into(),
-                ));
+                return Err(StoreError::Refused(tr!(
+                    "C'est déjà l'adresse principale du compte.",
+                    "That’s already the account’s primary address."
+                )));
             }
             Some(_) => {}
         }
@@ -92,7 +93,12 @@ impl Store {
         .bind(clean_name(display_name))
         .fetch_optional(&mut **tx)
         .await?;
-        let id = id.ok_or_else(|| StoreError::Refused("Ce compte a déjà cette adresse.".into()))?;
+        let id = id.ok_or_else(|| {
+            StoreError::Refused(tr!(
+                "Ce compte a déjà cette adresse.",
+                "This account already has this address."
+            ))
+        })?;
         let touched = refresh_from_me(&mut tx, account).await?;
         tx.commit().await?;
         Ok((id, touched))

@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import { MAX_ATTACHMENTS, emptyDraft } from '~/stores/composer'
 import type { ComposeDraft } from '~/stores/composer'
+import { intlLocale } from '~/i18n'
 
 /** Zone de rédaction : sous le fil pour répondre, ou seule pour un nouveau message (champs De / À / Objet). */
 const props = defineProps<{
@@ -12,6 +14,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ sent: [] }>()
 
+const { t } = useI18n()
 const mail = useMailStore()
 const composer = useComposerStore()
 const toast = useToast()
@@ -38,7 +41,7 @@ const senderModel = computed({
 const senderItems = computed(() => senderOptions(mail.accounts, mail.addresses))
 /** Une réponse part de son compte, mais peut choisir parmi ses adresses. */
 const replySenderItems = computed(() => senderOptions(account.value ? [account.value] : [], mail.addresses))
-const fromLabel = computed(() => draft.value.from ? `De ${draft.value.from}` : null)
+const fromLabel = computed(() => draft.value.from ? t('composer.summary.from', { address: draft.value.from }) : null)
 const invalid = computed(() => [...draft.value.to, ...draft.value.cc, ...draft.value.bcc].filter(a => !looksLikeAddress(a)))
 const hasRecipient = computed(() => draft.value.to.length + draft.value.cc.length + draft.value.bcc.length > 0)
 const attachedSize = computed(() => draft.value.attachments.reduce((sum, a) => sum + a.size, 0))
@@ -50,16 +53,16 @@ const hasContent = computed(() => draft.value.body.trim() !== '' || draft.value.
 const canSend = computed(() => draft.value.ready && draft.value.accountId !== null && hasRecipient.value && invalid.value.length === 0 && hasContent.value && !tooHeavy.value && !demoAttachments.value && !composer.sending)
 const summary = computed(() => {
   const names = (list: string[]) => list.map(a => a.replace(/^"?([^"<]+?)"?\s*<.*>$/, '$1')).join(', ')
-  const parts = [...(fromLabel.value ? [fromLabel.value] : []), `À ${names(draft.value.to) || '—'}`]
-  if (draft.value.cc.length) parts.push(`Cc ${names(draft.value.cc)}`)
-  if (draft.value.bcc.length) parts.push(`Cci ${names(draft.value.bcc)}`)
+  const parts = [...(fromLabel.value ? [fromLabel.value] : []), t('composer.summary.to', { names: names(draft.value.to) || '—' })]
+  if (draft.value.cc.length) parts.push(t('composer.summary.cc', { names: names(draft.value.cc) }))
+  if (draft.value.bcc.length) parts.push(t('composer.summary.bcc', { names: names(draft.value.bcc) }))
   return parts.join(' · ')
 })
 
 function onFocus() {
   if (props.prepare && !draft.value.ready) {
     props.prepare().catch((e) => {
-      error.value = `Les destinataires n’ont pas pu être préparés (${e}).`
+      error.value = t('composer.recipientsFailed', { error: String(e) })
     })
   }
 }
@@ -70,8 +73,8 @@ async function send() {
   try {
     const warning = await composer.send(draft.value)
     toast.add(warning
-      ? { title: 'Message envoyé', description: warning, icon: 'i-lucide-triangle-alert', color: 'warning' }
-      : { title: 'Message envoyé', icon: 'i-lucide-send' })
+      ? { title: t('composer.sent'), description: warning, icon: 'i-lucide-triangle-alert', color: 'warning' }
+      : { title: t('composer.sent'), icon: 'i-lucide-send' })
     emit('sent')
   }
   catch (e) {
@@ -85,7 +88,7 @@ async function attach() {
     await composer.attach(draft.value)
   }
   catch (e) {
-    error.value = `Fichiers non joints (${e}).`
+    error.value = t('composer.attachFailed', { error: String(e) })
   }
 }
 
@@ -129,11 +132,10 @@ onBeforeUnmount(() => {
   void composer.saveDraft(draft.value)
 })
 
-const savedTime = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' })
 const saveState = computed(() => {
   const d = draft.value
-  if (d.saveError) return { label: 'Brouillon non enregistré sur le serveur', title: d.saveError, class: 'text-warning' }
-  if (d.savedAt) return { label: `Brouillon enregistré à ${savedTime.format(d.savedAt)}`, title: undefined, class: '' }
+  if (d.saveError) return { label: t('composer.saveState.notSaved'), title: d.saveError, class: 'text-warning' }
+  if (d.savedAt) return { label: t('composer.saveState.savedAt', { time: new Intl.DateTimeFormat(intlLocale(), { hour: '2-digit', minute: '2-digit' }).format(d.savedAt) }), title: undefined, class: '' }
   return null
 })
 
@@ -143,7 +145,7 @@ async function discard() {
     else if (props.draftKey !== undefined) await composer.discardReply(props.draftKey)
   }
   catch (e) {
-    toast.add({ title: 'Brouillon non supprimé du serveur', description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
+    toast.add({ title: t('composer.discardFailed'), description: String(e), color: 'error', icon: 'i-lucide-circle-alert' })
   }
 }
 </script>
@@ -155,7 +157,7 @@ async function discard() {
   >
     <template v-if="mode === 'new'">
       <UFormField
-        label="De"
+        :label="t('composer.fields.from')"
         orientation="horizontal"
         :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
       >
@@ -171,7 +173,7 @@ async function discard() {
       v-else
       class="flex items-baseline gap-2 text-xs text-muted"
     >
-      <span class="font-semibold">Répondre dans le fil</span>
+      <span class="font-semibold">{{ t('composer.replyInThread') }}</span>
       <span
         v-if="draft.ready && !editingRecipients"
         class="min-w-0 flex-1 truncate"
@@ -183,7 +185,7 @@ async function discard() {
       />
       <UButton
         v-if="draft.ready && !editingRecipients"
-        label="Modifier"
+        :label="t('common.edit')"
         color="neutral"
         variant="link"
         size="xs"
@@ -195,7 +197,7 @@ async function discard() {
     <template v-if="editingRecipients && draft.ready">
       <UFormField
         v-if="mode === 'reply' && replySenderItems.length > 1"
-        label="De"
+        :label="t('composer.fields.from')"
         orientation="horizontal"
         :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
       >
@@ -207,19 +209,19 @@ async function discard() {
         />
       </UFormField>
       <UFormField
-        label="À"
+        :label="t('composer.fields.to')"
         orientation="horizontal"
         :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
       >
         <div class="flex items-center gap-2">
           <AddressInput
             v-model="draft.to"
-            placeholder="destinataire@exemple.fr"
+            :placeholder="t('composer.fields.toPlaceholder')"
             :disabled="composer.sending"
           />
           <UButton
             v-if="!copies"
-            label="Cc / Cci"
+            :label="t('composer.fields.showCopies')"
             color="neutral"
             variant="link"
             size="xs"
@@ -229,7 +231,7 @@ async function discard() {
       </UFormField>
       <template v-if="copies">
         <UFormField
-          label="Cc"
+          :label="t('composer.fields.cc')"
           orientation="horizontal"
           :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
         >
@@ -239,7 +241,7 @@ async function discard() {
           />
         </UFormField>
         <UFormField
-          label="Cci"
+          :label="t('composer.fields.bcc')"
           orientation="horizontal"
           :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
         >
@@ -253,7 +255,7 @@ async function discard() {
 
     <UFormField
       v-if="mode === 'new'"
-      label="Objet"
+      :label="t('composer.fields.subject')"
       orientation="horizontal"
       :ui="{ root: 'items-center gap-3', label: 'w-12 text-muted', container: 'flex-1' }"
     >
@@ -271,8 +273,8 @@ async function discard() {
       :rows="mode === 'new' ? 12 : 4"
       autoresize
       :maxrows="mode === 'new' ? 30 : 14"
-      placeholder="Écris en Markdown : **gras**, _italique_, - listes, [liens](https://…)"
-      aria-label="Message"
+      :placeholder="t('composer.bodyPlaceholder')"
+      :aria-label="t('composer.bodyLabel')"
       class="w-full"
       :ui="{ base: 'font-mono text-[13px] leading-normal' }"
       @focus="onFocus"
@@ -284,7 +286,7 @@ async function discard() {
     <ul
       v-if="draft.attachments.length"
       class="flex flex-wrap gap-2"
-      aria-label="Fichiers joints"
+      :aria-label="t('composer.attachmentsLabel')"
     >
       <li
         v-for="a in draft.attachments"
@@ -305,7 +307,7 @@ async function discard() {
           color="neutral"
           variant="ghost"
           size="xs"
-          :aria-label="`Retirer ${a.name}`"
+          :aria-label="t('composer.removeAttachment', { name: a.name })"
           :disabled="composer.sending"
           @click="detach(a.path)"
         />
@@ -315,20 +317,20 @@ async function discard() {
       v-if="demoAttachments"
       class="text-xs text-error"
     >
-      Les comptes de démonstration n’envoient pas de pièces jointes : retire-les ou choisis un autre compte.
+      {{ t('composer.demoAttachments') }}
     </p>
     <p
       v-if="tooHeavy"
       class="text-xs text-error"
     >
-      Pièces jointes trop lourdes ({{ formatSize(attachedSize) }}) : la plupart des serveurs refusent au-delà de 25 Mo.
+      {{ t('composer.tooHeavy', { size: formatSize(attachedSize) }) }}
     </p>
 
     <p
       v-if="invalid.length"
       class="text-xs text-error"
     >
-      Adresse à vérifier : {{ invalid.join(', ') }}
+      {{ t('composer.invalidAddresses', { addresses: invalid.join(', ') }) }}
     </p>
     <p
       v-if="error"
@@ -338,9 +340,9 @@ async function discard() {
     </p>
 
     <div class="flex flex-wrap items-center gap-2.5 text-xs text-muted">
-      <span>Markdown → HTML + texte</span>
+      <span>{{ t('composer.markdownHint') }}</span>
       <span>·</span>
-      <span>{{ account ? `Signature : ${account.label}` : 'Choisis un compte' }}</span>
+      <span>{{ account ? t('composer.signatureOf', { account: account.label }) : t('composer.chooseAccount') }}</span>
       <template v-if="saveState">
         <span>·</span>
         <span
@@ -350,9 +352,9 @@ async function discard() {
       </template>
       <UButton
         icon="i-lucide-paperclip"
-        label="Joindre"
+        :label="t('composer.attach')"
         :disabled="composer.sending || demo"
-        :title="demo ? 'Pas de pièce jointe depuis un compte de démonstration' : undefined"
+        :title="demo ? t('composer.attachDemo') : undefined"
         color="neutral"
         variant="ghost"
         size="sm"
@@ -365,9 +367,9 @@ async function discard() {
         color="neutral"
         variant="ghost"
         size="sm"
-        aria-label="Supprimer le brouillon"
+        :aria-label="t('composer.discardDraft')"
         :disabled="composer.sending"
-        title="Supprimer le brouillon"
+        :title="t('composer.discardDraft')"
         @click="discard"
       />
       <UButton
@@ -376,7 +378,7 @@ async function discard() {
         :disabled="!canSend"
         class="font-semibold"
       >
-        Envoyer
+        {{ t('composer.send') }}
         <UKbd
           value="meta"
           size="sm"

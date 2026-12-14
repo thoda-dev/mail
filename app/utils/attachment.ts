@@ -1,7 +1,9 @@
-/** Taille lisible : « 850 o », « 12 Ko », « 1,4 Mo ». */
+import { intlLocale, t } from '~/i18n'
+
+/** Taille lisible : « 850 o », « 12 Ko », « 1,4 Mo » (« 850 B », « 12 KB » en anglais). */
 export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} o`
-  const units = ['Ko', 'Mo', 'Go']
+  if (bytes < 1024) return t('reader.attachment.bytes', { n: bytes })
+  const units = ['kb', 'mb', 'gb'] as const
   let value = bytes / 1024
   let unit = 0
   while (value >= 1024 && unit < units.length - 1) {
@@ -9,7 +11,7 @@ export function formatSize(bytes: number): string {
     unit++
   }
   const rounded = value < 10 ? Math.round(value * 10) / 10 : Math.round(value)
-  return `${String(rounded).replace('.', ',')} ${units[unit]}`
+  return t(`reader.attachment.${units[unit]}`, { n: rounded.toLocaleString(intlLocale()) })
 }
 
 /** Icône d'une pièce jointe selon son type. */

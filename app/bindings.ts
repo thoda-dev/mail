@@ -39,6 +39,8 @@ export const commands = {
 	listGroups: (options?: InvokeOptions) => __TAURI_INVOKE<AccountGroup_Serialize[]>("list_groups", undefined, options),
 	getPrefs: (options?: InvokeOptions) => __TAURI_INVOKE<Prefs_Serialize>("get_prefs", undefined, options),
 	setPrefs: (prefs: Prefs_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_prefs", { prefs }, options),
+	/** Langue du système, que suit l'appli sauf langue imposée dans les préférences. */
+	systemLanguage: (options?: InvokeOptions) => __TAURI_INVOKE<Lang>("system_language", undefined, options),
 	/** Ajoute les comptes de démonstration (les fils de la maquette) et les synchronise. */
 	loadDemo: (options?: InvokeOptions) => __TAURI_INVOKE<null>("load_demo", undefined, options),
 	/** Retire les comptes de démonstration et tout leur cache. */
@@ -356,6 +358,12 @@ export type ImapAccountConfig_Serialize = {
 	smtp: ServerConfig | null,
 };
 
+/**  Langue de l'appli. */
+export type Lang = "fr" | "en";
+
+/**  Langue choisie : celle du système, ou une langue imposée. */
+export type LanguagePref = "system" | "fr" | "en";
+
 export type ListFilter = "all" | "unread" | 
 /**  Ce que j'ai écrit : les fils où j'ai répondu, ou mes seuls messages en mode Lignes. */
 "sent" | 
@@ -581,6 +589,7 @@ export type Prefs_Deserialize = {
 	drawerWidth?: number,
 	drawerPinned?: boolean,
 	updateChannel?: UpdateChannel,
+	language?: LanguagePref,
 };
 
 export type Prefs_Serialize = {
@@ -593,6 +602,7 @@ export type Prefs_Serialize = {
 	drawerWidth: number,
 	drawerPinned: boolean,
 	updateChannel: UpdateChannel,
+	language: LanguagePref,
 };
 
 /**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */

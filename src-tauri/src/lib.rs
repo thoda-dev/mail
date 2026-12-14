@@ -52,6 +52,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             commands::list_groups,
             commands::get_prefs,
             commands::set_prefs,
+            commands::system_language,
             commands::load_demo,
             commands::clear_demo,
             accounts::discover_account,
@@ -138,6 +139,12 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let store = tauri::async_runtime::block_on(Store::open(&data_dir.join("thoda.db")))?;
+            // Les messages produits ici (synchro, comptes) suivent la langue de l'interface dès le démarrage.
+            thoda_core::set_lang(
+                tauri::async_runtime::block_on(prefs::Prefs::load(&store))
+                    .language
+                    .resolve(),
+            );
             log::info!("cache : {}", data_dir.join("thoda.db").display());
 
             let sink = Arc::new(TauriSink::new(app.handle().clone()));

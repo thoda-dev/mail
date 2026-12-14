@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { commands } from '~/bindings'
+import { t } from '~/i18n'
 
 /** Signature d'un compte en cours d'édition, enregistrée au fil de la saisie. Les écritures passent l'une après l'autre, chacune avec le compte et le texte de sa saisie : changer de compte ne peut ni perdre ni mal ranger une modification. */
 export function useSignatureEditor(delay = 400) {
@@ -31,7 +32,7 @@ export function useSignatureEditor(delay = 400) {
       writes = writes
         .then(() => commands.setAccountSignature(write.id, write.html))
         .catch((e) => {
-          error.value = `Signature non enregistrée (${e}).`
+          error.value = t('composer.signature.notSaved', { error: String(e) })
         })
     }
     return writes

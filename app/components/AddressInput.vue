@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { RecipientSuggestion_Serialize } from '~/bindings'
 
 /** Destinataires, une étiquette par adresse, avec les contacts et les gens à qui j'ai écrit proposés pendant la frappe. Le découpage se fait ici : une virgule dans un nom entre guillemets ne coupe pas. */
+const { t } = useI18n()
 const model = defineModel<string[]>({ required: true })
 defineProps<{ placeholder?: string, disabled?: boolean }>()
 
@@ -92,7 +94,7 @@ function onKeydown(event: KeyboardEvent) {
     <ul
       v-if="suggestions.items.value.length"
       role="listbox"
-      aria-label="Destinataires proposés"
+      :aria-label="t('composer.suggestions')"
       class="absolute inset-x-0 top-full z-20 mt-1 overflow-hidden rounded-md border border-default bg-default py-1 text-sm shadow-lg"
     >
       <li

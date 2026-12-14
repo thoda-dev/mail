@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import type { Account_Serialize } from '~/bindings'
 
+const { t } = useI18n()
 const mail = useMailStore()
 const query = ref('')
 
@@ -9,9 +11,9 @@ const selection = computed(() => mail.prefs.accounts)
 
 const label = computed(() => {
   const selected = mail.selectedAccounts
-  if (!selection.value || selected.length === mail.accounts.length) return 'Tous'
+  if (!selection.value || selected.length === mail.accounts.length) return t('app.accountFilter.all')
   const [first, ...rest] = selected
-  if (!first) return 'Aucun'
+  if (!first) return t('app.accountFilter.none')
   return rest.length ? `${first.label} + ${rest.length}` : first.label
 })
 
@@ -27,7 +29,7 @@ const sections = computed(() => {
     accounts: mail.accounts.filter(a => a.groupId === group.id),
   }))
   const ungrouped = mail.accounts.filter(a => a.groupId === null || !mail.groups.some(g => g.id === a.groupId))
-  return [...groups, { id: null, label: groups.length ? 'Sans groupe' : null, accounts: ungrouped }]
+  return [...groups, { id: null, label: groups.length ? t('app.accountFilter.ungrouped') : null, accounts: ungrouped }]
     .map(section => ({ ...section, visible: section.accounts.filter(matches) }))
     .filter(section => section.visible.length)
 })
@@ -66,7 +68,7 @@ function only(ids: number[]) {
           :style="{ background: account.color }"
         />
       </span>
-      <span class="text-toned">Comptes :</span>
+      <span class="text-toned">{{ t('app.accountFilter.accounts') }}</span>
       <span class="font-semibold">{{ label }}</span>
       <UIcon
         name="i-lucide-chevron-down"
@@ -80,7 +82,7 @@ function only(ids: number[]) {
           v-if="mail.accounts.length > 5"
           v-model="query"
           icon="i-lucide-search"
-          placeholder="Filtrer les comptes"
+          :placeholder="t('app.accountFilter.filterPlaceholder')"
           size="sm"
           class="mb-1"
         />
@@ -89,7 +91,7 @@ function only(ids: number[]) {
           class="rounded-md px-2 py-1.5 text-left font-medium hover:bg-elevated"
           @click="mail.setAccounts(null)"
         >
-          Tous les comptes
+          {{ t('app.accountFilter.allAccounts') }}
         </button>
 
         <div
@@ -141,7 +143,7 @@ function only(ids: number[]) {
               class="text-xs text-muted opacity-0 group-hover:opacity-100 hover:text-default focus:opacity-100"
               @click="only([account.id])"
             >
-              Seul
+              {{ t('app.accountFilter.only') }}
             </button>
           </div>
         </div>
