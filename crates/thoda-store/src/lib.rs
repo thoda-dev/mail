@@ -34,6 +34,7 @@ pub use search::{SearchHit, SearchQuery};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// Sans attribut `#[error]`, `thiserror` ne fournit que `Error` et les `From` : l'affichage, traduit, est écrit à la main ci-dessous.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     Sqlx(#[from] sqlx::Error),
@@ -50,7 +51,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::Sqlx(e) => f.write_str(&tr!("base de données : {e}", "database: {e}")),
             StoreError::Migrate(e) => f.write_str(&tr!("migration : {e}", "migration: {e}")),
-            StoreError::Json(e) => f.write_str(&format!("JSON : {e}")),
+            StoreError::Json(e) => f.write_str(&tr!("JSON : {e}", "JSON: {e}")),
             StoreError::NotFound(what) => {
                 let what = match (lang(), *what) {
                     (Lang::En, "compte") => "account",

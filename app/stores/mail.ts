@@ -128,10 +128,15 @@ export const useMailStore = defineStore('mail', () => {
     return queued(() => commands.setPrefs({ ...prefs.value })).then(() => {})
   }
 
+  /** Numéro de la dernière langue demandée : une réponse plus ancienne sur la langue du système ne l'écrase pas. */
+  let languageRequests = 0
+
   /** Langue de l'interface : imposée, sinon celle du système, que Rust connaît mieux que la webview. */
   async function applyLanguage(pref: LanguagePref | undefined) {
+    const request = ++languageRequests
     try {
-      setLang(pref === 'fr' || pref === 'en' ? pref : await commands.systemLanguage())
+      const lang = pref === 'fr' || pref === 'en' ? pref : await commands.systemLanguage()
+      if (request === languageRequests) setLang(lang)
     }
     catch {
       // La langue en cours reste.
