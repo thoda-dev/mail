@@ -341,7 +341,7 @@ fn attribution_in(lang: thoda_core::Lang, target: &ReplyTarget) -> String {
     }
 }
 
-fn english_date(date: &DateTime<Local>) -> String {
+pub(crate) fn english_date(date: &DateTime<Local>) -> String {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -357,7 +357,7 @@ fn english_date(date: &DateTime<Local>) -> String {
     )
 }
 
-fn french_date(date: &DateTime<Local>) -> String {
+pub(crate) fn french_date(date: &DateTime<Local>) -> String {
     const DAYS: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
     const MONTHS: [&str; 12] = [
         "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",

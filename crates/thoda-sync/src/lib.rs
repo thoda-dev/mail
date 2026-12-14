@@ -33,6 +33,10 @@ pub trait EventSink: Send + Sync + 'static {
     fn mail_changed(&self, account: AccountId, threads: Vec<ThreadId>);
     /// La synchro d'un compte démarre (`error` vide) ou a échoué.
     fn sync_status(&self, account: AccountId, syncing: bool, error: Option<String>);
+    /// Nouveaux mails à annoncer, relevés à la fin d'une passe complète, avant la suivante.
+    fn new_mail(&self, account: AccountId, mails: Vec<thoda_store::NewMail>) {
+        let _ = (account, mails);
+    }
 }
 
 /// Démarrage en préparation (mot de passe en cours de lecture…), annulé si le compte est arrêté entre-temps.
@@ -186,6 +190,28 @@ impl Drop for SyncEngine {
     }
 }
 
+/// Une passe de synchro, puis, si elle est allée au bout, ses nouveaux mails à annoncer : relevés avant la passe suivante, qui pourrait en être au milieu de ses insertions. Renvoie l'erreur de la passe.
+async fn sync_pass(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: &Account,
+    sink: &dyn EventSink,
+    now: i64,
+) -> Option<String> {
+    if let Err(e) = sync_account(store, provider, account, sink).await {
+        tracing::warn!(account = account.id, error = %e, "échec de la synchro");
+        return Some(e.to_string());
+    }
+    match store.unannounced_mail(account.id, now).await {
+        Ok(mails) if !mails.is_empty() => sink.new_mail(account.id, mails),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(account = account.id, error = %e, "nouveaux mails illisibles pour les notifications")
+        }
+    }
+    None
+}
+
 async fn run_worker(
     store: Store,
     sink: Arc<dyn EventSink>,
@@ -197,13 +223,10 @@ async fn run_worker(
     let mut hints = Some(provider.watch());
     loop {
         sink.sync_status(account.id, true, None);
-        let error = match sync_account(&store, provider.as_ref(), &account, sink.as_ref()).await {
-            Ok(()) => None,
-            Err(e) => {
-                tracing::warn!(account = account.id, error = %e, "échec de la synchro");
-                Some(e.to_string())
-            }
-        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let error = sync_pass(&store, provider.as_ref(), &account, sink.as_ref(), now).await;
         sink.sync_status(account.id, false, error);
 
         // Flux fermé (IDLE coupé…) : on se réabonne, au plus une fois par intervalle.
@@ -371,6 +394,20 @@ pub async fn move_messages(
     let batches = store.move_sources(messages, target).await?;
     let count = batches.iter().map(|b| b.remote_ids.len()).sum();
     move_batches(store, provider, account, sink, batches, target).await?;
+    Ok(count)
+}
+
+/// Remet dans la boîte de réception des messages de la corbeille. Renvoie le nombre d'emplacements déplacés.
+pub async fn restore_from_trash(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account: &Account,
+    sink: &dyn EventSink,
+    messages: &[MessageId],
+) -> Result<usize, SyncError> {
+    let batches = store.trash_sources(messages).await?;
+    let count = batches.iter().map(|b| b.remote_ids.len()).sum();
+    move_batches(store, provider, account, sink, batches, FolderRole::Inbox).await?;
     Ok(count)
 }
 
@@ -1086,6 +1123,46 @@ mod tests {
             .await
             .unwrap();
         store.account(id).await.unwrap()
+    }
+
+    #[derive(Default)]
+    struct Announcer(Mutex<Vec<String>>);
+
+    impl EventSink for Announcer {
+        fn mail_changed(&self, _: AccountId, _: Vec<ThreadId>) {}
+        fn sync_status(&self, _: AccountId, _: bool, _: Option<String>) {}
+        fn new_mail(&self, _: AccountId, mails: Vec<thoda_store::NewMail>) {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(mails.into_iter().map(|m| m.subject));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_pass_announces_its_new_mail_before_the_next_one() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let provider = FakeServer::new(&[("INBOX", Some(thoda_core::FolderRole::Inbox))]);
+        let sink = Announcer::default();
+        let now = 1_796_900_000;
+        let announced = || std::mem::take(&mut *sink.0.lock().unwrap());
+
+        assert_eq!(sync_pass(&store, &provider, &account, &sink, now).await, None);
+        assert!(announced().is_empty(), "la première passe fixe le départ");
+
+        provider.batches.store(2, SeqCst);
+        sync_pass(&store, &provider, &account, &sink, now).await;
+        assert_eq!(announced(), ["Message 2 de INBOX"]);
+
+        provider.batches.store(3, SeqCst);
+        provider.offline.store(true, SeqCst);
+        assert!(sync_pass(&store, &provider, &account, &sink, now).await.is_some());
+        assert!(announced().is_empty(), "passe interrompue : rien");
+        provider.offline.store(false, SeqCst);
+        sync_pass(&store, &provider, &account, &sink, now).await;
+        assert_eq!(announced(), ["Message 3 de INBOX"]);
     }
 
     #[tokio::test]

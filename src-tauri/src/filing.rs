@@ -1,4 +1,4 @@
-//! Ranger : archiver, remettre dans la boîte de réception, signaler comme spam, bloquer un expéditeur.
+//! Ranger : archiver, remettre dans la boîte de réception, signaler comme spam, supprimer, bloquer un expéditeur.
 
 use std::collections::BTreeMap;
 use thoda_core::tr;
@@ -19,6 +19,7 @@ pub enum Destination {
     Archive,
     Inbox,
     Junk,
+    Trash,
 }
 
 impl Destination {
@@ -27,6 +28,7 @@ impl Destination {
             Self::Archive => FolderRole::Archive,
             Self::Inbox => FolderRole::Inbox,
             Self::Junk => FolderRole::Junk,
+            Self::Trash => FolderRole::Trash,
         }
     }
 }
@@ -77,7 +79,42 @@ pub async fn move_messages(
                 "Rien à signaler : ces messages sont déjà dans le spam, ou ce sont tes envois.",
                 "Nothing to report: these messages are already in Spam, or they’re your own sent mail."
             ),
+            Destination::Trash => tr!(
+                "Rien à supprimer : ces messages sont déjà dans la corbeille.",
+                "Nothing to delete: these messages are already in the Trash."
+            ),
         });
+    }
+    Ok(())
+}
+
+/// Remet dans la boîte de réception des messages supprimés, depuis la corbeille.
+#[tauri::command]
+pub async fn restore_from_trash(state: State<'_, AppState>, messages: Vec<MessageId>) -> CmdResult<()> {
+    let mut by_account: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
+    for id in messages {
+        let target = state.store.reply_target(id).await.map_err(|e| e.to_string())?;
+        by_account.entry(target.account_id).or_default().push(id);
+    }
+    let mut moved = 0;
+    for (account_id, ids) in by_account {
+        let account = state.store.account(account_id).await.map_err(|e| e.to_string())?;
+        let provider = state.engine.provider(account_id).ok_or_else(|| {
+            tr!(
+                "Ce compte n'est pas connecté : réessaie dans un instant.",
+                "This account isn’t connected: try again in a moment."
+            )
+        })?;
+        moved +=
+            thoda_sync::restore_from_trash(&state.store, provider.as_ref(), &account, &*state.sink, &ids)
+                .await
+                .map_err(|e| tr!("Rangement impossible : {e}", "Couldn’t move the messages: {e}"))?;
+    }
+    if moved == 0 {
+        return Err(tr!(
+            "Rien à remettre : ces messages ne sont pas dans la corbeille.",
+            "Nothing to move back: these messages aren’t in the Trash."
+        ));
     }
     Ok(())
 }

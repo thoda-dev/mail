@@ -27,13 +27,14 @@ macro_rules! source {
         "(CASE ?2
     WHEN 'archive' THEN f.role = 'inbox'
     WHEN 'inbox' THEN f.role = 'archive' OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations ol JOIN folders olf ON olf.id = ol.folder_id WHERE ol.message_id = l.message_id AND olf.role IN ('inbox', 'archive', 'sent', 'drafts', 'junk', 'trash')))
+    WHEN 'trash' THEN f.role IS NULL OR f.role IN ('inbox', 'archive', 'sent', 'junk') OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations ol JOIN folders olf ON olf.id = ol.folder_id WHERE ol.message_id = l.message_id AND (olf.role IS NULL OR olf.role <> 'all')))
     ELSE f.role IS NULL OR f.role IN ('inbox', 'archive') OR (f.role = 'all' AND NOT EXISTS (SELECT 1 FROM message_locations ol JOIN folders olf ON olf.id = ol.folder_id WHERE ol.message_id = l.message_id AND (olf.role IS NULL OR olf.role <> 'all')))
 END)"
     };
 }
 
 impl Store {
-    /// Où sont rangés ces messages, dossier par dossier, parmi les dossiers qu'un déplacement vers `target` (archives, boîte de réception ou spam) leur fait quitter. Mes envois restent dans Envoyés, et mes messages ne vont jamais dans le spam.
+    /// Où sont rangés ces messages, dossier par dossier, parmi les dossiers qu'un déplacement vers `target` (archives, boîte de réception, spam ou corbeille) leur fait quitter. Mes envois restent dans Envoyés, sauf supprimés, et mes messages ne vont jamais dans le spam.
     pub async fn move_sources(&self, messages: &[MessageId], target: FolderRole) -> Result<Vec<MoveBatch>> {
         let sql = concat!(
             "SELECT l.message_id, l.remote_id, f.id AS folder_id, f.remote_name, f.display_name, f.role, f.uidvalidity
@@ -47,6 +48,20 @@ impl Store {
             .bind(target.as_str())
             .fetch_all(&self.pool)
             .await?;
+        Ok(batches(&rows))
+    }
+
+    /// Où sont ces messages dans la corbeille : à remettre dans la boîte de réception. Séparé de [`Store::move_sources`], qui ne sort jamais un message de la corbeille en remettant son fil.
+    pub async fn trash_sources(&self, messages: &[MessageId]) -> Result<Vec<MoveBatch>> {
+        let rows = sqlx::query(
+            "SELECT l.message_id, l.remote_id, f.id AS folder_id, f.remote_name, f.display_name, f.role, f.uidvalidity
+             FROM message_locations l JOIN folders f ON f.id = l.folder_id
+             WHERE l.message_id IN (SELECT value FROM json_each(?1)) AND f.role = 'trash'
+             ORDER BY f.id, l.remote_id",
+        )
+        .bind(serde_json::to_string(messages)?)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(batches(&rows))
     }
 

@@ -83,6 +83,12 @@ impl Store {
             .bind(kind.as_str())
             .fetch_all(&mut **tx)
             .await?;
+        for id in &deleted {
+            sqlx::query("DELETE FROM settings WHERE key = ?1")
+                .bind(crate::notify::mark_key(*id))
+                .execute(&mut **tx)
+                .await?;
+        }
         // Les groupes que cette suppression a vidés disparaissent aussi.
         for group in groups {
             sqlx::query(
@@ -106,7 +112,7 @@ impl Store {
             .ok_or(StoreError::NotFound("compte"))
     }
 
-    /// Supprime un compte, ses dossiers, ses messages et leur index de recherche. Ses groupes restent : ils appartiennent à l'utilisateur.
+    /// Supprime un compte, ses dossiers, ses messages, leur index de recherche et le point de départ de ses annonces. Ses groupes restent : ils appartiennent à l'utilisateur.
     pub async fn delete_account(&self, id: AccountId) -> Result<()> {
         let mut tx = self.write_tx().await?;
         sqlx::query(
@@ -117,6 +123,11 @@ impl Store {
         .await?;
         sqlx::query("DELETE FROM accounts WHERE id = ?1")
             .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        // SQLite peut redonner son identifiant à un autre compte.
+        sqlx::query("DELETE FROM settings WHERE key = ?1")
+            .bind(crate::notify::mark_key(id))
             .execute(&mut **tx)
             .await?;
         tx.commit().await?;

@@ -56,6 +56,8 @@ pub struct Prefs {
     pub drawer_pinned: bool,
     pub update_channel: UpdateChannel,
     pub language: LanguagePref,
+    /// Notification système à l'arrivée d'un mail non lu dans la boîte de réception.
+    pub notifications: bool,
 }
 
 impl Default for Prefs {
@@ -69,6 +71,7 @@ impl Default for Prefs {
             drawer_pinned: false,
             update_channel: UpdateChannel::Stable,
             language: LanguagePref::System,
+            notifications: true,
         }
     }
 }

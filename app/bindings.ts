@@ -63,10 +63,16 @@ export const commands = {
 	messageContent: (id: number, mode: ViewMode, remoteImages: boolean, options?: InvokeOptions) => __TAURI_INVOKE<MessageContent_Serialize>("message_content", { id, mode, remoteImages }, options),
 	/** Marque le fil lu dans le cache, puis sur le serveur en tâche de fond. Un marquage que le serveur ne reçoit pas reste en attente et repart à chaque passe. */
 	markThreadRead: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("mark_thread_read", { id }, options),
+	/** Marque un message (`message`), ou le fil `thread` entier, lu ou non lu. Un fil remis en non lu l'est par son dernier message reçu ; marqué lu, il l'est en entier. `revealed`, le message que la recherche a fait afficher (spam, corbeille), compte dans le fil. Le serveur suit en tâche de fond, comme pour [`mark_thread_read`]. */
+	setUnread: (thread: number, message: number | null, unread: boolean, revealed: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_unread", { thread, message, unread, revealed }, options),
 	/** Mode d'affichage par défaut des messages d'un compte. */
 	setViewMode: (account: number, mode: ViewMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_view_mode", { account, mode }, options),
 	/** Range des messages sur le serveur, puis dans le cache. Mes envois restent dans Envoyés. */
 	moveMessages: (messages: number[], to: Destination, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_messages", { messages, to }, options),
+	/** Remet dans la boîte de réception des messages supprimés, depuis la corbeille. */
+	restoreFromTrash: (messages: number[], options?: InvokeOptions) => __TAURI_INVOKE<null>("restore_from_trash", { messages }, options),
+	/** Prépare le transfert d'un message. Son texte et ses pièces jointes sont relus dans sa source sur le serveur, même si le lecteur n'a pas encore chargé son corps ; hors connexion, le texte entier du cache suffit, sans les pièces jointes, et sans texte le transfert est refusé. */
+	forwardDraft: (message: number, options?: InvokeOptions) => __TAURI_INVOKE<ForwardDraft>("forward_draft", { message }, options),
 	/** Bloque un expéditeur : ses messages partent dans le spam, dans tous les comptes, maintenant et à chaque synchro. */
 	blockSender: (address: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("block_sender", { address }, options),
 	/** Débloque un expéditeur. Ses messages restent dans le spam. */
@@ -271,7 +277,7 @@ export type Contact = {
 };
 
 /**  Où ranger des messages. */
-export type Destination = "archive" | "inbox" | "junk";
+export type Destination = "archive" | "inbox" | "junk" | "trash";
 
 /**  Résultat de la recherche. */
 export type Discovery = Discovery_Serialize | Discovery_Deserialize;
@@ -337,6 +343,15 @@ export type Draft_Serialize = {
 
 /**  L'appli va se fermer : la rédaction range ses brouillons sur le serveur, puis le confirme ([`crate::quit::drafts_flushed`]). */
 export type FlushDrafts = null;
+
+/**  Message transféré, prêt pour la rédaction : les destinataires restent à choisir. */
+export type ForwardDraft = {
+	accountId: number,
+	subject: string,
+	/**  Corps en Markdown : une ligne vide pour écrire, puis l'en-tête et le texte de l'original, cité. */
+	body: string,
+	attachments: PickedFile[],
+};
 
 export type ForwardHeader = {
 	name: string,
@@ -515,6 +530,8 @@ export type MessageSummary_Deserialize = {
 	/**  Hors de la boîte de réception, rangé dans les archives. */
 	archived: boolean,
 	inInbox: boolean,
+	/**  Dans la corbeille : affiché seulement trouvé par la recherche (`dans:corbeille`). */
+	inTrash: boolean,
 };
 
 export type MessageSummary_Serialize = {
@@ -537,6 +554,8 @@ export type MessageSummary_Serialize = {
 	/**  Hors de la boîte de réception, rangé dans les archives. */
 	archived: boolean,
 	inInbox: boolean,
+	/**  Dans la corbeille : affiché seulement trouvé par la recherche (`dans:corbeille`). */
+	inTrash: boolean,
 };
 
 export type NewImapAccount = NewImapAccount_Serialize | NewImapAccount_Deserialize;
@@ -590,6 +609,8 @@ export type Prefs_Deserialize = {
 	drawerPinned?: boolean,
 	updateChannel?: UpdateChannel,
 	language?: LanguagePref,
+	/**  Notification système à l'arrivée d'un mail non lu dans la boîte de réception. */
+	notifications?: boolean,
 };
 
 export type Prefs_Serialize = {
@@ -603,6 +624,8 @@ export type Prefs_Serialize = {
 	drawerPinned: boolean,
 	updateChannel: UpdateChannel,
 	language: LanguagePref,
+	/**  Notification système à l'arrivée d'un mail non lu dans la boîte de réception. */
+	notifications: boolean,
 };
 
 /**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */

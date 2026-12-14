@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useMailStore } from '../app/stores/mail'
 import { useReaderStore } from '../app/stores/reader'
 import { useComposerStore } from '../app/stores/composer'
+import { useShown } from '../app/composables/useShown'
 
 type Thread = { id: number, accountId: number, subject: string, messages: { id: number, messageId: string, unread: boolean }[] }
 
@@ -14,6 +15,7 @@ const backend = vi.hoisted(() => ({
   keptThreads: [] as (number | null)[],
   viewModes: [] as [number, string][],
   reveals: [] as [number, number | null][],
+  revealedMarks: [] as (number | null)[],
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }))
 
@@ -54,6 +56,14 @@ vi.mock('~/bindings', () => {
         backend.threads.get(id)!.messages.forEach(m => (m.unread = false))
         return null
       },
+      setUnread: async (id: number, message: number | null, unread: boolean, revealed: number | null) => {
+        backend.revealedMarks.push(revealed)
+        const messages = backend.threads.get(id)!.messages
+        const target = message === null ? (unread ? messages.slice(-1) : messages) : messages.filter(m => m.id === message)
+        target.forEach(m => (m.unread = unread))
+        backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [id] } })
+        return null
+      },
       setViewMode: async (account: number, mode: string) => {
         backend.viewModes.push([account, mode])
         return null
@@ -82,6 +92,7 @@ describe('useReaderStore', () => {
     backend.keptThreads = []
     backend.viewModes = []
     backend.reveals = []
+    backend.revealedMarks = []
     backend.listeners.clear()
     // Comptes déjà chargés, comme dans l'appli au moment d'ouvrir un fil.
     useMailStore().accounts = [{ id: 1, viewMode: 'clean' }] as never
@@ -327,5 +338,121 @@ describe('useReaderStore', () => {
     await tick()
     await tick()
     expect(reader.thread?.messages.map(m => m.id)).toEqual([20, 29])
+  })
+  it('un fil ou un message remis en non lu le reste, même relu par la synchro, jusqu’à la prochaine ouverture', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1)
+    expect(backend.marked).toEqual([1])
+
+    await reader.setUnread(null, true)
+    await tick()
+    expect(reader.thread?.messages.map(m => m.unread)).toEqual([false, true])
+    expect(backend.marked).toEqual([1])
+
+    await reader.setUnread(10, true)
+    await tick()
+    expect(reader.thread?.messages.map(m => m.unread)).toEqual([true, true])
+    expect(backend.marked).toEqual([1])
+
+    await reader.open(1)
+    expect(backend.marked).toEqual([1, 1])
+  })
+
+  it('pendant la rédaction d’un nouveau message, le fil resté ouvert derrière n’est plus visible', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1)
+    expect(reader.shownThread?.id).toBe(1)
+    const composer = useComposerStore()
+    composer.openNew()
+    expect(reader.thread?.id).toBe(1)
+    expect(reader.shownThread).toBeNull()
+    composer.closeNew()
+    expect(reader.shownThread?.id).toBe(1)
+  })
+
+  it('pendant la rédaction d’un nouveau message, la liste ne situe plus le fil masqué (j / k partent du début)', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1)
+    const shown = useShown()
+    expect(shown.value.thread?.threadId).toBe(1)
+    useComposerStore().openNew()
+    expect(shown.value.thread).toBeNull()
+  })
+
+  it('une ouverture qui échoue laisse au fil affiché son non-lu et son message révélé', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1, 11)
+    await reader.setUnread(null, true)
+    await tick()
+
+    await reader.open(99)
+    expect(reader.error).not.toBeNull()
+    expect(reader.thread?.id).toBe(1)
+    backend.reveals = []
+    backend.listeners.get('mailChanged')?.({ payload: { accountId: 1, threadIds: [1] } })
+    await tick()
+    expect(backend.marked).toEqual([1])
+    expect(backend.reveals).toEqual([[1, 11]])
+  })
+
+  it('relire un seul message laisse non lus les autres messages remis en non lu', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1)
+    await reader.setUnread(10, true)
+    await reader.setUnread(11, true)
+    await tick()
+    expect(reader.thread?.messages.map(m => m.unread)).toEqual([true, true])
+
+    await reader.setUnread(10, false)
+    await tick()
+    expect(reader.thread?.messages.map(m => m.unread)).toEqual([false, true])
+    expect(backend.marked).toEqual([1])
+  })
+
+  it('le marquage du fil compte le message révélé par la recherche', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1, 11)
+    await reader.setUnread(null, false)
+    await reader.setUnread(null, true)
+    expect(backend.revealedMarks).toEqual([11, 11])
+
+    await reader.open(2)
+    await reader.setUnread(null, true)
+    expect(backend.revealedMarks).toEqual([11, 11, null])
+  })
+
+  it('depuis la liste, un fil fermé se marque sans s’ouvrir, et le fil ouvert passe par la lecture', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.markThread(2, null, true)
+    expect(backend.threads.get(2)!.messages.map(m => m.unread)).toEqual([true])
+    expect(reader.thread).toBeNull()
+    expect(backend.reveals).toEqual([])
+
+    await reader.open(1, 11)
+    await reader.markThread(1, null, true)
+    await tick()
+    expect(backend.revealedMarks).toEqual([null, 11])
+    expect(backend.marked).toEqual([1])
   })
 })

@@ -64,6 +64,7 @@ vi.mock('~/bindings', () => ({
       if (!found) throw new Error('Ce brouillon n’est plus sur le serveur.')
       return found
     },
+    forwardDraft: async (message: number) => ({ accountId: 1, subject: `Tr : message ${message}`, body: '\n\n---------- Message transféré ----------\n> Bonjour', attachments: [{ path: '/cache/devis.pdf', name: 'devis.pdf', size: 1200 }] }),
     pickAttachments: async () => [{ path: '/Users/moi/devis.pdf', name: 'devis.pdf', size: 1200 }],
     sendMessage: async (draft: unknown) => {
       await backend.gate
@@ -1081,6 +1082,18 @@ describe('useComposerStore', () => {
     await composer.discardReply(merged)
     expect(backend.discarded).toEqual(expect.arrayContaining([[2, 'd1@exemple.fr'], [2, 'd2@exemple.fr']]))
     expect(backend.discarded).toHaveLength(2)
+  })
+
+  it('transférer ouvre un nouveau message avec l’original et ses pièces jointes, après avoir rangé celui en cours', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    composer.fresh!.body = 'En cours'
+    composer.closeNew()
+    await composer.forward(7)
+    expect(backend.saved.map(s => s.body)).toEqual(['En cours'])
+    expect(composer.composingNew).toBe(true)
+    expect(composer.fresh).toMatchObject({ accountId: 1, to: [], subject: 'Tr : message 7', draftId: null, attachments: [{ name: 'devis.pdf' }] })
+    expect(composer.fresh!.body).toContain('> Bonjour')
   })
 
   it('un nouveau message envoyé ferme la rédaction', async () => {
