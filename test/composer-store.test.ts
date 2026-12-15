@@ -466,6 +466,17 @@ describe('useComposerStore', () => {
     expect(backend.opened).toEqual([41])
   })
 
+  it('un brouillon repris dans une réponse déjà affichée compte comme un nouveau contenu : la rédaction repart sans l’historique du précédent', async () => {
+    backend.serverDrafts[41] = { draftId: 'r@exemple.fr', accountId: 2, from: null, to: ['julien@exemple.fr'], cc: [], bcc: [], subject: 'Re: Fil', body: 'Je regarde', replyTo: 7, replyToHeader: 'm7@exemple.fr', attachments: [] }
+    const composer = useComposerStore()
+    const key = composer.reply(thread(2, 6, 7))!
+    const draft = composer.replies[key]!
+    expect(draft.loads).toBe(0)
+    await composer.loadReplyDraft(key, { message: 41, draftId: 'r@exemple.fr' })
+    expect(composer.replies[key]).toBe(draft)
+    expect(draft.loads).toBe(1)
+  })
+
   it('un brouillon illisible un moment se redemande ensuite, et l’échec remonte', async () => {
     const composer = useComposerStore()
     const key = composer.reply(thread(2, 8))!
@@ -1057,6 +1068,24 @@ describe('useComposerStore', () => {
     expect(draft.body).toBe('Voici\nMerci')
     expect(draft.attachments).toEqual([])
     expect(draft.pasting).toBe(0)
+  })
+
+  it('l’éditeur qui affiche le brouillon règle la place réservée avant le texte, réussite comme échec', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = '![…](cid:pasting-1)\n![…](cid:pasting-2)'
+    const settled: unknown[] = []
+    // L'éditeur fait lui-même le remplacement : le texte qu'il renvoie est déjà à jour.
+    const settle = (target: typeof draft, place: string, name: string | null) => {
+      settled.push([target === draft, place, name, target.attachments.length])
+      target.body = target.body.replace(`![…](cid:${place})`, name ? `![capture](cid:${name})` : '')
+    }
+    await composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture', settle)
+    backend.pasteGate = Promise.reject(new Error('Image illisible'))
+    await expect(composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-2', 'capture', settle)).rejects.toThrow(/illisible/)
+    expect(settled).toEqual([[true, 'pasting-1', 'image-000000000001.png', 1], [true, 'pasting-2', null, 1]])
+    expect(draft.body).toBe('![capture](cid:image-000000000001.png)\n')
   })
 
   it('un brouillon repris reconnaît ses images collées à leur place dans le texte', async () => {

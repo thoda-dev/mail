@@ -500,6 +500,40 @@ fn pasted_image(data: &str, mime: &str) -> CmdResult<OutgoingAttachment> {
     })
 }
 
+/// Aperçu d'une image du texte d'un brouillon, en URL `data:`, pour l'éditeur visuel.
+#[tauri::command]
+pub async fn image_preview(state: State<'_, AppState>, path: String) -> CmdResult<String> {
+    preview_of(&state.picked_files, Path::new(&path))
+}
+
+/// Seulement un fichier choisi, collé ou repris, et seulement une image qui ne porte pas de script (pas de SVG).
+fn preview_of(picked: &PickedFiles, path: &Path) -> CmdResult<String> {
+    use base64::Engine;
+
+    if !picked.allowed(path) {
+        return Err(tr!("Fichier inconnu.", "Unknown file."));
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let mime = match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => return Err(tr!("Pas une image affichable.", "Not a displayable image.")),
+    };
+    if std::fs::metadata(path).map_err(err)?.len() > MAX_ATTACHMENTS {
+        return Err(tr!("Image trop lourde.", "Image too large."));
+    }
+    let data = std::fs::read(path).map_err(err)?;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    ))
+}
+
 /// Au lancement : les fichiers des brouillons repris lors d'une session précédente.
 pub fn drop_draft_files(app: &AppHandle) {
     if let Ok(dir) = drafts_root(app) {
@@ -943,6 +977,27 @@ mod tests {
             "un SVG peut porter du script"
         );
         assert!(pasted_image("pas du base64 !", "image/png").is_err());
+    }
+
+    /// L'éditeur visuel affiche les images du texte : seulement celles d'un fichier choisi, collé ou repris.
+    #[test]
+    fn only_a_known_image_gets_a_preview() {
+        let dir = std::env::temp_dir().join(format!("thoda-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picked = PickedFiles::default();
+        let png = dir.join("image-1a2b.png");
+        let svg = dir.join("dessin.svg");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&svg, b"<svg/>").unwrap();
+        assert!(preview_of(&picked, &png).is_err(), "un fichier jamais choisi");
+        picked.allow(png.clone());
+        picked.allow(svg.clone());
+        assert_eq!(
+            preview_of(&picked, &png).unwrap(),
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert!(preview_of(&picked, &svg).is_err(), "un SVG peut porter du script");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Les pièces jointes d'un brouillon repris redeviennent des fichiers joints, comme si on venait de les choisir.

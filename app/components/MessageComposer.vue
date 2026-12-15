@@ -4,6 +4,8 @@ import { MAX_ATTACHMENTS, emptyDraft } from '~/stores/composer'
 import { insertImage, keptAttachments, pastedIn, pendingImage } from '~/utils/pastedImages'
 import type { ComposeDraft } from '~/stores/composer'
 import { intlLocale } from '~/i18n'
+import { commands } from '~/bindings'
+import { objectKey } from '~/utils/objectKey'
 
 /** Zone de rédaction : sous le fil pour répondre, ou seule pour un nouveau message (champs De / À / Objet). */
 const props = defineProps<{
@@ -24,6 +26,12 @@ const toast = useToast()
 const draft = computed(() => (props.mode === 'new' ? composer.fresh : props.draftKey === undefined ? undefined : composer.replies[props.draftKey]) ?? emptyDraft(null))
 
 const textarea = ref<{ textareaRef?: HTMLTextAreaElement }>()
+const editor = ref<{ focus: () => void, focused: () => boolean, settle: (place: string, name: string | null, alt: string) => void }>()
+/** Éditeur visuel, ou Markdown tel quel : le choix est gardé d'une rédaction à l'autre. */
+const visual = computed({
+  get: () => mail.prefs.composerMode === 'visual',
+  set: (on: boolean) => void mail.savePrefs({ composerMode: on ? 'visual' : 'markdown' }),
+})
 const editingRecipients = ref(props.mode === 'new')
 const showCopies = ref(false)
 const copies = computed(() => showCopies.value || draft.value.cc.length > 0 || draft.value.bcc.length > 0)
@@ -73,8 +81,11 @@ function onFocus() {
 async function send() {
   if (!canSend.value) return
   error.value = null
+  // Envoi au clavier : l'éditeur visuel, en lecture seule le temps de l'envoi puis recréé pour le brouillon suivant, reprend le focus.
+  const typing = visual.value && editor.value?.focused()
   try {
     const warning = await composer.send(draft.value)
+    if (typing) void nextTick(() => editor.value?.focus())
     toast.add(warning
       ? { title: t('composer.sent'), description: warning, icon: 'i-lucide-triangle-alert', color: 'warning' }
       : { title: t('composer.sent'), icon: 'i-lucide-send' })
@@ -105,61 +116,104 @@ function detach(path: string) {
   previews.delete(path)
 }
 
-/** Aperçu des images collées pendant cette rédaction, par chemin. */
+/** Aperçu des images du texte, par chemin : celui d'un collage tout de suite, sinon lu depuis le fichier. */
 const previews = reactive(new Map<string, string>())
+const loadingPreviews = new Map<string, Promise<string | null>>()
 onBeforeUnmount(() => previews.forEach(url => URL.revokeObjectURL(url)))
 
-/** Une image collée (capture d'écran…) se place au curseur, seule sur sa ligne, et part avec le message. Sa place est réservée tout de suite : la saisie qui continue pendant le collage ne la déplace pas. Un collage qui porte aussi du texte (tableur, traitement de texte) colle son texte. */
-async function onPaste(event: ClipboardEvent) {
-  const data = event.clipboardData
-  const images = [...(data?.files ?? [])].filter(f => f.type.startsWith('image/'))
-  if (!images.length || data?.types.includes('text/plain') || composer.sending) return
-  event.preventDefault()
+function previewOf(path: string): Promise<string | null> {
+  const known = previews.get(path)
+  if (known) return Promise.resolve(known)
+  let loading = loadingPreviews.get(path)
+  if (!loading) {
+    loading = commands.imagePreview(path).then((url) => {
+      if (!previews.has(path)) previews.set(path, url)
+      return previews.get(path)!
+    }, () => {
+      loadingPreviews.delete(path)
+      return null
+    })
+    loadingPreviews.set(path, loading)
+  }
+  return loading
+}
+
+/** Aperçu de l'image collée `name` (`cid:name`) dans l'éditeur visuel. */
+function previewImage(name: string): Promise<string | null> {
+  const file = draft.value.attachments.find(a => a.name === name)
+  return file ? previewOf(file.path) : Promise.resolve(null)
+}
+
+// Les images du texte ont leur vignette dans la liste des pièces jointes.
+watch(attached, (files) => {
+  for (const f of files) if (f.inline) void previewOf(f.path)
+}, { immediate: true })
+
+/** Une image collée (capture d'écran…) se place au curseur et part avec le message. Sa place est réservée tout de suite par `reserve` : la saisie qui continue pendant le collage ne la déplace pas. `moved` : la place a changé de longueur, pour garder le curseur. */
+function pasteImages(images: File[], reserve: (places: string[]) => void, moved?: (swapped: { at: number, delta: number }) => void): boolean {
+  if (composer.sending) return false
   if (demo.value) {
     error.value = t('composer.attachDemo')
-    return
+    return true
   }
   onFocus()
   const target = draft.value
-  const field = textarea.value?.textareaRef
-  let start = field?.selectionStart ?? target.body.length
-  let end = field?.selectionEnd ?? target.body.length
   const places = images.map(() => pendingImage())
-  for (const place of places) {
-    const inserted = insertImage(target.body, start, end, '…', place)
-    target.body = inserted.body
-    start = end = inserted.cursor
-  }
-  if (field) {
-    await nextTick()
-    field.setSelectionRange(start, start)
-  }
-  await Promise.all(images.map(async (image, i) => {
+  reserve(places)
+  void Promise.all(images.map(async (image, i) => {
     try {
-      const { file, swapped } = await composer.pasteImage(target, image, places[i]!, t('composer.pastedImage'))
-      previews.set(file.path, URL.createObjectURL(image))
-      // Le texte change de longueur à la place réservée : le curseur reste où il était.
-      if (swapped && field && draft.value === target && document.activeElement === field) {
-        const shift = (at: number) => (at > swapped.at ? at + swapped.delta : at)
-        const [from, to] = [shift(field.selectionStart), shift(field.selectionEnd)]
-        await nextTick()
-        field.setSelectionRange(from, to)
+      const alt = t('composer.pastedImage')
+      // L'éditeur visuel place l'image lui-même, hors de son historique : une annulation ne ramène pas la place réservée.
+      const settle = (into: ComposeDraft, place: string, name: string | null) => {
+        if (into === draft.value) editor.value?.settle(place, name, alt)
       }
+      const { file, swapped } = await composer.pasteImage(target, image, places[i]!, alt, settle)
+      previews.set(file.path, URL.createObjectURL(image))
+      if (swapped && draft.value === target) moved?.(swapped)
     }
     catch (e) {
       error.value = t('composer.pasteFailed', { error: String(e) })
     }
   }))
+  return true
+}
+
+/** Collage dans le champ Markdown. Un collage qui porte aussi du texte (tableur, traitement de texte) colle son texte. */
+function onPaste(event: ClipboardEvent) {
+  const data = event.clipboardData
+  const images = [...(data?.files ?? [])].filter(f => f.type.startsWith('image/'))
+  if (!images.length || data?.types.includes('text/plain')) return
+  const field = textarea.value?.textareaRef
+  const handled = pasteImages(images, (places) => {
+    const target = draft.value
+    let start = field?.selectionStart ?? target.body.length
+    let end = field?.selectionEnd ?? target.body.length
+    for (const place of places) {
+      const inserted = insertImage(target.body, start, end, '…', place)
+      target.body = inserted.body
+      start = end = inserted.cursor
+    }
+    if (field) void nextTick(() => field.setSelectionRange(start, start))
+  }, (swapped) => {
+    // Le texte change de longueur à la place réservée : le curseur reste où il était.
+    if (!field || document.activeElement !== field) return
+    const shift = (at: number) => (at > swapped.at ? at + swapped.delta : at)
+    const [from, to] = [shift(field.selectionStart), shift(field.selectionEnd)]
+    void nextTick(() => field.setSelectionRange(from, to))
+  })
+  if (handled) event.preventDefault()
 }
 
 function focus() {
-  textarea.value?.textareaRef?.focus()
+  if (visual.value) editor.value?.focus()
+  else textarea.value?.textareaRef?.focus()
 }
 
 // Réponse partie au clavier : le champ garde le focus, la suivante se prépare sans attendre qu'il le reprenne.
 watch(() => draft.value.ready, (ready) => {
   const field = textarea.value?.textareaRef
-  if (!ready && field && document.activeElement === field) onFocus()
+  const focused = visual.value ? editor.value?.focused() : field && document.activeElement === field
+  if (!ready && focused) onFocus()
 })
 
 watch(() => composer.replyRequests, () => {
@@ -322,7 +376,22 @@ async function discard() {
       />
     </UFormField>
 
+    <!-- Recréé quand un autre brouillon prend la place (réponse envoyée, autre fil, brouillon repris) : l'historique de l'ancien ramènerait son texte et ses images. -->
+    <ComposerEditor
+      v-if="visual"
+      :key="`${objectKey(draft)}:${draft.loads}`"
+      ref="editor"
+      v-model="draft.body"
+      :readonly="composer.sending"
+      :compact="mode === 'reply'"
+      :preview="previewImage"
+      :paste-images="pasteImages"
+      @focus="onFocus"
+      @update:model-value="onFocus"
+      @submit="send"
+    />
     <UTextarea
+      v-else
       ref="textarea"
       v-model="draft.body"
       :readonly="composer.sending"
@@ -404,7 +473,13 @@ async function discard() {
     </p>
 
     <div class="flex flex-wrap items-center gap-2.5 text-xs text-muted">
-      <span>{{ t('composer.markdownHint') }}</span>
+      <USwitch
+        :model-value="!visual"
+        :label="t('composer.editor.markdown')"
+        :title="t('composer.editor.markdownTitle')"
+        size="xs"
+        @update:model-value="(on: boolean) => visual = !on"
+      />
       <span>·</span>
       <span>{{ account ? t('composer.signatureOf', { account: account.label }) : t('composer.chooseAccount') }}</span>
       <template v-if="saveState">

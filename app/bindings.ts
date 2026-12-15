@@ -106,6 +106,8 @@ export const commands = {
 	pickAttachments: (options?: InvokeOptions) => __TAURI_INVOKE<PickedFile[]>("pick_attachments", undefined, options),
 	/** Image collée dans le texte d'un message (`data` en base64) : écrite dans un dossier neuf et autorisée à l'envoi comme un fichier choisi. Son nom, unique, la relie au texte (`cid:nom`). */
 	pasteImage: (data: string, mime: string, options?: InvokeOptions) => __TAURI_INVOKE<PickedFile>("paste_image", { data, mime }, options),
+	/** Aperçu d'une image du texte d'un brouillon, en URL `data:`, pour l'éditeur visuel. */
+	imagePreview: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("image_preview", { path }, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
@@ -270,6 +272,9 @@ export type Attachment_Serialize = {
 	/**  Image affichée dans le corps HTML (`cid:`) : pas une pièce jointe pour l'utilisateur. */
 	inline: boolean,
 };
+
+/**  Rédaction : éditeur visuel, ou Markdown brut. Le texte reste du Markdown dans les deux cas. */
+export type ComposerMode = "visual" | "markdown";
 
 export type Contact = {
 	id: number,
@@ -613,6 +618,7 @@ export type Prefs_Deserialize = {
 	language?: LanguagePref,
 	/**  Notification système à l'arrivée d'un mail non lu dans la boîte de réception. */
 	notifications?: boolean,
+	composerMode?: ComposerMode,
 };
 
 export type Prefs_Serialize = {
@@ -628,6 +634,7 @@ export type Prefs_Serialize = {
 	language: LanguagePref,
 	/**  Notification système à l'arrivée d'un mail non lu dans la boîte de réception. */
 	notifications: boolean,
+	composerMode: ComposerMode,
 };
 
 /**  Partie citée : repliée si le fil contient déjà ce qu'elle reprend, visible sinon (transfert, message absent du cache). */

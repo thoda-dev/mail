@@ -88,6 +88,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
             attachments::save_attachment,
             attachments::pick_attachments,
             attachments::paste_image,
+            attachments::image_preview,
             updater::check_for_updates,
             updater::restart_to_update,
         ])

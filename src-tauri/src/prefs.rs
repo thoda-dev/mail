@@ -37,6 +37,15 @@ impl LanguagePref {
     }
 }
 
+/// Rédaction : éditeur visuel, ou Markdown brut. Le texte reste du Markdown dans les deux cas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposerMode {
+    #[default]
+    Visual,
+    Markdown,
+}
+
 /// Première langue des préférences du système prise en charge.
 pub fn system_lang() -> Lang {
     let locales: Vec<String> = sys_locale::get_locales().collect();
@@ -58,6 +67,7 @@ pub struct Prefs {
     pub language: LanguagePref,
     /// Notification système à l'arrivée d'un mail non lu dans la boîte de réception.
     pub notifications: bool,
+    pub composer_mode: ComposerMode,
 }
 
 impl Default for Prefs {
@@ -72,6 +82,7 @@ impl Default for Prefs {
             update_channel: UpdateChannel::Stable,
             language: LanguagePref::System,
             notifications: true,
+            composer_mode: ComposerMode::Visual,
         }
     }
 }
@@ -128,5 +139,17 @@ mod tests {
         assert_eq!(kept.mode, ListMode::Lines);
         assert_eq!(kept.accounts, Some(vec![2]));
         assert_eq!(Prefs::from_stored(json!("illisible")).filter, ListFilter::All);
+    }
+
+    #[test]
+    fn the_composer_opens_visual_until_markdown_is_chosen() {
+        assert_eq!(
+            Prefs::from_stored(json!({ "mode": "lines" })).composer_mode,
+            ComposerMode::Visual
+        );
+        assert_eq!(
+            Prefs::from_stored(json!({ "composerMode": "markdown" })).composer_mode,
+            ComposerMode::Markdown
+        );
     }
 }

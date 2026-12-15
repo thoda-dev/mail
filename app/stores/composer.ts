@@ -29,6 +29,8 @@ export type ComposeDraft = {
   attachments: DraftFile[]
   /** Images en cours de collage : l'envoi attend qu'elles soient prêtes. */
   pasting: number
+  /** Contenus repris du serveur à la place du précédent : l'éditeur repart à chaque fois, sans l'historique d'annulation de l'ancien texte. */
+  loads: number
   /** Brouillon rangé sur le serveur (son `Message-ID`) : remplacé à chaque enregistrement, retiré à l'envoi. */
   draftId: string | null
   /** Compte où ce brouillon est rangé : changer de compte d'envoi l'y laisse jusqu'au prochain enregistrement. */
@@ -58,7 +60,7 @@ export const MAX_ATTACHMENTS = 25 * 1024 * 1024
 export type DraftFile = PickedFile & { pasted?: boolean }
 
 export function emptyDraft(accountId: number | null): ComposeDraft {
-  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], pasting: 0, thread: [], draftId: null, draftAccount: null, savedAt: null, saveError: null }
+  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], pasting: 0, loads: 0, thread: [], draftId: null, draftAccount: null, savedAt: null, saveError: null }
 }
 
 /** Brouillon relu sur le serveur, en rédaction. */
@@ -498,6 +500,7 @@ export const useComposerStore = defineStore('composer', () => {
     if (current !== draft || (options.replace ? !untouched(current) && !keptOnServer(current) : !untouched(current))) return
     const target = current.thread.find(m => m.messageId === resumed.replyToHeader)
     Object.assign(current, {
+      loads: current.loads + 1,
       draftId: resumed.draftId,
       draftAccount: resumed.accountId,
       from: resumed.from,
@@ -623,8 +626,9 @@ export const useComposerStore = defineStore('composer', () => {
   }
 
   /** Image collée dans le texte : jointe au brouillon sous un nom unique, qui remplace dans le texte la place réservée au collage (`placeholder`). L'envoi attend la fin du collage ; un échec retire la place réservée. */
-  async function pasteImage(draft: ComposeDraft, image: Blob, placeholder: string, alt: string) {
-    const work = paste(draft, image, placeholder, alt)
+  /** Colle une image à la place réservée `placeholder`. `settle` : l'éditeur qui affiche le brouillon y place lui-même l'image (`name`), ou la retire (`null`), avant que le texte ne soit repris ici. */
+  async function pasteImage(draft: ComposeDraft, image: Blob, placeholder: string, alt: string, settle?: Settle) {
+    const work = paste(draft, image, placeholder, alt, settle)
     pendingPastes(draft).add(work)
     try {
       return await work
@@ -634,19 +638,23 @@ export const useComposerStore = defineStore('composer', () => {
     }
   }
 
+  type Settle = (target: ComposeDraft, placeholder: string, name: string | null) => void
+
   /** Le collage s'applique au brouillon tel qu'il est à sa fin : celui qui a absorbé le sien, s'il a été réuni à un autre entre-temps. */
-  async function paste(draft: ComposeDraft, image: Blob, placeholder: string, alt: string) {
+  async function paste(draft: ComposeDraft, image: Blob, placeholder: string, alt: string, settle?: Settle) {
     draft.pasting++
     try {
       const file = await commands.pasteImage(toBase64(new Uint8Array(await image.arrayBuffer())), image.type)
       const target = followed(draft)
       target.attachments.push({ ...file, pasted: true })
+      settle?.(target, placeholder, file.name)
       const swapped = swapImage(target.body, placeholder, alt, file.name)
       if (swapped) target.body = swapped.body
       return { file, swapped }
     }
     catch (e) {
       const target = followed(draft)
+      settle?.(target, placeholder, null)
       target.body = removeImage(target.body, placeholder)
       throw e
     }

@@ -57,7 +57,7 @@ pub fn compose(markdown: &str, signature_html: Option<&str>, quote: Option<&Quot
     Body { text, html }
 }
 
-/// Markdown en HTML. Un retour à la ligne compte, comme dans tout client mail ; le HTML écrit à la main reste du texte. Une citation (`>`), un message transféré par exemple, reste telle qu'écrite : son Markdown n'est pas interprété. Le message est lu d'un bloc, pour qu'un lien par référence retrouve sa définition de part et d'autre d'une citation.
+/// Markdown en HTML. Un retour à la ligne compte, comme dans tout client mail ; le HTML écrit à la main reste du texte, sauf `<br>`. Une citation (`>`), un message transféré par exemple, reste telle qu'écrite : son Markdown n'est pas interprété. Le message est lu d'un bloc, pour qu'un lien par référence retrouve sa définition de part et d'autre d'une citation.
 pub fn markdown_to_html(markdown: &str) -> String {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     // Pile des liens et images ouverts : la fin d'un lien retiré est retirée avec lui.
@@ -80,6 +80,7 @@ pub fn markdown_to_html(markdown: &str) -> String {
             }
             _ if quoting > 0 => continue,
             Event::SoftBreak => Event::HardBreak,
+            Event::InlineHtml(raw) if line_break(&raw) => Event::HardBreak,
             Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
             Event::Start(Tag::Link { ref dest_url, .. }) | Event::Start(Tag::Image { ref dest_url, .. }) => {
                 // `cid:` : une image collée, jointe au message. Un lien vers elle ne mènerait nulle part.
@@ -105,6 +106,12 @@ pub fn markdown_to_html(markdown: &str) -> String {
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
     out
+}
+
+/// `<br>`, `<br/>`, `<br />` : un retour à la ligne, seule façon d'en écrire un dans une cellule de tableau.
+fn line_break(html: &str) -> bool {
+    let tag = html.trim().to_ascii_lowercase();
+    matches!(tag.as_str(), "<br>" | "<br/>" | "<br />")
 }
 
 /// Citation en texte, d'après sa source sans ses `>` : comme la citation d'une réponse.
@@ -263,6 +270,14 @@ mod tests {
             "{html}"
         );
         assert!(html.contains(">Citation [d]</blockquote>"), "{html}");
+    }
+
+    /// L'éditeur visuel écrit un retour à la ligne dans une cellule de tableau en `<br>` : le seul HTML interprété.
+    #[test]
+    fn a_line_break_in_a_table_cell_stays_a_line_break() {
+        let html = markdown_to_html("| a |\n| --- |\n| x<br>y<BR/>z |\n\nPuis <b>gras</b>");
+        assert!(html.contains("<td>x<br />\ny<br />\nz</td>"), "{html}");
+        assert!(html.contains("&lt;b&gt;gras&lt;/b&gt;"), "{html}");
     }
 
     #[test]
