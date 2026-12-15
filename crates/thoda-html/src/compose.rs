@@ -28,7 +28,7 @@ const QUOTE_STYLE: &str = "margin:0 0 0 .8ex;padding-left:1ex;border-left:1px so
 /// Assemble un message : le Markdown tel quel en texte (il se lit sans rendu), converti en HTML, puis la signature et la citation.
 pub fn compose(markdown: &str, signature_html: Option<&str>, quote: Option<&Quoted>) -> Body {
     let markdown = markdown.trim_end();
-    let mut text = markdown.to_owned();
+    let mut text = name_pasted_images(markdown);
     let mut html = format!("<div dir=\"auto\">{}</div>", markdown_to_html(markdown));
 
     let signature = signature_html
@@ -82,7 +82,10 @@ pub fn markdown_to_html(markdown: &str) -> String {
             Event::SoftBreak => Event::HardBreak,
             Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
             Event::Start(Tag::Link { ref dest_url, .. }) | Event::Start(Tag::Image { ref dest_url, .. }) => {
-                let safe = safe_destination(dest_url);
+                // `cid:` : une image collée, jointe au message. Un lien vers elle ne mènerait nulle part.
+                let pasted =
+                    matches!(event, Event::Start(Tag::Image { .. })) && pasted_image(dest_url).is_some();
+                let safe = pasted || safe_destination(dest_url);
                 kept.push(safe);
                 if !safe {
                     continue;
@@ -120,6 +123,54 @@ fn literal_quote(source: &str) -> String {
         "<blockquote type=\"cite\" style=\"{QUOTE_STYLE}\">{}</blockquote>\n",
         escape(&text).replace('\n', "<br>")
     )
+}
+
+/// Nom de la pièce jointe d'une image collée (`cid:nom`).
+pub fn pasted_image(url: &str) -> Option<&str> {
+    url.strip_prefix("cid:").filter(|name| !name.trim().is_empty())
+}
+
+/// Le texte d'un message, ses images collées remplacées par leur nom : `[capture]`. Le reste du Markdown reste tel quel.
+fn name_pasted_images(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    // Image collée en cours de remplacement, et profondeur des images imbriquées dans son texte : seule sa propre fin la termine.
+    let mut image: Option<(std::ops::Range<usize>, String, usize)> = None;
+    for (event, range) in Parser::new_ext(markdown, Options::empty()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { ref dest_url, .. }) => match image.as_mut() {
+                Some((_, _, depth)) => *depth += 1,
+                None if pasted_image(dest_url).is_some() => image = Some((range, String::new(), 0)),
+                None => {}
+            },
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, alt, _)) = image.as_mut() {
+                    alt.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((_, _, depth)) = image.as_mut()
+                    && *depth > 0
+                {
+                    *depth -= 1;
+                } else if let Some((range, alt, _)) = image.take() {
+                    out.push_str(&markdown[at..range.start]);
+                    out.push_str(&format!(
+                        "[{}]",
+                        if alt.trim().is_empty() {
+                            "image"
+                        } else {
+                            alt.trim()
+                        }
+                    ));
+                    at = range.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&markdown[at..]);
+    out
 }
 
 /// Adresse sans danger dans un lien : web, courriel, téléphone ou ancre. Les autres schémas (`javascript:`, `data:`…) exécuteraient du code ou cacheraient un contenu ; le texte du lien reste.
@@ -212,6 +263,29 @@ mod tests {
             "{html}"
         );
         assert!(html.contains(">Citation [d]</blockquote>"), "{html}");
+    }
+
+    #[test]
+    fn a_pasted_image_shows_in_place_and_is_named_in_the_text() {
+        let body = compose("Avant\n\n![capture](cid:image-1a2b.png)\n\nAprès", None, None);
+        assert!(
+            body.html
+                .contains("<img src=\"cid:image-1a2b.png\" alt=\"capture\""),
+            "{}",
+            body.html
+        );
+        assert_eq!(body.text, "Avant\n\n[capture]\n\nAprès\n");
+        let nested = compose(
+            "![extérieur ![a](cid:a) ![b](cid:b)](cid:extérieur) fin",
+            None,
+            None,
+        );
+        assert_eq!(
+            nested.text, "[extérieur a b] fin\n",
+            "images imbriquées : la plus extérieure seule est nommée"
+        );
+        let link = markdown_to_html("[lien](cid:image-1a2b.png)");
+        assert!(!link.contains("href"), "un lien cid: ne mène nulle part : {link}");
     }
 
     #[test]

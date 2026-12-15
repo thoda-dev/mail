@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import { MAX_ATTACHMENTS, emptyDraft } from '~/stores/composer'
+import { insertImage, keptAttachments, pastedIn, pendingImage } from '~/utils/pastedImages'
 import type { ComposeDraft } from '~/stores/composer'
 import { intlLocale } from '~/i18n'
 
@@ -44,13 +45,15 @@ const replySenderItems = computed(() => senderOptions(account.value ? [account.v
 const fromLabel = computed(() => draft.value.from ? t('composer.summary.from', { address: draft.value.from }) : null)
 const invalid = computed(() => [...draft.value.to, ...draft.value.cc, ...draft.value.bcc].filter(a => !looksLikeAddress(a)))
 const hasRecipient = computed(() => draft.value.to.length + draft.value.cc.length + draft.value.bcc.length > 0)
-const attachedSize = computed(() => draft.value.attachments.reduce((sum, a) => sum + a.size, 0))
+/** Pièces jointes qui partiront, celles collées dans le texte (`inline`) à leur place. Une image collée puis retirée du texte n'en fait plus partie. */
+const attached = computed(() => keptAttachments(draft.value.body, draft.value.attachments).map(a => ({ ...a, inline: pastedIn(draft.value.body, a.name) })))
+const attachedSize = computed(() => attached.value.reduce((sum, a) => sum + a.size, 0))
 const tooHeavy = computed(() => attachedSize.value > MAX_ATTACHMENTS)
 /** Un envoi de démonstration n'a pas de source à relire : ses pièces jointes ne pourraient plus s'ouvrir. */
 const demo = computed(() => account.value?.kind === 'demo')
-const demoAttachments = computed(() => demo.value && draft.value.attachments.length > 0)
-const hasContent = computed(() => draft.value.body.trim() !== '' || draft.value.attachments.length > 0)
-const canSend = computed(() => draft.value.ready && draft.value.accountId !== null && hasRecipient.value && invalid.value.length === 0 && hasContent.value && !tooHeavy.value && !demoAttachments.value && !composer.sending)
+const demoAttachments = computed(() => demo.value && attached.value.length > 0)
+const hasContent = computed(() => draft.value.body.trim() !== '' || attached.value.length > 0)
+const canSend = computed(() => draft.value.ready && draft.value.accountId !== null && hasRecipient.value && invalid.value.length === 0 && hasContent.value && !tooHeavy.value && !demoAttachments.value && !composer.sending && draft.value.pasting === 0)
 const summary = computed(() => {
   const names = (list: string[]) => list.map(a => a.replace(/^"?([^"<]+?)"?\s*<.*>$/, '$1')).join(', ')
   const parts = [...(fromLabel.value ? [fromLabel.value] : []), t('composer.summary.to', { names: names(draft.value.to) || '—' })]
@@ -93,7 +96,60 @@ async function attach() {
 }
 
 function detach(path: string) {
-  draft.value.attachments = draft.value.attachments.filter(a => a.path !== path)
+  if (!composer.detach(draft.value, path)) {
+    error.value = t('composer.stillInText')
+    return
+  }
+  const preview = previews.get(path)
+  if (preview) URL.revokeObjectURL(preview)
+  previews.delete(path)
+}
+
+/** Aperçu des images collées pendant cette rédaction, par chemin. */
+const previews = reactive(new Map<string, string>())
+onBeforeUnmount(() => previews.forEach(url => URL.revokeObjectURL(url)))
+
+/** Une image collée (capture d'écran…) se place au curseur, seule sur sa ligne, et part avec le message. Sa place est réservée tout de suite : la saisie qui continue pendant le collage ne la déplace pas. Un collage qui porte aussi du texte (tableur, traitement de texte) colle son texte. */
+async function onPaste(event: ClipboardEvent) {
+  const data = event.clipboardData
+  const images = [...(data?.files ?? [])].filter(f => f.type.startsWith('image/'))
+  if (!images.length || data?.types.includes('text/plain') || composer.sending) return
+  event.preventDefault()
+  if (demo.value) {
+    error.value = t('composer.attachDemo')
+    return
+  }
+  onFocus()
+  const target = draft.value
+  const field = textarea.value?.textareaRef
+  let start = field?.selectionStart ?? target.body.length
+  let end = field?.selectionEnd ?? target.body.length
+  const places = images.map(() => pendingImage())
+  for (const place of places) {
+    const inserted = insertImage(target.body, start, end, '…', place)
+    target.body = inserted.body
+    start = end = inserted.cursor
+  }
+  if (field) {
+    await nextTick()
+    field.setSelectionRange(start, start)
+  }
+  await Promise.all(images.map(async (image, i) => {
+    try {
+      const { file, swapped } = await composer.pasteImage(target, image, places[i]!, t('composer.pastedImage'))
+      previews.set(file.path, URL.createObjectURL(image))
+      // Le texte change de longueur à la place réservée : le curseur reste où il était.
+      if (swapped && field && draft.value === target && document.activeElement === field) {
+        const shift = (at: number) => (at > swapped.at ? at + swapped.delta : at)
+        const [from, to] = [shift(field.selectionStart), shift(field.selectionEnd)]
+        await nextTick()
+        field.setSelectionRange(from, to)
+      }
+    }
+    catch (e) {
+      error.value = t('composer.pasteFailed', { error: String(e) })
+    }
+  }))
 }
 
 function focus() {
@@ -279,28 +335,36 @@ async function discard() {
       :ui="{ base: 'font-mono text-[13px] leading-normal' }"
       @focus="onFocus"
       @input="onFocus"
+      @paste="onPaste"
       @keydown.meta.enter.prevent="send"
       @keydown.ctrl.enter.prevent="send"
     />
 
     <ul
-      v-if="draft.attachments.length"
+      v-if="attached.length"
       class="flex flex-wrap gap-2"
       :aria-label="t('composer.attachmentsLabel')"
     >
       <li
-        v-for="a in draft.attachments"
+        v-for="a in attached"
         :key="a.path"
         class="flex max-w-full items-center gap-2 rounded-md border border-default bg-elevated py-1 pr-1 pl-2.5 text-xs"
       >
+        <img
+          v-if="a.inline && previews.get(a.path)"
+          :src="previews.get(a.path)"
+          alt=""
+          class="size-6 shrink-0 rounded-sm object-cover"
+        >
         <UIcon
-          :name="attachmentIcon('', a.name)"
+          v-else
+          :name="a.inline ? 'i-lucide-image' : attachmentIcon('', a.name)"
           class="size-4 shrink-0 text-muted"
         />
         <span
           class="truncate font-medium"
-          :title="a.path"
-        >{{ a.name }}</span>
+          :title="a.inline ? a.name : a.path"
+        >{{ a.inline ? t('composer.inlineImage') : a.name }}</span>
         <span class="shrink-0 text-muted">{{ formatSize(a.size) }}</span>
         <UButton
           icon="i-lucide-x"

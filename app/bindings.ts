@@ -104,6 +104,8 @@ export const commands = {
 	saveAttachment: (message: number, index: number, options?: InvokeOptions) => __TAURI_INVOKE<string>("save_attachment", { message, index }, options),
 	/** Ouvre le sélecteur de fichiers. Rien si l'utilisateur annule. */
 	pickAttachments: (options?: InvokeOptions) => __TAURI_INVOKE<PickedFile[]>("pick_attachments", undefined, options),
+	/** Image collée dans le texte d'un message (`data` en base64) : écrite dans un dossier neuf et autorisée à l'envoi comme un fichier choisi. Son nom, unique, la relie au texte (`cid:nom`). */
+	pasteImage: (data: string, mime: string, options?: InvokeOptions) => __TAURI_INVOKE<PickedFile>("paste_image", { data, mime }, options),
 	/** « Rechercher des mises à jour » (palette de commandes). Renvoie la version trouvée. */
 	checkForUpdates: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("check_for_updates", undefined, options),
 	/** Installe la mise à jour téléchargée et relance l'appli. */
