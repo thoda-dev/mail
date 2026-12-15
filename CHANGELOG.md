@@ -2,6 +2,18 @@
 
 Notable changes per release. Versions follow [semver](https://semver.org); a version with a suffix (`0.2.0-beta.1`) is a beta and only reaches the beta update channel. See [scripts/release.mjs](scripts/release.mjs) for how a release is cut.
 
+## v0.3.3
+
+[compare changes](https://github.com/thoda-dev/mail/compare/v0.3.2...v0.3.3)
+
+### 🚀 Enhancements
+
+- **compose:** Add a visual editor with pasted images and alignment ([#36](https://github.com/thoda-dev/mail/pull/36))
+
+### ❤️ Contributors
+
+- Thomas ([@thoda-dev](https://github.com/thoda-dev))
+
 ## v0.3.2
 
 [compare changes](https://github.com/thoda-dev/mail/compare/v0.3.1...v0.3.2)
