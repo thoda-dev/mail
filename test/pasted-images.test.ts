@@ -46,6 +46,22 @@ describe('images collées dans le texte', () => {
     expect(pastedIn('![x](cid:image-0123456789ab&#46;png)', 'image-0123456789ab.png')).toBe(true)
     expect(pastedIn('![x](cid:image-0123456789ab&period;png)', 'image-0123456789ab.png')).toBe(true)
     expect(pastedIn('![x](cid:image-0123456789ab&#x2E;png)', 'image-0123456789ab.png')).toBe(true)
+    expect(pastedIn('![x](cid:image-0123456789ab&#47;png)', 'image-0123456789ab.png'), 'une autre lettre').toBe(false)
+    expect(pastedIn('![x](cid&#58;image-1.png)', 'image-1.png'), 'préfixe').toBe(true)
+    expect(pastedIn('![x](cid&colon;image-1.png)', 'image-1.png'), 'préfixe nommé').toBe(true)
+    expect(pastedIn('![x](&#99;id:image-1.png)', 'image-1.png'), 'préfixe, une lettre').toBe(true)
+  })
+
+  it('se retirent aussi écrites avec une entité', () => {
+    for (const written of ['&#46;', '&#x2E;', '&#X2e;', '&#0046;', '&period;']) {
+      expect(removeImage(`Avant\n![x](cid:image-1${written}png)\nAprès`, 'image-1.png'), written).toBe('Avant\nAprès')
+    }
+    expect(removeImage('![x][c] fin\n\n[c]: cid:image&#45;1.png', 'image-1.png'), 'par référence').toBe(' fin\n\n')
+    expect(removeImage('Avant\n![x](cid&colon;image-1.png)\nAprès', 'image-1.png'), 'préfixe').toBe('Avant\nAprès')
+    expect(removeImage('![x][c] fin\n\n[c]: cid&#58;image-1.png', 'image-1.png'), 'préfixe, par référence').toBe(' fin\n\n')
+    expect(removeImage('Avant\n<img src="cid&#x3A;image-1.png" alt="x" width="80">\nAprès', 'image-1.png'), 'préfixe, à sa largeur').toBe('Avant\nAprès')
+    expect(removeImage('Avant\n<img src="cid:image-1&#46;png" alt="x" width="80">\nAprès', 'image-1.png'), 'à sa largeur').toBe('Avant\nAprès')
+    expect(removeImage('Voir `![x](cid:image-1&#46;png)`', 'image-1.png'), 'en code : laissée').toBe('Voir `![x](cid:image-1&#46;png)`')
   })
 
   it('le code et les citations restent tels quels : seule l’image affichée part', () => {

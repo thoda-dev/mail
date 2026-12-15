@@ -2,8 +2,17 @@
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-/** Le nom tel que le Markdown peut l'écrire : chaque ponctuation éventuellement échappée (`image-1\.png`). */
-const namePattern = (name: string) => [...name].map(c => (/[!-/:-@[-`{-~]/.test(c) ? `\\\\?${escapeRegExp(c)}` : escapeRegExp(c))).join('')
+/** Entités nommées qu'un nom de fichier peut contenir. */
+const NAMED_ENTITIES: Record<string, string[]> = { '&': ['amp'], '.': ['period'], '_': ['lowbar'], ':': ['colon'], '/': ['sol'], '#': ['num'], '@': ['commat'] }
+
+const hexPattern = (code: number) => [...code.toString(16)].map(d => (/[a-f]/.test(d) ? `[${d}${d.toUpperCase()}]` : d)).join('')
+
+/** Le texte (`cid:nom`) tel que le message peut l'écrire : chaque caractère tel quel, en entité (`&#46;`, `&#x2E;`, `&period;`) ou, en Markdown (`markdown`), échappé s'il est une ponctuation (`image-1\.png`). */
+const writtenPattern = (name: string, markdown = true) => [...name].map((c) => {
+  const code = c.codePointAt(0)!
+  const entities = [`&#0*${code};`, `&#[xX]0*${hexPattern(code)};`, ...(NAMED_ENTITIES[c] ?? []).map(n => `&${n};`)]
+  return `(?:${markdown && /[!-/:-@[-`{-~]/.test(c) ? '\\\\?' : ''}${escapeRegExp(c)}|${entities.join('|')})`
+}).join('')
 
 /** Valeur d'un attribut HTML entre guillemets, sur une ligne. */
 export const encodeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\s+/g, ' ')
@@ -16,18 +25,10 @@ export function insertImage(body: string, start: number, end: number, alt: strin
   return { body: before + tag + after, cursor: before.length + tag.length }
 }
 
-const ENTITIES: Record<string, string> = { amp: '&', period: '.', hyphen: '-', dash: '-', lowbar: '_', colon: ':', sol: '/', num: '#', commat: '@' }
-/** Entités que le Markdown décode dans une destination : `&#46;`, `&#x2E;`, `&period;`… */
-const decodeEntities = (text: string) => text.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));/g, (entity, dec?: string, hex?: string, named?: string) => {
-  const code = dec ? Number(dec) : hex ? Number.parseInt(hex, 16) : null
-  if (code !== null) return code > 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : entity
-  return ENTITIES[named!] ?? entity
-})
-
 /** Le texte cite l'image `name` (`cid:name`), sous quelque forme Markdown que ce soit : titre, chevrons, référence, échappements, entités. Au pire une mention qui n'affiche rien la fait partir en pièce jointe ; jamais une image affichée ne part sans son fichier. */
 export function pastedIn(body: string, name: string): boolean {
-  const cited = new RegExp(`cid:${namePattern(name)}(?![\\w.-])`)
-  return cited.test(body) || (body.includes('&') && cited.test(decodeEntities(body)))
+  const cited = new RegExp(`${writtenPattern(`cid:${name}`)}(?![\\w.-])`)
+  return cited.test(body)
 }
 
 const width = (indent: string) => indent.replace(/\t/g, '    ').length
@@ -144,7 +145,7 @@ function masked(body: string): { text: string, restore: (text: string) => string
 /** Retire l'image `name` du texte, avec sa ligne si elle y était seule : écrite en ligne (destination entre chevrons et titre compris), à sa largeur (`<img src="cid:name" … width>`, avec le `\` qui la suit) ou par référence (`![texte][c]`, `![c][]`, `![c]`, avec sa définition `[c]: cid:name`). Un lien, une simple mention, du code ou une citation restent : le fichier, toujours cité, reste joint. */
 export function removeImage(source: string, name: string): string {
   const { text: body, restore } = masked(source)
-  const destination = `<?cid:${namePattern(name)}>?(?:\\s+(?:"(?:[^"\\\\\\n]|\\\\.)*"|'(?:[^'\\\\\\n]|\\\\.)*'|\\((?:[^)\\\\\\n]|\\\\.)*\\)))?`
+  const destination = `<?${writtenPattern(`cid:${name}`)}>?(?:\\s+(?:"(?:[^"\\\\\\n]|\\\\.)*"|'(?:[^'\\\\\\n]|\\\\.)*'|\\((?:[^)\\\\\\n]|\\\\.)*\\)))?`
   // Texte de l'image, ses `]` échappés compris.
   const shown = `!\\[(?:[^\\]\\\\\\n]|\\\\.)*\\]`
   const definition = `^ {0,3}\\[([^\\]\\n]+)\\]:[ \\t]*${destination}[ \\t]*(?:\\n|$)`
@@ -152,7 +153,7 @@ export function removeImage(source: string, name: string): string {
   const forms = [
     `${shown}\\(${destination}\\)`,
     // Avec le `\\` écrit pour elle en tête de paragraphe : un retour à la ligne qui n'a plus de raison d'être.
-    `<img\\s+src="cid:${escapeRegExp(name)}"[^>\\n]*>(?:\\\\(?=\\n))?`,
+    `<img\\s+src="${writtenPattern(`cid:${name}`, false)}"[^>\\n]*>(?:\\\\(?=\\n))?`,
     ...labels.flatMap(label => [`${shown}\\[${label}\\]`, `!\\[${label}\\]\\[\\]`, `!\\[${label}\\](?![[(:])`]),
   ]
   let text = body
