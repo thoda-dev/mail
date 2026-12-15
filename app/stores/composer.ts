@@ -3,7 +3,8 @@ import { defineStore } from 'pinia'
 import { commands } from '~/bindings'
 import type { PickedFile, ResumedDraft_Serialize, ThreadDraft } from '~/bindings'
 import { formatAddress } from '~/utils/address'
-import { fitImage, keptAttachments, markPasted, pastedIn, removeImage, swapImage, toBase64 } from '~/utils/pastedImages'
+import { formatSize } from '~/utils/attachment'
+import { MAX_INLINE_IMAGE, fitImage, keptAttachments, markPasted, pastedIn, removeImage, swapImage, toBase64 } from '~/utils/pastedImages'
 import { t } from '~/i18n'
 import { useMailStore } from './mail'
 
@@ -654,6 +655,8 @@ export const useComposerStore = defineStore('composer', () => {
     try {
       // Trop lourde pour être affichée par le lecteur d'un destinataire, elle est allégée ; l'envoi l'attend, comme le reste du collage.
       const fitted = await fitImage(image)
+      // Trop lourde malgré tout (GIF animé) : le lecteur d'un destinataire ne l'afficherait pas.
+      if (fitted.size > MAX_INLINE_IMAGE) throw new Error(t('composer.store.imageTooBig', { size: formatSize(fitted.size), max: formatSize(MAX_INLINE_IMAGE) }))
       const file = await commands.pasteImage(toBase64(new Uint8Array(await fitted.arrayBuffer())), fitted.type)
       const target = followed(draft)
       target.attachments.push({ ...file, pasted: true })

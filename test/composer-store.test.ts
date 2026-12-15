@@ -1131,6 +1131,18 @@ describe('useComposerStore', () => {
     expect(shown).toEqual([['image-000000000001.jpeg', backend.fitted]])
   })
 
+  it('une image trop lourde pour être affichée (GIF animé) n’est pas collée, et le dit', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = 'Voici\n![…](cid:pasting-1)\nMerci'
+    backend.fitted = new Blob([new Uint8Array(3 * 1024 * 1024)], { type: 'image/gif' })
+    await expect(composer.pasteImage(draft, backend.fitted, 'pasting-1', 'capture')).rejects.toThrow(/3 Mo/)
+    expect(draft.body).toBe('Voici\nMerci')
+    expect(draft.attachments).toEqual([])
+    expect(backend.pastes).toBe(0)
+  })
+
   it('un collage qui échoue retire sa place réservée', async () => {
     const composer = useComposerStore()
     composer.openNew()

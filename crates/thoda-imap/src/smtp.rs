@@ -96,17 +96,16 @@ fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderEr
         ContentType::parse(&a.mime)
             .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("type MIME valide"))
     };
-    // Une image collée dans le texte (`cid:` + son nom dans le HTML, échappé comme tout attribut) l'accompagne, à sa place ; le reste est joint.
-    let shown = |name: &str| {
-        let escaped = name
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        message.html.contains(&format!("src=\"cid:{escaped}\""))
-            || message.html.contains(&format!("src=\"cid:{name}\""))
-    };
-    let (pasted, attached): (Vec<_>, Vec<_>) = message.attachments.iter().partition(|a| shown(&a.filename));
+    // Une image collée dans le texte (`cid:` + son nom dans le HTML) l'accompagne, à sa place ; le reste est joint. Les références sont lues comme à la réception : entités et encodage `%` décodés.
+    let mut shown = std::collections::HashSet::new();
+    crate::parse::replace_cid_references(&message.html, &mut |cid| {
+        shown.insert(cid.to_owned());
+        None
+    });
+    let (pasted, attached): (Vec<_>, Vec<_>) = message
+        .attachments
+        .iter()
+        .partition(|a| shown.contains(&a.filename));
     let body = if pasted.is_empty() {
         body
     } else {
@@ -342,6 +341,21 @@ pub(crate) mod tests {
         let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
         let image = parsed.attachments().next().unwrap();
         assert_eq!(image.content_id(), Some("a&b.png"));
+    }
+
+    #[test]
+    fn a_pasted_image_with_a_percent_encoded_name_still_goes_inline() {
+        let mut message = outgoing();
+        message.html = "<p><img src=\"cid:image%201.png\" alt=\"capture\"></p>".into();
+        message.attachments = vec![thoda_core::OutgoingAttachment {
+            filename: "image 1.png".into(),
+            mime: "image/png".into(),
+            data: b"\x89PNG".to_vec(),
+        }];
+        let raw = draft(&message).unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let image = parsed.attachments().next().unwrap();
+        assert_eq!(image.content_id(), Some("image 1.png"));
     }
 
     #[test]

@@ -215,6 +215,72 @@ describe('alignement et taille des images', () => {
     expect(reread.state.doc.textContent).not.toContain('<img')
   })
 
+  it('des blocs alignés imbriqués gardent chacun leur alignement, même autour d’un bloc de code', () => {
+    const md = '<div align="center">\n\nA\n\n<div align="right">\n\nB\n\n</div>\n\n```\n</div>\n```\n\nC\n\n</div>'
+    const e = editor(md)
+    const blocks: [string, string | null][] = []
+    e.state.doc.forEach(node => blocks.push([node.type.name === 'paragraph' ? node.textContent : node.type.name, node.attrs.textAlign ?? null]))
+    expect(blocks).toEqual([['A', 'center'], ['B', 'right'], ['codeBlock', null], ['C', 'center']])
+  })
+
+  it('un bloc HTML (<pre>) dans un bloc aligné peut contenir ``` sans en cacher la fin', () => {
+    const e = editor('<div align="center">\n\n<pre>\n```\n</pre>\n\nA\n\n</div>\n\nB')
+    const blocks: [string, string | null][] = []
+    e.state.doc.forEach(node => blocks.push([node.textContent, node.attrs.textAlign ?? null]))
+    expect(blocks).toEqual([['<pre>\n```\n</pre>', null], ['A', 'center'], ['B', null]])
+  })
+
+  it('des blocs alignés à la suite se lisent sans que le temps n’explose', () => {
+    const md = Array.from({ length: 40 }, (_, i) => `<div align="center">\n\nParagraphe ${i}\n\n</div>`).join('\n\n')
+    const started = performance.now()
+    const e = editor(md)
+    expect(performance.now() - started).toBeLessThan(1000)
+    expect(e.state.doc.childCount).toBe(40)
+    expect(e.getMarkdown().trimEnd()).toBe(md)
+  }, 3000)
+
+  it('des blocs alignés imbriqués profondément se lisent aussi sans que le temps n’explose', () => {
+    const depth = 30
+    const md = `${'<div align="center">\n\n'.repeat(depth)}Texte${'\n\n</div>'.repeat(depth)}`
+    const started = performance.now()
+    const e = editor(md)
+    expect(performance.now() - started).toBeLessThan(1000)
+    expect(e.state.doc.child(0).attrs.textAlign).toBe('center')
+  }, 3000)
+
+  it('un bloc aligné dans une tâche d’une liste mixte est reconnu : son texte s’affiche, sans ses balises', () => {
+    for (const [markdown, text] of [
+      ['- [x] A\n\n  <div align="center">\n\n  B\n\n  </div>\n- C', 'ABC'],
+      ['- C\n- [x] A\n\n  <div align="center">\n\n  B\n\n  </div>', 'CAB'],
+      ['- [ ] A\n  - [x] B\n\n    <div align="right">\n\n    D\n\n    </div>', 'ABD'],
+    ] as const) {
+      const e = editor(markdown)
+      const types: string[] = []
+      e.state.doc.descendants(node => void types.push(node.type.name))
+      expect(types, markdown).not.toContain('htmlBlock')
+      expect(e.state.doc.textContent, markdown).toBe(text)
+      expect(e.getMarkdown(), markdown).not.toContain('div')
+    }
+  })
+
+  it('un bloc aligné dans une liste est reconnu : son texte s’affiche, sans ses balises', () => {
+    const e = editor('- <div align="center">\n\n  A\n\n  </div>\n- B')
+    const types: string[] = []
+    e.state.doc.descendants(node => void types.push(node.type.name))
+    expect(types).not.toContain('htmlBlock')
+    expect(e.state.doc.textContent).toBe('AB')
+  })
+
+  it('un alignement à gauche explicite reste écrit : un texte de droite à gauche s’alignerait sinon à droite', () => {
+    const md = '<div align="left">\n\nA\n\n</div>'
+    const e = editor(md)
+    expect(e.state.doc.child(0).attrs.textAlign).toBe('left')
+    expect(e.getMarkdown().trimEnd()).toBe(md)
+    const plain = editor('B')
+    plain.chain().setTextSelection(1).setTextAlign('left').run()
+    expect(plain.getMarkdown()).toBe('<div align="left">\n\nB\n\n</div>')
+  })
+
   it('le même HTML tapé comme du texte reste du texte, et un autre alignement aussi', () => {
     const e = editor('')
     e.commands.insertContent({ type: 'text', text: 'voir <img src="cid:x.png" alt="" width="3"> et </div>' })
@@ -254,6 +320,34 @@ describe('listes de tâches', () => {
     expect(e.view.dom.querySelectorAll('input[type=checkbox]')).toHaveLength(2)
     e.chain().setTextSelection(e.state.doc.content.size - 2).insertContent({ type: 'text', text: ' vite' }).run()
     expect(e.getMarkdown().trimEnd()).toBe('- [x] terminé\n- [ ] à faire vite')
+  })
+})
+
+describe('ponctuation et HTML écrit à la main', () => {
+  it('un « ! » juste avant un lien reste un point d’exclamation, pas une image', () => {
+    const e = editor('')
+    e.commands.setContent({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Regarde !' }, { type: 'text', text: 'ici', marks: [{ type: 'link', attrs: { href: 'https://exemple.fr' } }] }, { type: 'text', text: ' Super !' }] }] })
+    const md = e.getMarkdown()
+    expect(md).toBe('Regarde \\![ici](https://exemple.fr) Super !')
+    const reread = editor(md)
+    expect(reread.view.dom.querySelector('img')).toBeNull()
+    expect(reread.view.dom.querySelector('a')?.textContent).toBe('ici')
+  })
+
+  it('un bloc HTML coupé par une ligne vide : la suite redevient du texte, échappé', () => {
+    const e = editor('<div>\nx\n</div>')
+    e.commands.setTextSelection(e.state.doc.child(0).nodeSize - 1)
+    e.commands.insertContent({ type: 'text', text: '\n\n**important**' })
+    const reread = editor(e.getMarkdown())
+    expect(reread.view.dom.querySelector('strong')).toBeNull()
+    expect(reread.state.doc.textContent).toContain('**important**')
+  })
+
+  it('un bloc HTML qui garde ses lignes vides (<pre>) reste tel quel', () => {
+    const md = '<pre>\na\n\nb\n</pre>'
+    const e = editor(md)
+    expect(e.state.doc.childCount).toBe(1)
+    expect(e.getMarkdown().trimEnd()).toBe(md)
   })
 })
 

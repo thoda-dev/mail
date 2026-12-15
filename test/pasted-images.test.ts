@@ -29,11 +29,90 @@ describe('images collées dans le texte', () => {
     expect(removeImage('![capture][c] et [lien][c]\n\n[c]: cid:image-1.png', 'image-1.png'), 'définition encore utilisée par un lien : gardée').toBe(' et [lien][c]\n\n[c]: cid:image-1.png')
   })
 
+  it('un identifiant de référence avec des accents graves n’est pas du code : l’image et sa définition partent ensemble', () => {
+    expect(removeImage('Avant\n![capture][`photo`]\nAprès ![`photo`]\n\n[`photo`]: cid:image-1.png', 'image-1.png')).toBe('Avant\nAprès \n\n')
+    expect(removeImage('![x][`photo`] et [lien][`photo`]\n\n[`photo`]: cid:image-1.png', 'image-1.png'), 'encore utilisée par un lien').toBe(' et [lien][`photo`]\n\n[`photo`]: cid:image-1.png')
+    expect(removeImage('Voir [`<img src="cid:image-1.png" alt="x" width="80">`]', 'image-1.png'), 'du code entre crochets reste du code').toBe('Voir [`<img src="cid:image-1.png" alt="x" width="80">`]')
+  })
+
   it('se reconnaissent et se retirent aussi écrites avec des échappements Markdown', () => {
     expect(pastedIn('![image](cid:image-123\\.png)', 'image-123.png'), 'nom échappé').toBe(true)
     expect(removeImage('Avant\n![image](cid:image-123\\.png)\nAprès', 'image-123.png')).toBe('Avant\nAprès')
     expect(removeImage('Avant\n![a\\]b](cid:image-1.png)\nAprès', 'image-1.png'), 'texte échappé').toBe('Avant\nAprès')
     expect(removeImage('Avant\n![x](cid:image-1.png "titre \\"cité\\"")\nAprès', 'image-1.png'), 'titre échappé').toBe('Avant\nAprès')
+  })
+
+  it('se reconnaissent aussi écrites avec une entité', () => {
+    expect(pastedIn('![x](cid:image-0123456789ab&#46;png)', 'image-0123456789ab.png')).toBe(true)
+    expect(pastedIn('![x](cid:image-0123456789ab&period;png)', 'image-0123456789ab.png')).toBe(true)
+    expect(pastedIn('![x](cid:image-0123456789ab&#x2E;png)', 'image-0123456789ab.png')).toBe(true)
+  })
+
+  it('le code et les citations restent tels quels : seule l’image affichée part', () => {
+    const body = 'Voir `![x](cid:image-1.png)` ici\n\n```\n![x](cid:image-1.png)\n```\n\n> ![x](cid:image-1.png)\n\n![x](cid:image-1.png)\nFin'
+    const removed = removeImage(body, 'image-1.png')
+    expect(removed).toBe('Voir `![x](cid:image-1.png)` ici\n\n```\n![x](cid:image-1.png)\n```\n\n> ![x](cid:image-1.png)\n\nFin')
+    expect(pastedIn(removed, 'image-1.png'), 'encore cité : le fichier reste joint').toBe(true)
+  })
+
+  it('des accents graves sur plusieurs paragraphes, autour d’une citation, ne sont pas du code : le texte revient intact', () => {
+    expect(removeImage('`avant\n\n> cité\n\naprès`\n\n![x](cid:a.png)', 'a.png')).toBe('`avant\n\n> cité\n\naprès`\n\n')
+    expect(removeImage('`avant\n> cité\nfin`\n\n![x](cid:a.png)', 'a.png'), 'repère dans un repère').toBe('`avant\n> cité\nfin`\n\n')
+  })
+
+  it('un bloc de code ne se ferme que sur des accents graves seuls, au moins autant qu’à l’ouverture', () => {
+    const body = '```\na\n```~\n![x](cid:a.png)\n``\n````\n\n![x](cid:a.png)\nFin'
+    expect(removeImage(body, 'a.png')).toBe('```\na\n```~\n![x](cid:a.png)\n``\n````\n\nFin')
+  })
+
+  it('un bloc de code vide, refermé à la ligne suivante, laisse retirer l’image qui suit', () => {
+    expect(removeImage('```\n```\n![x](cid:a.png)\nFin', 'a.png')).toBe('```\n```\nFin')
+  })
+
+  it('un bloc de code dans une liste se referme dans la liste : l’image qui suit la liste se retire', () => {
+    const body = '- étape\n  ```\n  ![x](cid:a.png)\n  ```\n\n![x](cid:a.png)\nFin'
+    expect(removeImage(body, 'a.png')).toBe('- étape\n  ```\n  ![x](cid:a.png)\n  ```\n\nFin')
+    expect(removeImage('1. ```\n   code\n   ```\n\n![x](cid:a.png)\nFin', 'a.png')).toBe('1. ```\n   code\n   ```\n\nFin')
+  })
+
+  it('un bloc de code non refermé dans une liste se termine avec elle : l’image qui suit se retire', () => {
+    expect(removeImage('- ~~~\n  code\n\n![x](cid:a.png)\nFin', 'a.png')).toBe('- ~~~\n  code\n\nFin')
+    expect(removeImage('- ~~~\n  code\n- ![x](cid:a.png)\nFin', 'a.png'), 'un nouvel élément le termine aussi').toBe('- ~~~\n  code\n- \nFin')
+    expect(removeImage('- ~~~\n  - ![x](cid:a.png)\n  ~~~\n![x](cid:a.png)', 'a.png'), 'une puce plus à droite reste du code').toBe('- ~~~\n  - ![x](cid:a.png)\n  ~~~\n')
+    expect(removeImage('- étape\n\n  ```\n  code\n\n![x](cid:a.png)\nFin', 'a.png')).toBe('- étape\n\n  ```\n  code\n\nFin')
+    expect(removeImage('  ```\ncode\n![x](cid:a.png)\n  ```\n![x](cid:a.png)', 'a.png'), 'hors liste, le retrait ne compte pas').toBe('  ```\ncode\n![x](cid:a.png)\n  ```\n')
+  })
+
+  it('des accents graves dans un bloc HTML n’ouvrent pas de code : l’image qui suit se retire', () => {
+    expect(removeImage('<pre>\n```\n</pre>\n\n![x](cid:a.png)', 'a.png')).toBe('<pre>\n```\n</pre>\n\n')
+    expect(removeImage('<div>\n```\n</div>\n\n![x](cid:a.png)', 'a.png'), 'bloc fini par une ligne vide').toBe('<div>\n```\n</div>\n\n')
+    expect(removeImage('<!--\n```\n-->\n![x](cid:a.png)', 'a.png'), 'commentaire').toBe('<!--\n```\n-->\n')
+    expect(removeImage('<span>\n```\n\n![x](cid:a.png)', 'a.png'), 'balise seule sur sa ligne').toBe('<span>\n```\n\n')
+    expect(removeImage('- <pre>\n  ```\n  </pre>\n\n![x](cid:a.png)', 'a.png'), 'dans une liste').toBe('- <pre>\n  ```\n  </pre>\n\n')
+  })
+
+  it('une balise seule ne coupe pas un paragraphe : les accents graves qui suivent ouvrent du code', () => {
+    expect(removeImage('texte\n<span>\n```\n![x](cid:a.png)', 'a.png')).toBe('texte\n<span>\n```\n![x](cid:a.png)')
+  })
+
+  it('du code en ligne ne traverse pas un bloc Markdown : l’image qui suit un titre, une liste ou une règle se retire', () => {
+    expect(removeImage('`début\n# Titre\n![x](cid:a.png)\nfin`', 'a.png')).toBe('`début\n# Titre\nfin`')
+    expect(removeImage('`début\n- point\n![x](cid:a.png)\nfin`', 'a.png'), 'liste').toBe('`début\n- point\nfin`')
+    expect(removeImage('`début\n***\n![x](cid:a.png)\nfin`', 'a.png'), 'règle').toBe('`début\n***\nfin`')
+    expect(removeImage('`début\n<div>\n\n![x](cid:a.png)\nfin`', 'a.png'), 'bloc HTML').toBe('`début\n<div>\n\nfin`')
+    expect(removeImage('`début\n![x](cid:a.png)\nfin`', 'a.png'), 'dans le même paragraphe : du code').toBe('`début\n![x](cid:a.png)\nfin`')
+  })
+
+  it('un accent grave dans le titre ou la destination d’une image n’ouvre pas de code : les images se retirent', () => {
+    expect(removeImage('![x](cid:a.png "`titre") ![y](cid:a.png) `fin', 'a.png')).toBe('  `fin')
+    expect(removeImage('[lien](https://exemple.fr/`a) ![y](cid:a.png) `fin', 'a.png'), 'destination d’un lien').toBe('[lien](https://exemple.fr/`a)  `fin')
+    expect(removeImage('![x][c] `fin\n\n[c]: cid:a.png "`titre"', 'a.png'), 'titre d’une définition').toBe(' `fin\n\n')
+    expect(removeImage('[pas `un lien](https://exemple.fr) ![y](cid:a.png)`', 'a.png'), 'du code ouvert avant reste du code').toBe('[pas `un lien](https://exemple.fr) ![y](cid:a.png)`')
+  })
+
+  it('des accents graves échappés ne sont pas du code : l’image entre eux est retirée', () => {
+    expect(removeImage('\\`![x](cid:a.png)\\` fin', 'a.png')).toBe('\\`\\` fin')
+    expect(removeImage('\\\\`![x](cid:a.png)` fin', 'a.png'), 'antislash lui-même échappé : du code').toBe('\\\\`![x](cid:a.png)` fin')
   })
 
   it('une place réservée redimensionnée prend l’image à sa largeur', () => {

@@ -85,6 +85,7 @@ export default {
     notSaved: 'Signature non enregistrée ({error}).',
   },
   store: {
+    imageTooBig: 'image de {size}, trop lourde pour le texte : {max} au plus, joignez-la plutôt',
     unsaved: 'Un brouillon n’a pas pu être enregistré sur le serveur : son texte sera perdu. | {n} brouillons n’ont pas pu être enregistrés sur le serveur : leur texte sera perdu.',
     leftBehind: 'Une ancienne copie du brouillon est restée sur le serveur',
     leftBehindFailed: 'Une ancienne copie du brouillon est restée sur le serveur ({error}).',

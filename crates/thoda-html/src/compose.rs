@@ -91,6 +91,8 @@ pub fn markdown_to_html(markdown: &str) -> String {
             }
             _ if quoting > 0 => continue,
             Event::SoftBreak => Event::HardBreak,
+            // Une case à cocher serait retirée par la plupart des lecteurs (Thoda compris) : un symbole garde son état.
+            Event::TaskListMarker(checked) => Event::Text(if checked { "☑ " } else { "☐ " }.into()),
             Event::InlineHtml(raw) if line_break(&raw) => Event::HardBreak,
             Event::InlineHtml(ref raw) => match Written::of(raw) {
                 Some(Written::Image(img)) => Event::Html(img.into()),
@@ -460,6 +462,14 @@ mod tests {
         ] {
             assert_eq!(compose(markdown, None, None).text, format!("{markdown}\n"));
         }
+    }
+
+    #[test]
+    fn task_markers_survive_a_reader_that_drops_inputs() {
+        let html = markdown_to_html("- [x] fait\n- [ ] à faire");
+        assert!(!html.contains("<input"), "{html}");
+        assert!(html.contains("☑ fait"), "{html}");
+        assert!(html.contains("☐ à faire"), "{html}");
     }
 
     #[test]

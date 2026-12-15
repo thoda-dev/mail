@@ -40,7 +40,7 @@ function toolbar(editor: Editor): EditorToolbarItem[][] {
     tooltip: { text: t(label) },
     active: alignment === value,
     disabled: alignment === null,
-    onClick: run(c => (value === 'left' ? c.unsetTextAlign() : c.setTextAlign(value))),
+    onClick: run(c => c.setTextAlign(value)),
   })
   return [
     [{

@@ -155,8 +155,9 @@ watch(attached, (files) => {
   for (const f of files) if (f.inline) void previewOf(f.path)
 }, { immediate: true })
 
-/** Une image collée (capture d'écran…) se place au curseur et part avec le message. Sa place est réservée tout de suite par `reserve` : la saisie qui continue pendant le collage ne la déplace pas. `moved` : la place a changé de longueur, pour garder le curseur. */
-function pasteImages(images: File[], reserve: (places: string[]) => void, moved?: (swapped: { at: number, delta: number }) => void): boolean {
+type Swapped = { at: number, delta: number }
+/** Une image collée (capture d'écran…) se place au curseur et part avec le message. Sa place est réservée tout de suite par `reserve` : la saisie qui continue pendant le collage ne la déplace pas. `keepCaret` : appelé juste avant que la place change de longueur, il renvoie de quoi remettre le curseur où il était. */
+function pasteImages(images: File[], reserve: (places: string[]) => void, keepCaret?: () => ((swapped: Swapped) => void) | undefined): boolean {
   if (composer.sending) return false
   if (demo.value) {
     error.value = t('composer.attachDemo')
@@ -170,13 +171,17 @@ function pasteImages(images: File[], reserve: (places: string[]) => void, moved?
     try {
       const alt = t('composer.pastedImage')
       // L'éditeur visuel place l'image lui-même, hors de son historique : une annulation ne ramène pas la place réservée. Son aperçu est l'image telle qu'elle part (allégée s'il le faut), connue avant : rien à relire du fichier.
+      let restoreCaret: ((swapped: Swapped) => void) | undefined
       const settle = (into: ComposeDraft, place: string, name: string | null, sent?: Blob) => {
         const file = name === null ? undefined : into.attachments.find(a => a.name === name)
         if (file && sent && mounted && !previews.has(file.path)) previews.set(file.path, URL.createObjectURL(sent))
-        if (into === draft.value) editor.value?.settle(place, name, alt)
+        if (into !== draft.value) return
+        // Le curseur d'avant le remplacement : le champ peut être mis à jour avant la suite.
+        if (name !== null) restoreCaret = keepCaret?.()
+        editor.value?.settle(place, name, alt)
       }
       const { swapped } = await composer.pasteImage(target, image, places[i]!, alt, settle)
-      if (swapped && draft.value === target) moved?.(swapped)
+      if (swapped && draft.value === target) restoreCaret?.(swapped)
     }
     catch (e) {
       error.value = t('composer.pasteFailed', { error: String(e) })
@@ -201,12 +206,14 @@ function onPaste(event: ClipboardEvent) {
       start = end = inserted.cursor
     }
     if (field) void nextTick(() => field.setSelectionRange(start, start))
-  }, (swapped) => {
+  }, () => {
     // Le texte change de longueur à la place réservée : le curseur reste où il était.
     if (!field || document.activeElement !== field) return
-    const shift = (at: number) => (at > swapped.at ? at + swapped.delta : at)
-    const [from, to] = [shift(field.selectionStart), shift(field.selectionEnd)]
-    void nextTick(() => field.setSelectionRange(from, to))
+    const [start, end] = [field.selectionStart, field.selectionEnd]
+    return (swapped) => {
+      const shift = (at: number) => (at > swapped.at ? at + swapped.delta : at)
+      void nextTick(() => field.setSelectionRange(shift(start), shift(end)))
+    }
   })
   if (handled) event.preventDefault()
 }

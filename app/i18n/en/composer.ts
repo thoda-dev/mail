@@ -88,6 +88,7 @@ export default {
     notSaved: 'Signature not saved ({error}).',
   },
   store: {
+    imageTooBig: 'a {size} image is too large for the text: {max} at most, attach it instead',
     unsaved: 'A draft couldn’t be saved on the server: its text will be lost. | {n} drafts couldn’t be saved on the server: their text will be lost.',
     leftBehind: 'An old copy of the draft was left on the server',
     leftBehindFailed: 'An old copy of the draft was left on the server ({error}).',

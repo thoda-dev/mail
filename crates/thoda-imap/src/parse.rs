@@ -229,7 +229,7 @@ fn tag_before(html: &str, pos: usize) -> &str {
 }
 
 /// Remplace chaque référence `cid:` qui affiche une image, valeur d'un attribut d'affichage (entre guillemets ou non) ou `url()` CSS, par ce que `resolve` renvoie pour son Content-ID décodé. Le texte du message et les liens ne sont pas touchés.
-fn replace_cid_references(html: &str, resolve: &mut impl FnMut(&str) -> Option<String>) -> String {
+pub(crate) fn replace_cid_references(html: &str, resolve: &mut impl FnMut(&str) -> Option<String>) -> String {
     // Minuscules ASCII : mêmes positions que dans `html`.
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());

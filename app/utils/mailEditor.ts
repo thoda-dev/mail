@@ -1,5 +1,5 @@
 import { Extension, Node, ResizableNodeView, mergeAttributes, textblockTypeInputRule } from '@tiptap/core'
-import type { Editor, JSONContent, MarkdownRendererHelpers, RenderContext } from '@tiptap/core'
+import type { Editor, JSONContent, MarkdownRendererHelpers, MarkdownToken, RenderContext } from '@tiptap/core'
 import Heading from '@tiptap/extension-heading'
 import Image from '@tiptap/extension-image'
 import TextAlign from '@tiptap/extension-text-align'
@@ -11,7 +11,7 @@ import { Plugin, TextSelection } from '@tiptap/pm/state'
 import type { Selection, Transaction } from '@tiptap/pm/state'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { MarkdownExtensionOptions } from '@tiptap/markdown'
-import { Marked, Tokenizer } from 'marked'
+import { Lexer, Marked, Tokenizer } from 'marked'
 import { encodeAttribute } from '~/utils/pastedImages'
 import type { TokenizerObject, Tokens } from 'marked'
 
@@ -88,6 +88,15 @@ export const LiteralHtmlInline = Node.create({
   renderMarkdown: node => node.attrs?.raw ?? '',
 })
 
+/** Texte saisi sur plusieurs paragraphes, échappé paragraphe par paragraphe. */
+const paragraphs = (text: string) => text.split(/\n[ \t]*\n/).map(part => escapeLineStarts(escapeText(part))).join('\n\n')
+
+/** `html` est un seul bloc HTML pour le Markdown : une ligne vide ne l'a pas terminé (`<pre>`, commentaire…). */
+const oneHtmlBlock = (html: string) => {
+  const tokens = new Lexer({ gfm: true }).blockTokens(html, []).filter(token => token.type !== 'space')
+  return tokens.length === 1 && tokens[0]!.type === 'html'
+}
+
 /** Bloc HTML écrit à la main : du texte, comme au rendu du message. */
 export const LiteralHtml = Node.create({
   name: 'htmlBlock',
@@ -99,10 +108,15 @@ export const LiteralHtml = Node.create({
   renderHTML: ({ HTMLAttributes }) => ['div', mergeAttributes(HTMLAttributes, { 'data-html-block': '' }), 0],
   markdownTokenName: 'htmlBlock',
   parseMarkdown: (token, helpers) => helpers.createNode('htmlBlock', undefined, token.text ? [helpers.createTextNode(token.text)] : []),
-  // Modifié au point de ne plus commencer par une balise, il redevient un paragraphe de texte.
+  // Modifié au point de ne plus commencer par une balise, il redevient un paragraphe de texte ; coupé par une ligne vide qui le terminerait, la suite aussi.
   renderMarkdown: (node) => {
     const text = textOf(node)
-    return /^ {0,3}</.test(text) ? text : escapeLineStarts(escapeText(text))
+    if (!/^ {0,3}</.test(text)) return paragraphs(text)
+    const [first, ...rest] = text.split(/(\n[ \t]*\n)/)
+    let raw = first!
+    while (rest.length && oneHtmlBlock(raw + rest[0]! + rest[1]!)) raw += rest.splice(0, 2).join('')
+    const after = rest.filter((_, i) => i % 2 === 1).join('\n\n')
+    return after.trim() ? `${raw}\n\n${paragraphs(after)}` : raw
   },
 })
 
@@ -162,9 +176,20 @@ const literalHtml: TokenizerObject = {
   },
 }
 
+/** Lecteur du message : ses blocs alignés regroupés (`groupAligned`). */
+class MailLexer extends Lexer {
+  override lex(src: string) {
+    return groupAligned(super.lex(src) as unknown as MarkdownToken[]) as unknown as ReturnType<Lexer['lex']>
+  }
+}
+
 /** Options de l'extension Markdown : son propre lecteur, pour chaque éditeur. */
 export function mailMarkdown(): Partial<MarkdownExtensionOptions> {
   const marked = new Marked({ gfm: true, tokenizer: literalHtml })
+  marked.Lexer = MailLexer as unknown as typeof Lexer
+  // Les tâches d'une liste mixte sont relues par `lexer()`, qui ne passe pas par `marked.Lexer`.
+  const lexer = marked.lexer.bind(marked)
+  marked.lexer = (src, options) => groupAligned(lexer(src, options) as unknown as MarkdownToken[]) as unknown as ReturnType<typeof lexer>
   return { marked: marked as unknown as MarkdownExtensionOptions['marked'] }
 }
 
@@ -313,18 +338,67 @@ export const MailImage = Image.extend<MailImageOptions>({
   },
 })
 
-type Alignment = 'center' | 'right'
+type Alignment = 'left' | 'center' | 'right'
 const ALIGNMENTS = ['left', 'center', 'right']
 /** Blocs que le message sait aligner : un paragraphe ou un titre hors liste, tableau ou citation. */
 const ALIGNABLE = ['paragraph', 'heading']
 
-/** Bloc aligné : `<div align>`, une ligne vide, le bloc, une ligne vide, `</div>` (comme côté Rust). */
-const ALIGNED = /^<div align="(left|center|right)">[ \t]*\n[ \t]*\n([\s\S]*?)(?:\n[ \t]{0,3}<\/div>[ \t]*(?:\n[ \t]*(?:\n|$)|$)|$)/i
+/** Contenu d'un bloc aligné, sans ses lignes vides du bord, que l'éditeur lirait comme des paragraphes vides. */
+function content(tokens: MarkdownToken[]): MarkdownToken[] {
+  const from = tokens.findIndex(t => t.type !== 'space')
+  if (from < 0) return []
+  const blocks = tokens.slice(from)
+  while (blocks.at(-1)!.type === 'space') blocks.pop()
+  const last = blocks.at(-1)!
+  return [...blocks.slice(0, -1), { ...last, raw: (last.raw ?? '').replace(/\n+$/, '') }]
+}
 
-/** Le Markdown d'un bloc, dans son `<div align>` s'il est centré ou à droite. */
+/** Lignes d'un bloc aligné : `<div align>` et `</div>`, chacune un bloc HTML à elle seule, donc suivie d'une ligne vide (comme côté Rust). */
+const OPEN_LINE = /^ {0,3}<div align="(left|center|right)">[ \t]*$/i
+const CLOSE_LINE = /^ {0,3}<\/div>[ \t]*$/i
+
+type AlignedToken = { type: 'alignedBlock', raw: string, align: string, tokens: MarkdownToken[] }
+
+/** Regroupe en blocs alignés les blocs du message compris entre un `<div align>` et son `</div>`, imbriqués compris, en un seul passage. Un `</div>` dans un bloc de code ou un bloc HTML en fait partie : il ne ferme rien. Pas refermé, un bloc va jusqu'à la fin, comme au rendu. */
+function groupAligned(tokens: MarkdownToken[]): MarkdownToken[] {
+  const root: MarkdownToken[] = []
+  const open: AlignedToken[] = []
+  const close = () => {
+    const block = open.pop()!
+    block.tokens = content(block.tokens)
+  }
+  for (const token of tokens) {
+    const html = token.type === 'htmlBlock' ? String(token.text ?? '').trimEnd() : null
+    const align = html === null ? null : OPEN_LINE.exec(html)?.[1]
+    const into = open.at(-1)?.tokens ?? root
+    if (align) {
+      const block: AlignedToken = { type: 'alignedBlock', raw: html!, align: align.toLowerCase(), tokens: [] }
+      into.push(block as MarkdownToken)
+      open.push(block)
+    }
+    else if (html !== null && open.length && CLOSE_LINE.test(html)) {
+      close()
+    }
+    else {
+      // Dans une liste aussi : l'enveloppe reconnue, son alignement est ensuite neutralisé (voir `MailAlign`).
+      if (token.type === 'list') {
+        for (const item of (token.items ?? []) as MarkdownToken[]) item.tokens = groupAligned(item.tokens ?? [])
+      }
+      // Liste de tâches (`TaskList`) : le contenu de chaque tâche est à part.
+      if (token.type === 'taskList') {
+        for (const item of (token.items ?? []) as MarkdownToken[]) item.nestedTokens = groupAligned((item.nestedTokens ?? []) as MarkdownToken[])
+      }
+      into.push(token)
+    }
+  }
+  while (open.length) close()
+  return root
+}
+
+/** Le Markdown d'un bloc, dans son `<div align>` s'il est aligné, à gauche compris : le message a `dir="auto"`, un texte de droite à gauche s'alignerait sinon à droite. */
 function aligned(markdown: string, node: JSONContent, context: RenderContext) {
   const align = node.attrs?.textAlign as string | null | undefined
-  if (context.parentType !== 'doc' || (align !== 'center' && align !== 'right') || !markdown) return markdown
+  if (context.parentType !== 'doc' || !align || !ALIGNMENTS.includes(align) || !markdown) return markdown
   return `<div align="${align}">\n\n${markdown}\n\n</div>`
 }
 
@@ -332,24 +406,8 @@ function aligned(markdown: string, node: JSONContent, context: RenderContext) {
 export const MailAlign = Extension.create({
   name: 'mailAlign',
   markdownTokenName: 'alignedBlock',
-  markdownTokenizer: {
-    name: 'alignedBlock',
-    level: 'block',
-    // Seulement en début de ligne : au milieu d'une ligne, c'est du texte.
-    start: (src) => {
-      const match = /(?:^|\n)<div align=/i.exec(src)
-      return match ? match.index + (match[0].startsWith('\n') ? 1 : 0) : -1
-    },
-    tokenize: (src, _tokens, helpers) => {
-      const match = ALIGNED.exec(src)
-      if (!match) return undefined
-      return { type: 'alignedBlock', raw: match[0], align: match[1]!.toLowerCase(), tokens: helpers.blockTokens(match[2]!) }
-    },
-  },
-  parseMarkdown: (token, helpers) => {
-    const align = token.align === 'left' ? null : token.align as Alignment
-    return helpers.parseBlockChildren!(token.tokens ?? []).map(node => (ALIGNABLE.includes(node.type ?? '') ? { ...node, attrs: { ...node.attrs, textAlign: align } } : node))
-  },
+  // Un bloc aligné à l'intérieur garde le sien.
+  parseMarkdown: (token, helpers) => helpers.parseBlockChildren!(token.tokens ?? []).map(node => (ALIGNABLE.includes(node.type ?? '') && !node.attrs?.textAlign ? { ...node, attrs: { ...node.attrs, textAlign: token.align } } : node)),
   addProseMirrorPlugins() {
     // Dans une liste, un tableau ou une citation, un alignement ne s'écrirait pas : il ne s'affiche pas non plus.
     return [new Plugin({
@@ -368,7 +426,7 @@ export const MailAlign = Extension.create({
 })
 
 /** Alignement du bloc de la sélection (`left` par défaut), `null` s'il ne s'aligne pas (liste, tableau, citation). */
-export function alignmentAt(selection: Selection): 'left' | Alignment | null {
+export function alignmentAt(selection: Selection): Alignment | null {
   const { $from } = selection
   const block = $from.depth > 0 ? $from.node(1) : $from.nodeAfter
   if (!block || !ALIGNABLE.includes(block.type.name)) return null
