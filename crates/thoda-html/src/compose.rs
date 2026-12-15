@@ -1,6 +1,9 @@
 //! Rédaction : le Markdown écrit dans l'appli devient la partie texte et la partie HTML d'un message, avec la signature du compte et le message auquel on répond.
 
+use std::sync::LazyLock;
+
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use regex::Regex;
 
 /// Message auquel on répond, cité sous la réponse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +31,7 @@ const QUOTE_STYLE: &str = "margin:0 0 0 .8ex;padding-left:1ex;border-left:1px so
 /// Assemble un message : le Markdown tel quel en texte (il se lit sans rendu), converti en HTML, puis la signature et la citation.
 pub fn compose(markdown: &str, signature_html: Option<&str>, quote: Option<&Quoted>) -> Body {
     let markdown = markdown.trim_end();
-    let mut text = markdown.to_owned();
+    let mut text = name_pasted_images(markdown);
     let mut html = format!("<div dir=\"auto\">{}</div>", markdown_to_html(markdown));
 
     let signature = signature_html
@@ -57,15 +60,23 @@ pub fn compose(markdown: &str, signature_html: Option<&str>, quote: Option<&Quot
     Body { text, html }
 }
 
-/// Markdown en HTML. Un retour à la ligne compte, comme dans tout client mail ; le HTML écrit à la main reste du texte. Une citation (`>`), un message transféré par exemple, reste telle qu'écrite : son Markdown n'est pas interprété. Le message est lu d'un bloc, pour qu'un lien par référence retrouve sa définition de part et d'autre d'une citation.
+/// Markdown en HTML. Un retour à la ligne compte, comme dans tout client mail ; le HTML écrit à la main reste du texte, sauf `<br>` et ce qu'écrit l'éditeur visuel (voir [`Written`]). Une citation (`>`), un message transféré par exemple, reste telle qu'écrite : son Markdown n'est pas interprété. Le message est lu d'un bloc, pour qu'un lien par référence retrouve sa définition de part et d'autre d'une citation.
 pub fn markdown_to_html(markdown: &str) -> String {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     // Pile des liens et images ouverts : la fin d'un lien retiré est retirée avec lui.
     let mut kept = Vec::new();
     // Profondeur dans une citation : son contenu, rendu en texte d'après la source, est sauté.
     let mut quoting = 0usize;
+    // Blocs alignés ouverts, refermés au plus tard à la fin.
+    let mut aligned = 0usize;
+    // Bloc HTML reconnu, déjà rendu : ses lignes sont sautées.
+    let mut skipping = false;
     let mut events = Vec::new();
     for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        if skipping {
+            skipping = !matches!(event, Event::End(TagEnd::HtmlBlock));
+            continue;
+        }
         let event = match event {
             Event::Start(Tag::BlockQuote(_)) => {
                 if quoting == 0 {
@@ -80,9 +91,36 @@ pub fn markdown_to_html(markdown: &str) -> String {
             }
             _ if quoting > 0 => continue,
             Event::SoftBreak => Event::HardBreak,
-            Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+            // Une case à cocher serait retirée par la plupart des lecteurs (Thoda compris) : un symbole garde son état.
+            Event::TaskListMarker(checked) => Event::Text(if checked { "☑ " } else { "☐ " }.into()),
+            Event::InlineHtml(raw) if line_break(&raw) => Event::HardBreak,
+            Event::InlineHtml(ref raw) => match Written::of(raw) {
+                Some(Written::Image(img)) => Event::Html(img.into()),
+                _ => Event::Text(raw.clone()),
+            },
+            Event::Start(Tag::HtmlBlock) => {
+                let html = match Written::of(&markdown[range]) {
+                    Some(Written::Open(align)) => {
+                        aligned += 1;
+                        format!("<div style=\"text-align:{align}\">")
+                    }
+                    Some(Written::Close) if aligned > 0 => {
+                        aligned -= 1;
+                        "</div>".to_owned()
+                    }
+                    Some(Written::Image(img)) => img,
+                    _ => continue,
+                };
+                skipping = true;
+                events.push(Event::Html(html.into()));
+                continue;
+            }
+            Event::Html(raw) => Event::Text(raw),
             Event::Start(Tag::Link { ref dest_url, .. }) | Event::Start(Tag::Image { ref dest_url, .. }) => {
-                let safe = safe_destination(dest_url);
+                // `cid:` : une image collée, jointe au message. Un lien vers elle ne mènerait nulle part.
+                let pasted =
+                    matches!(event, Event::Start(Tag::Image { .. })) && pasted_image(dest_url).is_some();
+                let safe = pasted || safe_destination(dest_url);
                 kept.push(safe);
                 if !safe {
                     continue;
@@ -99,9 +137,69 @@ pub fn markdown_to_html(markdown: &str) -> String {
         };
         events.push(event);
     }
+    events.extend((0..aligned).map(|_| Event::Html("</div>".into())));
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
     out
+}
+
+/// HTML qu'écrit l'éditeur visuel, seul reconnu à l'identique : un bloc aligné (`<div align="center">`, une ligne vide, son contenu, une ligne vide, `</div>`) et une image collée à sa largeur (`<img src="cid:…" alt="…" width="320">`).
+enum Written {
+    Open(&'static str),
+    Close,
+    /// L'image, réécrite.
+    Image(String),
+}
+
+impl Written {
+    fn of(html: &str) -> Option<Written> {
+        static OPEN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"(?i)^<div align="(left|center|right)">$"#).expect("motif"));
+        static CLOSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^</div>$").expect("motif"));
+        let html = html.trim();
+        if let Some(open) = OPEN.captures(html) {
+            return Some(Written::Open(match open[1].to_ascii_lowercase().as_str() {
+                "center" => "center",
+                "right" => "right",
+                _ => "left",
+            }));
+        }
+        if CLOSE.is_match(html) {
+            return Some(Written::Close);
+        }
+        let (name, alt, width) = sized_image(html)?;
+        Some(Written::Image(format!(
+            "<img src=\"cid:{}\" alt=\"{}\" width=\"{width}\">",
+            escape(name),
+            escape(&alt)
+        )))
+    }
+}
+
+/// Image collée à sa largeur : son nom, son texte (entités décodées) et sa largeur.
+fn sized_image(html: &str) -> Option<(&str, String, &str)> {
+    static IMG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^<img src="cid:([^"\s<>]+)" alt="([^"<>]*)" width="([1-9][0-9]{0,3})"\s*/?>$"#)
+            .expect("motif")
+    });
+    let found = IMG.captures(html.trim())?;
+    let (name, alt, width) = (
+        found.get(1)?.as_str(),
+        found.get(2)?.as_str(),
+        found.get(3)?.as_str(),
+    );
+    let alt = alt
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    Some((name, alt, width))
+}
+
+/// `<br>`, `<br/>`, `<br />` : un retour à la ligne, seule façon d'en écrire un dans une cellule de tableau.
+fn line_break(html: &str) -> bool {
+    let tag = html.trim().to_ascii_lowercase();
+    matches!(tag.as_str(), "<br>" | "<br/>" | "<br />")
 }
 
 /// Citation en texte, d'après sa source sans ses `>` : comme la citation d'une réponse.
@@ -120,6 +218,102 @@ fn literal_quote(source: &str) -> String {
         "<blockquote type=\"cite\" style=\"{QUOTE_STYLE}\">{}</blockquote>\n",
         escape(&text).replace('\n', "<br>")
     )
+}
+
+/// Nom de la pièce jointe d'une image collée (`cid:nom`).
+pub fn pasted_image(url: &str) -> Option<&str> {
+    url.strip_prefix("cid:").filter(|name| !name.trim().is_empty())
+}
+
+/// Le texte d'un message, ses images collées remplacées par leur nom : `[capture]`, et sans les lignes qui alignent un bloc. Le reste du Markdown reste tel quel, comme une citation, que le HTML montre telle qu'écrite.
+fn name_pasted_images(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    let mut aligned = 0usize;
+    let mut quoted = 0usize;
+    let named = |alt: &str| {
+        format!(
+            "[{}]",
+            if alt.trim().is_empty() {
+                "image"
+            } else {
+                alt.trim()
+            }
+        )
+    };
+    // Image collée en cours de remplacement, et profondeur des images imbriquées dans son texte : seule sa propre fin la termine.
+    let mut image: Option<(std::ops::Range<usize>, String, usize)> = None;
+    for (event, range) in Parser::new_ext(markdown, Options::empty()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => quoted += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quoted = quoted.saturating_sub(1),
+            _ => {}
+        }
+        if quoted > 0 {
+            continue;
+        }
+        if image.is_none()
+            && matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_))
+            && range.start >= at
+        {
+            let source = &markdown[range.clone()];
+            // Un alignement n'est qu'un bloc HTML à lui seul, comme au rendu ; une image redimensionnée peut être dans une ligne.
+            let block = matches!(event, Event::Start(Tag::HtmlBlock));
+            let replaced = match Written::of(source) {
+                Some(Written::Open(_)) if block => {
+                    aligned += 1;
+                    Some(String::new())
+                }
+                Some(Written::Close) if block && aligned > 0 => {
+                    aligned -= 1;
+                    Some(String::new())
+                }
+                Some(Written::Image(_)) => sized_image(source).map(|(_, alt, _)| {
+                    let end = if source.ends_with('\n') { "\n" } else { "" };
+                    named(&alt) + end
+                }),
+                _ => None,
+            };
+            if let Some(text) = replaced {
+                out.push_str(&markdown[at..range.start]);
+                out.push_str(&text);
+                at = range.end;
+                // Une ligne d'alignement retirée emporte la ligne vide qui la suit ; le retour à la ligne `\` d'une image n'a plus de raison d'être.
+                if text.is_empty() && markdown[at..].starts_with('\n')
+                    || !text.is_empty() && markdown[at..].starts_with("\\\n")
+                {
+                    at += 1;
+                }
+            }
+            continue;
+        }
+        match event {
+            Event::Start(Tag::Image { ref dest_url, .. }) => match image.as_mut() {
+                Some((_, _, depth)) => *depth += 1,
+                None if pasted_image(dest_url).is_some() => image = Some((range, String::new(), 0)),
+                None => {}
+            },
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, alt, _)) = image.as_mut() {
+                    alt.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((_, _, depth)) = image.as_mut()
+                    && *depth > 0
+                {
+                    *depth -= 1;
+                } else if let Some((range, alt, _)) = image.take() {
+                    out.push_str(&markdown[at..range.start]);
+                    out.push_str(&named(&alt));
+                    at = range.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&markdown[at..]);
+    out
 }
 
 /// Adresse sans danger dans un lien : web, courriel, téléphone ou ancre. Les autres schémas (`javascript:`, `data:`…) exécuteraient du code ou cacheraient un contenu ; le texte du lien reste.
@@ -212,6 +406,117 @@ mod tests {
             "{html}"
         );
         assert!(html.contains(">Citation [d]</blockquote>"), "{html}");
+    }
+
+    /// L'éditeur visuel écrit un retour à la ligne dans une cellule de tableau en `<br>` : le seul HTML interprété.
+    #[test]
+    fn a_line_break_in_a_table_cell_stays_a_line_break() {
+        let html = markdown_to_html("| a |\n| --- |\n| x<br>y<BR/>z |\n\nPuis <b>gras</b>");
+        assert!(html.contains("<td>x<br />\ny<br />\nz</td>"), "{html}");
+        assert!(html.contains("&lt;b&gt;gras&lt;/b&gt;"), "{html}");
+    }
+
+    /// L'éditeur visuel aligne un paragraphe avec `<div align>` et fixe la largeur d'une image collée avec `<img width>` : seules ces formes exactes sont interprétées.
+    #[test]
+    fn aligned_blocks_and_sized_images_render_and_leave_the_text_clean() {
+        let markdown = "<div align=\"center\">\n\n![a](cid:x.png) texte\n\n</div>\n\n<img src=\"cid:image-1.png\" alt=\"capture &quot;1&quot;\" width=\"320\">\n\nFin <img src=\"cid:image-2.png\" alt=\"b\" width=\"80\"> ici";
+        let html = markdown_to_html(markdown);
+        assert!(html.starts_with("<div style=\"text-align:center\">"), "{html}");
+        assert!(html.contains("texte</p>\n</div>"), "{html}");
+        assert!(
+            html.contains("<img src=\"cid:image-1.png\" alt=\"capture &quot;1&quot;\" width=\"320\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Fin <img src=\"cid:image-2.png\" alt=\"b\" width=\"80\"> ici"),
+            "{html}"
+        );
+        assert_eq!(
+            compose(markdown, None, None).text,
+            "[a] texte\n\n[capture \"1\"]\n\nFin [b] ici\n"
+        );
+    }
+
+    #[test]
+    fn a_sized_image_opening_a_paragraph_keeps_its_line_break() {
+        let markdown = "<img src=\"cid:image-1.png\" alt=\"capture\" width=\"120\">\\\nsuite";
+        let html = markdown_to_html(markdown);
+        assert_eq!(
+            html,
+            "<p><img src=\"cid:image-1.png\" alt=\"capture\" width=\"120\"><br />\nsuite</p>\n"
+        );
+        assert_eq!(compose(markdown, None, None).text, "[capture]\nsuite\n");
+        let indented = markdown_to_html(&format!("\n  {markdown}"));
+        assert!(
+            indented.contains("<img src=\"cid:image-1.png\" alt=\"capture\" width=\"120\"><br />"),
+            "{indented}"
+        );
+    }
+
+    #[test]
+    fn the_text_part_keeps_what_the_html_part_shows_literally() {
+        for markdown in [
+            "See <div align=\"center\">x</div> here",
+            "> ![capture](cid:image-1.png)\n> <img src=\"cid:image-2.png\" alt=\"b\" width=\"80\">",
+            "> <div align=\"center\">\n>\n> x\n>\n> </div>",
+        ] {
+            assert_eq!(compose(markdown, None, None).text, format!("{markdown}\n"));
+        }
+    }
+
+    #[test]
+    fn task_markers_survive_a_reader_that_drops_inputs() {
+        let html = markdown_to_html("- [x] fait\n- [ ] à faire");
+        assert!(!html.contains("<input"), "{html}");
+        assert!(html.contains("☑ fait"), "{html}");
+        assert!(html.contains("☐ à faire"), "{html}");
+    }
+
+    #[test]
+    fn other_html_stays_text_and_alignment_stays_balanced() {
+        for literal in [
+            "<div align=\"middle\">",
+            "<img src=\"https://suivi.exemple/p.gif\" alt=\"\" width=\"1\">",
+            "<img src=\"cid:a.png\" alt=\"\" width=\"1\" onerror=\"x\">",
+            "</div>",
+        ] {
+            let html = markdown_to_html(literal);
+            assert!(
+                !html.contains('<') || html.starts_with("&lt;"),
+                "{literal} : {html}"
+            );
+        }
+        let html = markdown_to_html("<div align=\"right\">\n\nsans fin");
+        assert_eq!(
+            html.matches("<div").count(),
+            html.matches("</div>").count(),
+            "{html}"
+        );
+        let quoted = markdown_to_html("> <div align=\"center\">\n>\n> x");
+        assert!(!quoted.contains("text-align"), "{quoted}");
+    }
+
+    #[test]
+    fn a_pasted_image_shows_in_place_and_is_named_in_the_text() {
+        let body = compose("Avant\n\n![capture](cid:image-1a2b.png)\n\nAprès", None, None);
+        assert!(
+            body.html
+                .contains("<img src=\"cid:image-1a2b.png\" alt=\"capture\""),
+            "{}",
+            body.html
+        );
+        assert_eq!(body.text, "Avant\n\n[capture]\n\nAprès\n");
+        let nested = compose(
+            "![extérieur ![a](cid:a) ![b](cid:b)](cid:extérieur) fin",
+            None,
+            None,
+        );
+        assert_eq!(
+            nested.text, "[extérieur a b] fin\n",
+            "images imbriquées : la plus extérieure seule est nommée"
+        );
+        let link = markdown_to_html("[lien](cid:image-1a2b.png)");
+        assert!(!link.contains("href"), "un lien cid: ne mène nulle part : {link}");
     }
 
     #[test]

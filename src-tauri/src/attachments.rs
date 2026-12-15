@@ -451,6 +451,89 @@ fn keep_in(dir: &Path, picked: &PickedFiles, files: Vec<OutgoingAttachment>) -> 
     Ok(kept)
 }
 
+/// Image collée dans le texte d'un message (`data` en base64) : écrite dans un dossier neuf et autorisée à l'envoi comme un fichier choisi. Son nom, unique, la relie au texte (`cid:nom`).
+#[tauri::command]
+pub async fn paste_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    data: String,
+    mime: String,
+) -> CmdResult<PickedFile> {
+    let image = pasted_image(&data, &mime)?;
+    let dir = drafts_root(&app)?.join(uuid::Uuid::new_v4().simple().to_string());
+    keep_in(&dir, &state.picked_files, vec![image])?
+        .pop()
+        .ok_or_else(|| tr!("Image non collée.", "Image not pasted."))
+}
+
+/// Les formats d'image du presse-papiers. Pas de SVG : il peut porter du script.
+fn pasted_image(data: &str, mime: &str) -> CmdResult<OutgoingAttachment> {
+    use base64::Engine;
+
+    let extension = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => {
+            return Err(tr!(
+                "Ce type d'image ne peut pas être collé ({mime}) : joins-la plutôt.",
+                "This kind of image can't be pasted ({mime}): attach it instead."
+            ));
+        }
+    };
+    // En base64, 4 caractères pour 3 octets.
+    if data.len() as u64 / 4 * 3 > MAX_ATTACHMENTS {
+        return Err(tr!(
+            "Image trop lourde : la plupart des serveurs refusent au-delà de 25 Mo.",
+            "Image too large: most servers reject anything over 25 MB."
+        ));
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| tr!("Image illisible : {e}", "Unreadable image: {e}"))?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    Ok(OutgoingAttachment {
+        filename: format!("image-{}.{extension}", &id[..12]),
+        mime: mime.to_owned(),
+        data,
+    })
+}
+
+/// Aperçu d'une image du texte d'un brouillon, en URL `data:`, pour l'éditeur visuel.
+#[tauri::command]
+pub async fn image_preview(state: State<'_, AppState>, path: String) -> CmdResult<String> {
+    preview_of(&state.picked_files, Path::new(&path))
+}
+
+/// Seulement un fichier choisi, collé ou repris, et seulement une image qui ne porte pas de script (pas de SVG).
+fn preview_of(picked: &PickedFiles, path: &Path) -> CmdResult<String> {
+    use base64::Engine;
+
+    if !picked.allowed(path) {
+        return Err(tr!("Fichier inconnu.", "Unknown file."));
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let mime = match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => return Err(tr!("Pas une image affichable.", "Not a displayable image.")),
+    };
+    if std::fs::metadata(path).map_err(err)?.len() > MAX_ATTACHMENTS {
+        return Err(tr!("Image trop lourde.", "Image too large."));
+    }
+    let data = std::fs::read(path).map_err(err)?;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    ))
+}
+
 /// Au lancement : les fichiers des brouillons repris lors d'une session précédente.
 pub fn drop_draft_files(app: &AppHandle) {
     if let Ok(dir) = drafts_root(app) {
@@ -868,6 +951,52 @@ mod tests {
         assert_eq!(read[0].filename, "devis.pdf");
         assert_eq!(read[0].mime, "application/pdf");
         assert_eq!(read[0].data, b"%PDF");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pasted_image_gets_a_unique_name_and_only_images_are_accepted() {
+        let first = pasted_image("iVBORw0KGgo=", "image/png").unwrap();
+        let second = pasted_image("iVBORw0KGgo=", "image/png").unwrap();
+        assert!(
+            first.filename.starts_with("image-") && first.filename.ends_with(".png"),
+            "{}",
+            first.filename
+        );
+        assert_ne!(first.filename, second.filename);
+        assert_eq!(first.data, b"\x89PNG\r\n\x1a\n");
+        assert_eq!(first.mime, "image/png");
+        assert!(
+            pasted_image("/9j/", "image/jpeg")
+                .unwrap()
+                .filename
+                .ends_with(".jpg")
+        );
+        assert!(
+            pasted_image("PHN2Zz4=", "image/svg+xml").is_err(),
+            "un SVG peut porter du script"
+        );
+        assert!(pasted_image("pas du base64 !", "image/png").is_err());
+    }
+
+    /// L'éditeur visuel affiche les images du texte : seulement celles d'un fichier choisi, collé ou repris.
+    #[test]
+    fn only_a_known_image_gets_a_preview() {
+        let dir = std::env::temp_dir().join(format!("thoda-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picked = PickedFiles::default();
+        let png = dir.join("image-1a2b.png");
+        let svg = dir.join("dessin.svg");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&svg, b"<svg/>").unwrap();
+        assert!(preview_of(&picked, &png).is_err(), "un fichier jamais choisi");
+        picked.allow(png.clone());
+        picked.allow(svg.clone());
+        assert_eq!(
+            preview_of(&picked, &png).unwrap(),
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert!(preview_of(&picked, &svg).is_err(), "un SVG peut porter du script");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

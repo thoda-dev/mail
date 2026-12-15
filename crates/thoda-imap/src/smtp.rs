@@ -1,4 +1,4 @@
-//! Envoi par SMTP : le message en MIME (`multipart/alternative`, texte et HTML), puis sa remise au serveur d'envoi.
+//! Envoi par SMTP : le message en MIME (`multipart/alternative`, texte et HTML, avec ses images collées en `multipart/related`), puis sa remise au serveur d'envoi.
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -92,15 +92,39 @@ fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderEr
                 .header(ContentType::TEXT_HTML)
                 .body(message.html.clone()),
         );
-    let body = if message.attachments.is_empty() {
+    let content_type = |a: &thoda_core::OutgoingAttachment| {
+        ContentType::parse(&a.mime)
+            .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("type MIME valide"))
+    };
+    // Une image collée dans le texte (`cid:` + son nom dans le HTML) l'accompagne, à sa place ; le reste est joint. Les références sont lues comme à la réception : entités et encodage `%` décodés.
+    let mut shown = std::collections::HashSet::new();
+    crate::parse::replace_cid_references(&message.html, &mut |cid| {
+        shown.insert(cid.to_owned());
+        None
+    });
+    let (pasted, attached): (Vec<_>, Vec<_>) = message
+        .attachments
+        .iter()
+        .partition(|a| shown.contains(&a.filename));
+    let body = if pasted.is_empty() {
+        body
+    } else {
+        let mut related = MultiPart::related().multipart(body);
+        for a in pasted {
+            related = related.singlepart(
+                Attachment::new_inline_with_name(a.filename.clone(), a.filename.clone())
+                    .body(a.data.clone(), content_type(a)),
+            );
+        }
+        related
+    };
+    let body = if attached.is_empty() {
         body
     } else {
         let mut mixed = MultiPart::mixed().multipart(body);
-        for a in &message.attachments {
-            let mime = ContentType::parse(&a.mime).unwrap_or_else(|_| {
-                ContentType::parse("application/octet-stream").expect("type MIME valide")
-            });
-            mixed = mixed.singlepart(Attachment::new(a.filename.clone()).body(a.data.clone(), mime));
+        for a in attached {
+            mixed =
+                mixed.singlepart(Attachment::new(a.filename.clone()).body(a.data.clone(), content_type(a)));
         }
         mixed
     };
@@ -302,6 +326,77 @@ pub(crate) mod tests {
         assert_eq!(part.attachment_name(), Some("Devis été.pdf"));
         assert!(part.is_content_type("application", "pdf"));
         assert_eq!(part.decoded().as_ref(), b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn a_pasted_image_named_with_html_characters_still_goes_inline() {
+        let mut message = outgoing();
+        message.html = "<p><img src=\"cid:a&amp;b.png\" alt=\"capture\"></p>".into();
+        message.attachments = vec![thoda_core::OutgoingAttachment {
+            filename: "a&b.png".into(),
+            mime: "image/png".into(),
+            data: b"\x89PNG".to_vec(),
+        }];
+        let raw = draft(&message).unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let image = parsed.attachments().next().unwrap();
+        assert_eq!(image.content_id(), Some("a&b.png"));
+    }
+
+    #[test]
+    fn a_pasted_image_with_a_percent_encoded_name_still_goes_inline() {
+        let mut message = outgoing();
+        message.html = "<p><img src=\"cid:image%201.png\" alt=\"capture\"></p>".into();
+        message.attachments = vec![thoda_core::OutgoingAttachment {
+            filename: "image 1.png".into(),
+            mime: "image/png".into(),
+            data: b"\x89PNG".to_vec(),
+        }];
+        let raw = draft(&message).unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let image = parsed.attachments().next().unwrap();
+        assert_eq!(image.content_id(), Some("image 1.png"));
+    }
+
+    #[test]
+    fn a_pasted_image_goes_inline_next_to_the_html() {
+        let mut message = outgoing();
+        message.html =
+            "<div dir=\"auto\"><p>Avant</p><p><img src=\"cid:image-1a2b.png\" alt=\"capture\" /></p></div>"
+                .into();
+        message.attachments = vec![
+            thoda_core::OutgoingAttachment {
+                filename: "image-1a2b.png".into(),
+                mime: "image/png".into(),
+                data: b"\x89PNG".to_vec(),
+            },
+            thoda_core::OutgoingAttachment {
+                filename: "devis.pdf".into(),
+                mime: "application/pdf".into(),
+                data: b"%PDF-1.4\n".to_vec(),
+            },
+        ];
+        let raw = draft(&message).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("multipart/related"), "{text}");
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let image = parsed
+            .attachments()
+            .find(|p| p.is_content_type("image", "png"))
+            .unwrap();
+        assert_eq!(image.content_id(), Some("image-1a2b.png"));
+        assert_eq!(image.decoded().as_ref(), b"\x89PNG");
+        let (_, _, listed) = crate::body_of(&raw);
+        let shown: Vec<_> = listed.iter().map(|a| (a.filename.as_str(), a.inline)).collect();
+        assert_eq!(shown, [("image-1a2b.png", true), ("devis.pdf", false)]);
+
+        let resumed = crate::draft_of(&raw).unwrap();
+        let names: Vec<_> = resumed.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(
+            names,
+            ["image-1a2b.png", "devis.pdf"],
+            "le nom garde le lien avec le texte"
+        );
     }
 
     #[test]

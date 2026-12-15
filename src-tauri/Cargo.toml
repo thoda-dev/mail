@@ -40,6 +40,7 @@ tauri-plugin-opener = "2"
 keyring = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 mime_guess = "2"

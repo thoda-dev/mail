@@ -26,11 +26,21 @@ const backend = vi.hoisted(() => ({
   /** Échec au résultat incertain : l'identifiant revient quand même. */
   saveFailure: null as string | null,
   discarded: [] as [number, string][],
+  /** Images collées jusqu'ici, et collage retenu jusqu'à sa résolution. */
+  pastes: 0,
+  pasteGate: null as Promise<void> | null,
   /** La suppression d'un brouillon échoue (hors connexion) : partout, ou sur ce compte seulement. */
   discardFails: false as boolean | number,
   /** Brouillons du serveur, par identifiant SQLite du message. */
   serverDrafts: {} as Record<number, unknown>,
   opened: [] as number[],
+  /** Image allégée par `fitImage`, à la place de l'originale. */
+  fitted: null as Blob | null,
+}))
+
+vi.mock('~/utils/pastedImages', async original => ({
+  ...await original<typeof import('~/utils/pastedImages')>(),
+  fitImage: async (image: Blob) => backend.fitted ?? image,
 }))
 
 vi.mock('~/bindings', () => ({
@@ -66,6 +76,11 @@ vi.mock('~/bindings', () => ({
     },
     forwardDraft: async (message: number) => ({ accountId: 1, subject: `Tr : message ${message}`, body: '\n\n---------- Message transféré ----------\n> Bonjour', attachments: [{ path: '/cache/devis.pdf', name: 'devis.pdf', size: 1200 }] }),
     pickAttachments: async () => [{ path: '/Users/moi/devis.pdf', name: 'devis.pdf', size: 1200 }],
+    pasteImage: async (_data: string, mime: string) => {
+      await backend.pasteGate
+      const n = ++backend.pastes
+      return { path: `/cache/${n}`, name: `image-00000000000${n}.${mime.split('/')[1]}`, size: 4 }
+    },
     sendMessage: async (draft: unknown) => {
       await backend.gate
       if (backend.failure) throw backend.failure
@@ -85,6 +100,7 @@ describe('useComposerStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     backend.sent = []
+    backend.fitted = null
     backend.failure = null
     backend.warning = null
     backend.replyDrafts = 0
@@ -94,6 +110,8 @@ describe('useComposerStore', () => {
     backend.savedId = 'd1@exemple.fr'
     backend.saveFailure = null
     backend.discarded = []
+    backend.pastes = 0
+    backend.pasteGate = null
     backend.discardFails = false
     backend.serverDrafts = {}
     backend.opened = []
@@ -454,6 +472,17 @@ describe('useComposerStore', () => {
     await composer.loadReplyDraft(key, { message: 41, draftId: 'r@exemple.fr' })
     expect(composer.replies[key]!.body, 'ce qui est écrit reste').toBe('Je regarde, réponse demain')
     expect(backend.opened).toEqual([41])
+  })
+
+  it('un brouillon repris dans une réponse déjà affichée compte comme un nouveau contenu : la rédaction repart sans l’historique du précédent', async () => {
+    backend.serverDrafts[41] = { draftId: 'r@exemple.fr', accountId: 2, from: null, to: ['julien@exemple.fr'], cc: [], bcc: [], subject: 'Re: Fil', body: 'Je regarde', replyTo: 7, replyToHeader: 'm7@exemple.fr', attachments: [] }
+    const composer = useComposerStore()
+    const key = composer.reply(thread(2, 6, 7))!
+    const draft = composer.replies[key]!
+    expect(draft.loads).toBe(0)
+    await composer.loadReplyDraft(key, { message: 41, draftId: 'r@exemple.fr' })
+    expect(composer.replies[key]).toBe(draft)
+    expect(draft.loads).toBe(1)
   })
 
   it('un brouillon illisible un moment se redemande ensuite, et l’échec remonte', async () => {
@@ -913,6 +942,242 @@ describe('useComposerStore', () => {
     Object.assign(composer.fresh!, { to: ['julien@exemple.fr'] })
     await composer.send(composer.fresh!)
     expect(backend.sent).toMatchObject([{ body: '', attachments: ['/Users/moi/devis.pdf'] }])
+  })
+
+  it('une image collée prend la place réservée au collage, et ne part que si le texte l’affiche encore', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    const png = () => new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' })
+    draft.body = 'Voici\n![…](cid:pasting-1)\n![…](cid:pasting-2)\nMerci'
+    await composer.pasteImage(draft, png(), 'pasting-1', 'capture')
+    await composer.pasteImage(draft, png(), 'pasting-2', 'capture')
+    expect(draft.body).toBe('Voici\n![capture](cid:image-000000000001.png)\n![capture](cid:image-000000000002.png)\nMerci')
+    expect(draft.attachments.map(a => [a.name, a.pasted])).toEqual([['image-000000000001.png', true], ['image-000000000002.png', true]])
+    draft.body = 'Voici\n![capture](cid:image-000000000001.png)\nMerci'
+    Object.assign(draft, { to: ['julien@exemple.fr'] })
+    await composer.send(draft)
+    expect(backend.sent).toMatchObject([{ attachments: ['/cache/1'] }])
+  })
+
+  it('un fichier choisi part toujours, même nommé comme une image collée', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.attachments.push({ path: '/Users/moi/image-0123456789ab.png', name: 'image-0123456789ab.png', size: 4 })
+    Object.assign(draft, { to: ['julien@exemple.fr'], body: 'Ci-joint' })
+    await composer.send(draft)
+    expect(backend.sent).toMatchObject([{ attachments: ['/Users/moi/image-0123456789ab.png'] }])
+  })
+
+  it('pendant un collage, l’envoi attend : il partirait sans l’image', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    Object.assign(draft, { to: ['julien@exemple.fr'], body: 'Voici\n![…](cid:pasting-1)\n' })
+    let release!: () => void
+    backend.pasteGate = new Promise(resolve => (release = resolve))
+    const pasting = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    await Promise.resolve()
+    expect(draft.pasting).toBe(1)
+    await expect(composer.send(draft)).rejects.toThrow()
+    expect(backend.sent).toEqual([])
+    release()
+    await pasting
+    expect(draft.pasting).toBe(0)
+  })
+
+  it('quitter ou reprendre un autre brouillon attend la fin des collages : l’image est enregistrée', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = 'Voici\n![…](cid:pasting-1)\n'
+    let release!: () => void
+    backend.pasteGate = new Promise(resolve => (release = resolve))
+    const pasting = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    const flushing = composer.flushDrafts()
+    await Promise.resolve()
+    release()
+    await pasting
+    await flushing
+    expect(backend.saved.at(-1)?.body).toBe('Voici\n![capture](cid:image-000000000001.png)\n')
+
+    backend.serverDrafts[40] = { draftId: 'x@exemple.fr', accountId: 1, from: null, to: [], cc: [], bcc: [], subject: 'Autre', body: 'Autre', replyTo: null, replyToHeader: null, attachments: [] }
+    draft.body += 'Et encore\n![…](cid:pasting-2)\n'
+    backend.pasteGate = new Promise(resolve => (release = resolve))
+    const second = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-2', 'capture')
+    const resuming = composer.resumeNew(40, 'x@exemple.fr')
+    await Promise.resolve()
+    release()
+    await second
+    await resuming
+    expect(backend.saved.at(-1)?.body).toContain('![capture](cid:image-000000000002.png)')
+  })
+
+  it('un enregistrement demandé pendant un collage (rédaction fermée, autre fil) attend l’image', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    Object.assign(draft, { to: ['julien@exemple.fr'], body: 'Voici\n![…](cid:pasting-1)\n' })
+    let release!: () => void
+    backend.pasteGate = new Promise(resolve => (release = resolve))
+    const pasting = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    const saving = composer.saveDraft(draft)
+    await Promise.resolve()
+    release()
+    await pasting
+    await saving
+    expect(backend.saved.map(d => d.body)).toEqual(['Voici\n![capture](cid:image-000000000001.png)\n'])
+  })
+
+  it('une réponse réunie à une autre pendant un collage reçoit l’image', async () => {
+    const composer = useComposerStore()
+    const a = composer.replies[composer.reply(thread(2, 3))!]!
+    a.body = 'Réponse au fil A'
+    const b = composer.replies[composer.reply(thread(2, 5))!]!
+    b.body = 'Réponse au fil B\n![…](cid:pasting-1)'
+    let release!: () => void
+    backend.pasteGate = new Promise(resolve => (release = resolve))
+    const pasting = composer.pasteImage(b, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    await Promise.resolve()
+
+    const kept = composer.replies[composer.reply(thread(2, 3, 5, 8))!]!
+    expect(kept.pasting, 'l’envoi attend toujours').toBe(1)
+    release()
+    await pasting
+    expect(kept.body).toBe('Réponse au fil A\n\nRéponse au fil B\n![capture](cid:image-000000000001.png)')
+    expect(kept.attachments.map(f => f.name)).toEqual(['image-000000000001.png'])
+    expect(kept.pasting).toBe(0)
+  })
+
+  it('retirer une image collée l’enlève du texte, sous toutes ses formes, puis du message ; encore citée, elle reste', () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.attachments.push({ path: '/cache/1', name: 'image-000000000001.png', size: 4, pasted: true })
+    draft.body = 'Voici ![capture][c]\n\n[c]: cid:image-000000000001.png\n'
+    expect(composer.detach(draft, '/cache/1')).toBe(true)
+    expect(draft.body).toBe('Voici \n\n')
+    // Le fichier reste au brouillon, sans partir : une annulation peut ramener l'image dans le texte.
+    expect(draft.attachments.map(f => f.path)).toEqual(['/cache/1'])
+
+    draft.attachments.push({ path: '/cache/2', name: 'image-000000000002.png', size: 4, pasted: true })
+    draft.body = 'Voir [le lien](cid:image-000000000002.png)'
+    expect(composer.detach(draft, '/cache/2')).toBe(false)
+    expect(draft.attachments.map(f => f.path)).toEqual(['/cache/1', '/cache/2'])
+  })
+
+  it('une image retirée puis ramenée par une annulation repart avec son fichier', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    const body = 'Voici\n![capture](cid:image-000000000001.png)\n'
+    draft.attachments.push({ path: '/cache/1', name: 'image-000000000001.png', size: 4, pasted: true })
+    Object.assign(draft, { to: ['julien@exemple.fr'], body })
+    composer.detach(draft, '/cache/1')
+    expect(draft.body).toBe('Voici\n')
+    draft.body = body
+    await composer.send(draft)
+    expect(backend.sent).toMatchObject([{ attachments: ['/cache/1'] }])
+  })
+
+  it('une image collée puis retirée ne laisse rien à garder', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = '![…](cid:pasting-1)\n'
+    await composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    composer.detach(draft, draft.attachments[0]!.path)
+    expect(draft.body.trim()).toBe('')
+    await composer.flushDrafts()
+    expect(backend.saved).toEqual([])
+  })
+
+  it('un enregistrement attend aussi un collage commencé pendant qu’il attendait', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    const ticks = () => new Promise(resolve => setTimeout(resolve, 0))
+    Object.assign(draft, { to: ['julien@exemple.fr'], body: 'Voici\n![…](cid:pasting-1)\n' })
+    let first!: () => void
+    backend.pasteGate = new Promise(resolve => (first = resolve))
+    const pasting = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    await ticks()
+    const saving = composer.saveDraft(draft)
+    await ticks()
+    let second!: () => void
+    backend.pasteGate = new Promise(resolve => (second = resolve))
+    draft.body += '![…](cid:pasting-2)\n'
+    const again = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-2', 'capture')
+    await ticks()
+    first()
+    await pasting
+    await ticks()
+    expect(backend.saved, 'pas sans la seconde image').toEqual([])
+    second()
+    await again
+    await saving
+    expect(backend.saved.map(d => d.body)).toEqual(['Voici\n![capture](cid:image-000000000001.png)\n![capture](cid:image-000000000002.png)\n'])
+  })
+
+  it('l’éditeur reçoit l’image telle qu’elle part, allégée s’il le faut, pour son aperçu', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = '![…](cid:pasting-1)'
+    backend.fitted = new Blob([new Uint8Array([0xFF, 0xD8])], { type: 'image/jpeg' })
+    const shown: unknown[] = []
+    await composer.pasteImage(draft, new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' }), 'pasting-1', 'capture', (_target, _place, name, image) => shown.push([name, image]))
+    expect(shown).toEqual([['image-000000000001.jpeg', backend.fitted]])
+  })
+
+  it('une image trop lourde pour être affichée (GIF animé) n’est pas collée, et le dit', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = 'Voici\n![…](cid:pasting-1)\nMerci'
+    backend.fitted = new Blob([new Uint8Array(3 * 1024 * 1024)], { type: 'image/gif' })
+    await expect(composer.pasteImage(draft, backend.fitted, 'pasting-1', 'capture')).rejects.toThrow(/3 Mo/)
+    expect(draft.body).toBe('Voici\nMerci')
+    expect(draft.attachments).toEqual([])
+    expect(backend.pastes).toBe(0)
+  })
+
+  it('un collage qui échoue retire sa place réservée', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = 'Voici\n![…](cid:pasting-1)\nMerci'
+    backend.pasteGate = Promise.reject(new Error('Image illisible'))
+    await expect(composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')).rejects.toThrow(/illisible/)
+    expect(draft.body).toBe('Voici\nMerci')
+    expect(draft.attachments).toEqual([])
+    expect(draft.pasting).toBe(0)
+  })
+
+  it('l’éditeur qui affiche le brouillon règle la place réservée avant le texte, réussite comme échec', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = '![…](cid:pasting-1)\n![…](cid:pasting-2)'
+    const settled: unknown[] = []
+    // L'éditeur fait lui-même le remplacement : le texte qu'il renvoie est déjà à jour.
+    const settle = (target: typeof draft, place: string, name: string | null) => {
+      settled.push([target === draft, place, name, target.attachments.length])
+      target.body = target.body.replace(`![…](cid:${place})`, name ? `![capture](cid:${name})` : '')
+    }
+    await composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture', settle)
+    backend.pasteGate = Promise.reject(new Error('Image illisible'))
+    await expect(composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-2', 'capture', settle)).rejects.toThrow(/illisible/)
+    expect(settled).toEqual([[true, 'pasting-1', 'image-000000000001.png', 1], [true, 'pasting-2', null, 1]])
+    expect(draft.body).toBe('![capture](cid:image-000000000001.png)\n')
+  })
+
+  it('un brouillon repris reconnaît ses images collées à leur place dans le texte', async () => {
+    backend.serverDrafts[40] = { draftId: 'x@exemple.fr', accountId: 1, from: null, to: [], cc: [], bcc: [], subject: 'Projet', body: 'Voici\n![capture](cid:image-0123456789ab.png)', replyTo: null, replyToHeader: null, attachments: [{ path: '/cache/a/image-0123456789ab.png', name: 'image-0123456789ab.png', size: 4 }, { path: '/cache/a/devis.pdf', name: 'devis.pdf', size: 4 }] }
+    const composer = useComposerStore()
+    await composer.resumeNew(40, 'x@exemple.fr')
+    expect(composer.fresh!.attachments.map(a => [a.name, a.pasted ?? false])).toEqual([['image-0123456789ab.png', true], ['devis.pdf', false]])
   })
 
   it('ce qui change pendant l’envoi n’est pas effacé avec le message parti', async () => {

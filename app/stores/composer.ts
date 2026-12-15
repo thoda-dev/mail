@@ -3,6 +3,8 @@ import { defineStore } from 'pinia'
 import { commands } from '~/bindings'
 import type { PickedFile, ResumedDraft_Serialize, ThreadDraft } from '~/bindings'
 import { formatAddress } from '~/utils/address'
+import { formatSize } from '~/utils/attachment'
+import { MAX_INLINE_IMAGE, fitImage, keptAttachments, markPasted, pastedIn, removeImage, swapImage, toBase64 } from '~/utils/pastedImages'
 import { t } from '~/i18n'
 import { useMailStore } from './mail'
 
@@ -24,7 +26,12 @@ export type ComposeDraft = {
   ready: boolean
   /** Réponse : messages de son fil, vus à son dernier affichage. Elle est retrouvée par leur `Message-ID`, pas par l'identifiant SQLite du fil. */
   thread: { id: number, messageId: string }[]
-  attachments: PickedFile[]
+  /** `pasted` : image collée dans le texte, qui ne part que si le texte l'affiche. */
+  attachments: DraftFile[]
+  /** Images en cours de collage : l'envoi attend qu'elles soient prêtes. */
+  pasting: number
+  /** Contenus repris du serveur à la place du précédent : l'éditeur repart à chaque fois, sans l'historique d'annulation de l'ancien texte. */
+  loads: number
   /** Brouillon rangé sur le serveur (son `Message-ID`) : remplacé à chaque enregistrement, retiré à l'envoi. */
   draftId: string | null
   /** Compte où ce brouillon est rangé : changer de compte d'envoi l'y laisse jusqu'au prochain enregistrement. */
@@ -50,18 +57,21 @@ const notKeptMessage = () => t('composer.store.notKept')
 /** Au-delà, la plupart des serveurs refusent le message. */
 export const MAX_ATTACHMENTS = 25 * 1024 * 1024
 
+/** Pièce jointe d'un brouillon. */
+export type DraftFile = PickedFile & { pasted?: boolean }
+
 export function emptyDraft(accountId: number | null): ComposeDraft {
-  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], thread: [], draftId: null, draftAccount: null, savedAt: null, saveError: null }
+  return { accountId, from: null, to: [], cc: [], bcc: [], subject: '', body: '', replyTo: null, replyToHeader: null, ready: true, attachments: [], pasting: 0, loads: 0, thread: [], draftId: null, draftAccount: null, savedAt: null, saveError: null }
 }
 
 /** Brouillon relu sur le serveur, en rédaction. */
 function fromResumed(d: ResumedDraft_Serialize): ComposeDraft {
-  return { ...emptyDraft(d.accountId), from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, replyTo: d.replyTo, replyToHeader: d.replyToHeader, attachments: d.attachments, draftId: d.draftId, draftAccount: d.accountId }
+  return { ...emptyDraft(d.accountId), from: d.from, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, replyTo: d.replyTo, replyToHeader: d.replyToHeader, attachments: markPasted(d.body, d.attachments), draftId: d.draftId, draftAccount: d.accountId }
 }
 
 /** Quelque chose mérite d'être gardé. */
 function hasContent(d: ComposeDraft): boolean {
-  return d.body.trim() !== '' || d.subject.trim() !== '' || d.to.length + d.cc.length + d.bcc.length > 0 || d.attachments.length > 0
+  return d.body.trim() !== '' || d.subject.trim() !== '' || d.to.length + d.cc.length + d.bcc.length > 0 || keptAttachments(d.body, d.attachments).length > 0
 }
 
 /** Ce que le backend reçoit d'un brouillon, copié : il ne bouge plus pendant l'envoi. */
@@ -76,7 +86,7 @@ function toSend(draft: ComposeDraft, accountId: number) {
     body: draft.body,
     replyTo: draft.replyTo,
     replyToHeader: draft.replyToHeader,
-    attachments: draft.attachments.map(a => a.path),
+    attachments: keptAttachments(draft.body, draft.attachments).map(a => a.path),
     draftId: draft.draftId,
   }
 }
@@ -201,7 +211,8 @@ export const useComposerStore = defineStore('composer', () => {
   /** Range le brouillon sur le serveur s'il a changé depuis son dernier enregistrement. Un échec reste noté sur le brouillon ; le suivant réessaie. */
   function saveDraft(draft: ComposeDraft): Promise<void> {
     if (finished.has(draft) || sendingDrafts.has(draft)) return Promise.resolve()
-    const next = (inFlight.get(draft) ?? Promise.resolve()).then(() => persist(draft))
+    // Un collage en cours : sans l'attendre, le serveur garderait sa place réservée, sans l'image.
+    const next = (inFlight.get(draft) ?? Promise.resolve()).then(() => pastesDone(draft)).then(() => persist(draft))
     inFlight.set(draft, next)
     void next.finally(() => {
       if (inFlight.get(draft) === next) inFlight.delete(draft)
@@ -337,14 +348,17 @@ export const useComposerStore = defineStore('composer', () => {
   /** Rangé partout, flush compris : à la fermeture de l'appli, ce qui attend encore son enregistrement automatique. Renvoie le nombre de brouillons qui n'ont pas pu être rangés. */
   async function flushDrafts(): Promise<number> {
     const drafts = [fresh.value, ...Object.values(replies.value)].filter((d): d is ComposeDraft => d !== null)
-    await Promise.all(drafts.map(d => saveDraft(d)))
+    await Promise.all(drafts.map(async (d) => {
+      await pastesDone(d)
+      await saveDraft(d)
+    }))
     // Ceux qui n'ont pas pu l'être : leur version courante n'est pas sur le serveur.
     return drafts.filter(d => d.saveError !== null && !keptOnServer(d)).length
   }
 
   /** Quelque chose a été écrit, au-delà de ce que la réponse a préparé d'office. */
   function written(draft: ComposeDraft): boolean {
-    if (draft.body.trim() !== '' || draft.attachments.length > 0 || draft.bcc.length > 0) return true
+    if (draft.body.trim() !== '' || keptAttachments(draft.body, draft.attachments).length > 0 || draft.bcc.length > 0) return true
     return hasContent(draft) && preparedFields.get(draft) !== preparedOf(draft)
   }
 
@@ -353,8 +367,42 @@ export const useComposerStore = defineStore('composer', () => {
     return draft.draftId !== null && draft.accountId !== null && draft.draftAccount === draft.accountId && lastSaved.get(draft) === contentOf(draft, draft.accountId)
   }
 
+  /** Collages en cours, par brouillon : un enregistrement avant de le quitter (fermeture, autre brouillon) les attend, sinon il ne garderait que la place réservée. */
+  const pastes = new WeakMap<ComposeDraft, Set<Promise<unknown>>>()
+  function pendingPastes(draft: ComposeDraft): Set<Promise<unknown>> {
+    const pending = pastes.get(draft) ?? new Set()
+    pastes.set(draft, pending)
+    return pending
+  }
+  /** Jusqu'au dernier : un collage commencé pendant l'attente est attendu aussi. */
+  async function pastesDone(draft: ComposeDraft) {
+    const awaited = new Set<Promise<unknown>>()
+    for (;;) {
+      const pending = [...(pastes.get(followed(draft)) ?? []), ...(pastes.get(draft) ?? [])].filter(p => !awaited.has(p))
+      if (!pending.length) return
+      pending.forEach(p => awaited.add(p))
+      await Promise.allSettled(pending)
+    }
+  }
+
+  /** Réponse réunie à une autre : le brouillon qui l'a absorbée. */
+  const absorbedInto = new WeakMap<ComposeDraft, ComposeDraft>()
+  function followed(draft: ComposeDraft): ComposeDraft {
+    let current = draft
+    while (absorbedInto.has(current)) current = absorbedInto.get(current)!
+    return current
+  }
+
+  /** Les collages en cours de la réponse absorbée finissent dans celle qui la garde, et son envoi les attend. */
+  function followPastes(kept: ComposeDraft, absorbed: ComposeDraft) {
+    absorbedInto.set(absorbed, kept)
+    kept.pasting += absorbed.pasting
+    for (const work of pastes.get(absorbed) ?? []) pendingPastes(kept).add(work)
+  }
+
   /** Range le brouillon avant de le remplacer par un autre ; s'il n'a pas pu l'être, il reste. */
   async function keepBeforeReplacing(draft: ComposeDraft) {
+    await pastesDone(draft)
     if (!written(draft) && draft.draftId === null) return
     await saveDraft(draft)
     if (!keptOnServer(draft)) throw new Error(draft.saveError ? t('composer.store.notSavedOpenWhy', { reason: draft.saveError }) : t('composer.store.notSavedOpen'))
@@ -460,6 +508,7 @@ export const useComposerStore = defineStore('composer', () => {
     if (current !== draft || (options.replace ? !untouched(current) && !keptOnServer(current) : !untouched(current))) return
     const target = current.thread.find(m => m.messageId === resumed.replyToHeader)
     Object.assign(current, {
+      loads: current.loads + 1,
       draftId: resumed.draftId,
       draftAccount: resumed.accountId,
       from: resumed.from,
@@ -468,7 +517,7 @@ export const useComposerStore = defineStore('composer', () => {
       bcc: resumed.bcc,
       subject: resumed.subject,
       body: resumed.body,
-      attachments: resumed.attachments,
+      attachments: markPasted(resumed.body, resumed.attachments),
       // Le message auquel il répondait a disparu : plus de cible, les destinataires se prépareront de nouveau.
       ...(target ? { replyTo: target.id, replyToHeader: target.messageId, ready: true } : { replyTo: null, replyToHeader: null, ready: false }),
     })
@@ -503,7 +552,10 @@ export const useComposerStore = defineStore('composer', () => {
       kept.body = drafts.map(d => d.body.trim()).filter(Boolean).join('\n\n')
       for (const d of drafts) {
         kept.attachments.push(...d.attachments.filter(a => !kept.attachments.some(k => k.path === a.path)))
-        if (d !== kept) absorb(kept, d)
+        if (d !== kept) {
+          followPastes(kept, d)
+          absorb(kept, d)
+        }
       }
       replies.value = Object.fromEntries(Object.entries(replies.value).filter(([k]) => k === key || !found.includes(k)))
     }
@@ -571,9 +623,63 @@ export const useComposerStore = defineStore('composer', () => {
     }
   }
 
+  /** Retire une pièce jointe ; une image collée part d'abord du texte. Si le texte la cite encore autrement (un lien…), elle reste jointe plutôt que d'arriver cassée : renvoie `false`. Une image collée garde son fichier au brouillon, sans qu'il parte (`keptAttachments`) : une annulation la ramène entière. */
+  function detach(draft: ComposeDraft, path: string): boolean {
+    const file = draft.attachments.find(a => a.path === path)
+    if (!file) return true
+    if (pastedIn(draft.body, file.name)) draft.body = removeImage(draft.body, file.name)
+    if (pastedIn(draft.body, file.name)) return false
+    if (!file.pasted) draft.attachments = draft.attachments.filter(a => a.path !== path)
+    return true
+  }
+
+  /** Image collée dans le texte : jointe au brouillon sous un nom unique, qui remplace dans le texte la place réservée au collage (`placeholder`). L'envoi attend la fin du collage ; un échec retire la place réservée. */
+  /** Colle une image à la place réservée `placeholder`. `settle` : l'éditeur qui affiche le brouillon y place lui-même l'image (`name`), ou la retire (`null`), avant que le texte ne soit repris ici. */
+  async function pasteImage(draft: ComposeDraft, image: Blob, placeholder: string, alt: string, settle?: Settle) {
+    const work = paste(draft, image, placeholder, alt, settle)
+    pendingPastes(draft).add(work)
+    try {
+      return await work
+    }
+    finally {
+      pendingPastes(followed(draft)).delete(work)
+    }
+  }
+
+  /** `image` : le fichier tel qu'il part (allégé par `fitImage`), pour l'aperçu. */
+  type Settle = (target: ComposeDraft, placeholder: string, name: string | null, image?: Blob) => void
+
+  /** Le collage s'applique au brouillon tel qu'il est à sa fin : celui qui a absorbé le sien, s'il a été réuni à un autre entre-temps. */
+  async function paste(draft: ComposeDraft, image: Blob, placeholder: string, alt: string, settle?: Settle) {
+    draft.pasting++
+    try {
+      // Trop lourde pour être affichée par le lecteur d'un destinataire, elle est allégée ; l'envoi l'attend, comme le reste du collage.
+      const fitted = await fitImage(image)
+      // Trop lourde malgré tout (GIF animé) : le lecteur d'un destinataire ne l'afficherait pas.
+      if (fitted.size > MAX_INLINE_IMAGE) throw new Error(t('composer.store.imageTooBig', { size: formatSize(fitted.size), max: formatSize(MAX_INLINE_IMAGE) }))
+      const file = await commands.pasteImage(toBase64(new Uint8Array(await fitted.arrayBuffer())), fitted.type)
+      const target = followed(draft)
+      target.attachments.push({ ...file, pasted: true })
+      settle?.(target, placeholder, file.name, fitted)
+      const swapped = swapImage(target.body, placeholder, alt, file.name)
+      if (swapped) target.body = swapped.body
+      return { file, swapped }
+    }
+    catch (e) {
+      const target = followed(draft)
+      settle?.(target, placeholder, null)
+      target.body = removeImage(target.body, placeholder)
+      throw e
+    }
+    finally {
+      followed(draft).pasting--
+    }
+  }
+
   /** Envoie le brouillon. Il disparaît une fois parti, sauf s'il a changé pendant l'envoi : ce qui n'est pas parti reste. En cas d'échec, il reste tel quel et l'erreur remonte. */
   /** Envoie le brouillon. Renvoie ce qu'il faut signaler malgré l'envoi réussi (copie non rangée dans Envoyés…). */
   async function send(draft: ComposeDraft): Promise<string | null> {
+    if (draft.pasting > 0) throw new Error(t('composer.pastingImage'))
     const accountId = draft.accountId
     if (sending.value || accountId === null) return null
     sending.value = true
@@ -639,5 +745,5 @@ export const useComposerStore = defineStore('composer', () => {
     }
   })
 
-  return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, discardReply, reply, prepareReply, attach, send, forward, saveDraft, flushDrafts, resumeNew, loadReplyDraft, chosenReply, shownReply }
+  return { composingNew, fresh, replies, sending, replyRequests, openNew, closeNew, discardNew, discardReply, reply, prepareReply, attach, detach, pasteImage, send, forward, saveDraft, flushDrafts, resumeNew, loadReplyDraft, chosenReply, shownReply }
 })
