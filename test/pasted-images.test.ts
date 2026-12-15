@@ -18,6 +18,10 @@ describe('images collées dans le texte', () => {
     expect(removeImage(body, 'image-1.png')).toBe('Avant\nAprès')
     expect(removeImage('Voir ![x](cid:image-1.png) ici', 'image-1.png')).toBe('Voir  ici')
     expect(removeImage('Avant\n![x](<cid:image-1.png> "Capture")\nAprès', 'image-1.png')).toBe('Avant\nAprès')
+    const sized = 'Avant\n<img src="cid:image-1.png" alt="x" width="320">\nAprès <img src="cid:image-1.png" alt="x" width="80"> fin'
+    expect(pastedIn(sized, 'image-1.png')).toBe(true)
+    expect(removeImage(sized, 'image-1.png')).toBe('Avant\nAprès  fin')
+    expect(removeImage('Avant\n\n<img src="cid:image-1.png" alt="x" width="120">\\\nsuite', 'image-1.png'), 'avec le retour à la ligne écrit pour elle').toBe('Avant\n\nsuite')
     const byReference = 'Avant\n![capture][c]\nAprès ![c] et ![c][]\n\n[C]: <cid:image-1.png> "Capture"\n'
     expect(removeImage(byReference, 'image-1.png')).toBe('Avant\nAprès  et \n\n')
     expect(pastedIn(removeImage(byReference, 'image-1.png'), 'image-1.png')).toBe(false)

@@ -15,13 +15,15 @@ export function pastedIn(body: string, name: string): boolean {
   return new RegExp(`cid:${escapeRegExp(name)}(?![\\w.-])`).test(body)
 }
 
-/** Retire l'image `name` du texte, avec sa ligne si elle y était seule : écrite en ligne (destination entre chevrons et titre compris) ou par référence (`![texte][c]`, `![c][]`, `![c]`, avec sa définition `[c]: cid:name`). Un lien ou une simple mention reste : le fichier, toujours cité, reste joint. */
+/** Retire l'image `name` du texte, avec sa ligne si elle y était seule : écrite en ligne (destination entre chevrons et titre compris), à sa largeur (`<img src="cid:name" … width>`, avec le `\` qui la suit) ou par référence (`![texte][c]`, `![c][]`, `![c]`, avec sa définition `[c]: cid:name`). Un lien ou une simple mention reste : le fichier, toujours cité, reste joint. */
 export function removeImage(body: string, name: string): string {
   const destination = `<?cid:${escapeRegExp(name)}>?(?:\\s+(?:"[^"\\n]*"|'[^'\\n]*'|\\([^)\\n]*\\)))?`
   const definition = `^ {0,3}\\[([^\\]\\n]+)\\]:[ \\t]*${destination}[ \\t]*(?:\\n|$)`
   const labels = [...body.matchAll(new RegExp(definition, 'gim'))].map(m => escapeRegExp(m[1]!))
   const forms = [
     `!\\[[^\\]\\n]*\\]\\(${destination}\\)`,
+    // Avec le `\\` écrit pour elle en tête de paragraphe : un retour à la ligne qui n'a plus de raison d'être.
+    `<img\\s+src="cid:${escapeRegExp(name)}"[^>\\n]*>(?:\\\\(?=\\n))?`,
     ...labels.flatMap(label => [`!\\[[^\\]\\n]*\\]\\[${label}\\]`, `!\\[${label}\\]\\[\\]`, `!\\[${label}\\](?![[(:])`]),
   ]
   let text = body

@@ -2,7 +2,7 @@
 import type { EditorToolbarItem } from '@nuxt/ui'
 import type { Editor } from '@tiptap/core'
 import { useI18n } from 'vue-i18n'
-import { insertPlaceholders, mailExtensions, mailMarkdown, settlePlaceholder, starterKit } from '~/utils/mailEditor'
+import { alignmentAt, insertPlaceholders, mailExtensions, mailMarkdown, settlePlaceholder, starterKit } from '~/utils/mailEditor'
 
 /** Éditeur visuel de la rédaction. Il lit et écrit le Markdown du brouillon : passer au champ Markdown ne change rien au message. */
 const props = defineProps<{
@@ -33,6 +33,15 @@ const extensions = mailExtensions({
 function toolbar(editor: Editor): EditorToolbarItem[][] {
   const run = (command: (chain: ReturnType<Editor['chain']>) => ReturnType<Editor['chain']>) => () => command(editor.chain().focus()).run()
   const inTable = editor.isActive('table')
+  // Le bloc du curseur, même quand une image y est sélectionnée : l'aligner aligne l'image.
+  const alignment = alignmentAt(editor.state.selection)
+  const align = (value: 'left' | 'center' | 'right', icon: string, label: string): EditorToolbarItem => ({
+    icon,
+    tooltip: { text: t(label) },
+    active: alignment === value,
+    disabled: alignment === null,
+    onClick: run(c => (value === 'left' ? c.unsetTextAlign() : c.setTextAlign(value))),
+  })
   return [
     [{
       icon: 'i-lucide-heading',
@@ -55,6 +64,11 @@ function toolbar(editor: Editor): EditorToolbarItem[][] {
       { kind: 'bulletList', icon: 'i-lucide-list', tooltip: { text: t('composer.editor.bulletList') } },
       { kind: 'orderedList', icon: 'i-lucide-list-ordered', tooltip: { text: t('composer.editor.orderedList') } },
       { kind: 'taskList', icon: 'i-lucide-list-checks', tooltip: { text: t('composer.editor.taskList') } },
+    ],
+    [
+      align('left', 'i-lucide-align-left', 'composer.editor.alignLeft'),
+      align('center', 'i-lucide-align-center', 'composer.editor.alignCenter'),
+      align('right', 'i-lucide-align-right', 'composer.editor.alignRight'),
     ],
     [
       { slot: 'link' as const },
@@ -120,7 +134,10 @@ defineExpose({ focus, focused: () => root.value?.editor?.isFocused ?? false, set
         '[&_th]:bg-elevated [&_th]:font-semibold [&_th]:text-start [&_.selectedCell]:bg-primary/10',
         '[&_ul[data-type=taskList]]:list-none [&_ul[data-type=taskList]]:ps-1 [&_ul[data-type=taskList]>li]:flex [&_ul[data-type=taskList]>li]:items-start [&_ul[data-type=taskList]>li]:gap-2 [&_ul[data-type=taskList]>li>label]:mt-1 [&_ul[data-type=taskList]>li>div]:flex-1',
         '[&_[data-html-block]]:whitespace-pre-wrap',
-        '[&_img[data-remote]]:rounded-sm [&_img[data-remote]]:border [&_img[data-remote]]:border-dashed [&_img[data-remote]]:border-accented [&_img[data-remote]]:px-1 [&_img[data-remote]]:text-muted [&_img]:inline-block [&_img]:max-h-96 [&_img[data-pending]]:h-16 [&_img[data-pending]]:w-24 [&_img[data-pending]]:bg-elevated [&_img[data-pending]]:animate-pulse',
+        '[&_[data-resize-handle]]:size-2.5 [&_[data-resize-handle]]:-m-1 [&_[data-resize-handle]]:rounded-full [&_[data-resize-handle]]:bg-primary [&_[data-resize-handle]]:ring-2 [&_[data-resize-handle]]:ring-(--ui-bg) [&_[data-resize-handle]]:opacity-0 [&_[data-resize-handle]]:transition-opacity',
+        '[&_[data-resize-handle=bottom-left]]:cursor-nesw-resize [&_[data-resize-handle=top-right]]:cursor-nesw-resize [&_[data-resize-handle=top-left]]:cursor-nwse-resize [&_[data-resize-handle=bottom-right]]:cursor-nwse-resize',
+        '[&_[data-resize-container]:hover_[data-resize-handle]]:opacity-100 [&_.ProseMirror-selectednode_[data-resize-handle]]:opacity-100 [&_[data-resize-state=true]_[data-resize-handle]]:opacity-100 [&_.ProseMirror-selectednode_img]:outline-2 [&_.ProseMirror-selectednode_img]:outline-primary',
+        '[&_img[data-remote]]:rounded-sm [&_img[data-remote]]:border [&_img[data-remote]]:border-dashed [&_img[data-remote]]:border-accented [&_img[data-remote]]:px-1 [&_img[data-remote]]:text-muted [&_img]:inline-block [&_img]:max-w-full [&_img:not([style*=width])]:max-h-96 [&_img[data-pending]]:h-16 [&_img[data-pending]]:w-24 [&_img[data-pending]]:bg-elevated [&_img[data-pending]]:animate-pulse',
       ],
     }"
     @focus="emit('focus')"

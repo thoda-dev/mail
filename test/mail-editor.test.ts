@@ -119,6 +119,111 @@ describe('début de ligne', () => {
   })
 })
 
+describe('alignement et taille des images', () => {
+  it('un paragraphe aligné s’écrit dans un bloc <div align>, et se relit', () => {
+    const md = 'Avant\n\n<div align="center">\n\n![capture](cid:image-1.png)\n\n</div>\n\nAprès'
+    const e = editor(md)
+    expect(e.state.doc.child(1).attrs.textAlign).toBe('center')
+    expect(e.getMarkdown().trimEnd()).toBe(md)
+    e.chain().setTextSelection(2).setTextAlign('right').run()
+    expect(e.getMarkdown()).toMatch(/^<div align="right">\n\nAvant\n\n<\/div>\n\n/)
+  })
+
+  it('une image redimensionnée et centrée garde sa largeur', () => {
+    const md = '<div align="center">\n\n<img src="cid:image-1.png" alt="capture" width="215">\n\n</div>\n\nSuite'
+    const e = editor(md)
+    expect(e.state.doc.child(0).attrs.textAlign).toBe('center')
+    expect(e.state.doc.child(0).child(0).attrs.width).toBe(215)
+    expect(e.view.dom.querySelector<HTMLImageElement>('img.mail-image')!.style.width).toBe('215px')
+    expect(e.getMarkdown().trimEnd()).toBe(md)
+  })
+
+  it('un titre aussi', () => {
+    const md = '<div align="right">\n\n# Titre\n\n</div>'
+    const e = editor(md)
+    expect(e.state.doc.child(0).type.name).toBe('heading')
+    expect(e.getMarkdown().trimEnd()).toBe(md)
+  })
+
+  it('seul un paragraphe hors liste ou tableau s’aligne : le message ne saurait pas aligner le reste', () => {
+    const e = editor('- un')
+    e.chain().setTextSelection(4).setTextAlign('center').run()
+    expect(e.getMarkdown().trimEnd()).toBe('- un')
+    expect(e.state.doc.firstChild!.firstChild!.firstChild!.attrs.textAlign).toBeNull()
+  })
+
+  it('une conversion en liste annulée rend au paragraphe son alignement', () => {
+    const e = editor('<div align="center">\n\nTexte\n\n</div>')
+    e.chain().setTextSelection(2).toggleBulletList().run()
+    expect(e.state.doc.firstChild!.firstChild!.firstChild!.attrs.textAlign).toBeNull()
+    e.commands.undo()
+    expect(e.state.doc.child(0).type.name).toBe('paragraph')
+    expect(e.state.doc.child(0).attrs.textAlign).toBe('center')
+  })
+
+  it('une image collée garde sa largeur, seule ou dans une ligne', () => {
+    const md = '<img src="cid:image-1.png" alt="capture &quot;1&quot;" width="320">\n\nFin <img src="cid:image-2.png" alt="b" width="80"> ici'
+    const e = editor(md)
+    const images = e.view.dom.querySelectorAll<HTMLImageElement>('img.mail-image')
+    expect(images).toHaveLength(2)
+    expect(images[0]!.style.width).toBe('320px')
+    expect(images[0]!.alt).toBe('capture "1"')
+    expect(e.getMarkdown().trimEnd()).toBe(md)
+  })
+
+  it('une annulation après un redimensionnement rend à l’image ses proportions', () => {
+    const e = editor('<img src="cid:image-1.png" alt="capture" width="200">')
+    const img = e.view.dom.querySelector<HTMLImageElement>('img.mail-image')!
+    // Comme pendant un glissement : la vue fixe aussi la hauteur.
+    img.style.height = '150px'
+    e.view.dispatch(e.state.tr.setNodeMarkup(1, undefined, { ...e.state.doc.child(0).child(0).attrs, width: 300 }))
+    e.commands.undo()
+    expect(img.style.width).toBe('200px')
+    expect(img.style.height).toBe('')
+  })
+
+  it('redimensionnée, une image collée prend la forme <img width> ; une image distante n’a pas de largeur', () => {
+    const e = editor('![capture](cid:image-1.png)\n\n![pixel](https://suivi.exemple/p.gif)')
+    e.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'image') e.view.dispatch(e.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, width: 200 }))
+    })
+    expect(e.getMarkdown().trimEnd()).toBe('<img src="cid:image-1.png" alt="capture" width="200">\n\n![pixel](https://suivi.exemple/p.gif)')
+  })
+
+  it.each([['  \n'], ['\n']])('redimensionnée en tête de paragraphe avant un retour à la ligne (%j), elle reste une image, et la suite du texte aussi', (end) => {
+    const e = editor(`![capture](cid:image-1.png)${end}suite`)
+    e.view.dispatch(e.state.tr.setNodeMarkup(1, undefined, { ...e.state.doc.child(0).child(0).attrs, width: 120 }))
+    const md = '<img src="cid:image-1.png" alt="capture" width="120">\\\nsuite'
+    expect(e.getMarkdown()).toBe(md)
+    const reread = editor(md)
+    expect(reread.state.doc.child(0).type.name).toBe('paragraph')
+    expect(reread.state.doc.child(0).child(0).attrs.width).toBe(120)
+    expect(reread.getMarkdown()).toBe(md)
+  })
+
+  it.each([[' '], ['   '], ['\n'], ['\n  ']])('précédée de %j dans son paragraphe, elle reste une image avant un retour à la ligne', (prefix) => {
+    const e = editor('')
+    const image = { type: 'image', attrs: { src: 'cid:x.png', alt: 'x', width: 100 } }
+    e.commands.setContent({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: prefix }, image, { type: 'hardBreak' }, { type: 'text', text: 'suite' }] }] })
+    const reread = editor(e.getMarkdown())
+    const images: number[] = []
+    reread.state.doc.descendants((node) => {
+      if (node.type.name === 'image') images.push(node.attrs.width)
+    })
+    expect(images).toEqual([100])
+    expect(reread.state.doc.textContent).toContain('suite')
+    expect(reread.state.doc.textContent).not.toContain('<img')
+  })
+
+  it('le même HTML tapé comme du texte reste du texte, et un autre alignement aussi', () => {
+    const e = editor('')
+    e.commands.insertContent({ type: 'text', text: 'voir <img src="cid:x.png" alt="" width="3"> et </div>' })
+    expect(e.getMarkdown()).toBe('voir \\<img src="cid:x.png" alt="" width="3"> et \\</div>')
+    const middle = editor('<div align="middle">\n\nx\n\n</div>')
+    expect(middle.state.doc.child(0).type.name).toBe('htmlBlock')
+  })
+})
+
 describe('listes de tâches', () => {
   it('gardent leurs cases et leur état', () => {
     const md = '- [x] terminé\n- [ ] à faire'

@@ -1,12 +1,14 @@
-import { Extension, Node, mergeAttributes, textblockTypeInputRule } from '@tiptap/core'
-import type { Editor, JSONContent } from '@tiptap/core'
+import { Extension, Node, ResizableNodeView, mergeAttributes, textblockTypeInputRule } from '@tiptap/core'
+import type { Editor, JSONContent, MarkdownRendererHelpers, RenderContext } from '@tiptap/core'
+import Heading from '@tiptap/extension-heading'
 import Image from '@tiptap/extension-image'
+import TextAlign from '@tiptap/extension-text-align'
 import type { ImageOptions } from '@tiptap/extension-image'
 import Paragraph from '@tiptap/extension-paragraph'
 import { TaskItem, TaskList } from '@tiptap/extension-list'
 import { TableKit } from '@tiptap/extension-table'
 import { Plugin, TextSelection } from '@tiptap/pm/state'
-import type { Transaction } from '@tiptap/pm/state'
+import type { Selection, Transaction } from '@tiptap/pm/state'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { MarkdownExtensionOptions } from '@tiptap/markdown'
 import { Marked, Tokenizer } from 'marked'
@@ -32,12 +34,12 @@ export function quote(text: string): string {
   return text.split('\n').map(line => (line === '' ? '>' : `> ${line}`)).join('\n')
 }
 
-/** Échappe ce que le Markdown interpréterait dans un texte saisi, sans plus : `<` ou `&` seuls, un `_` dans un mot restent lisibles dans la partie texte du message. Le HTML reste du texte, au rendu comme dans l'éditeur : seuls `<br>` et les liens entre chevrons (`<https://…>`) sont protégés. */
+/** Échappe ce que le Markdown interpréterait dans un texte saisi, sans plus : `<` ou `&` seuls, un `_` dans un mot restent lisibles dans la partie texte du message. Le HTML reste du texte, au rendu comme dans l'éditeur : seuls `<br>`, les liens entre chevrons (`<https://…>`), et `<img>` ou `<div>` que le message interprète en partie, sont protégés. */
 export function escapeText(text: string): string {
   return text
     .replace(/[\\`*[\]~]/g, '\\$&')
     .replace(/(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu, '\\_')
-    .replace(/<(?=br\s*\/?>|[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>|[^\s<>@]+@[^\s<>]+>)/gi, '\\<')
+    .replace(/<(?=br\s*\/?>|(?:img|\/?div)\b|[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>|[^\s<>@]+@[^\s<>]+>)/gi, '\\<')
     .replace(/&(?=#?\w+;)/g, '\\&')
 }
 
@@ -48,7 +50,7 @@ export function escapeLineStarts(markdown: string): string {
     // Un retrait de quatre colonnes en tête de paragraphe ouvrirait un bloc de code : il passe en espaces insécables, qui le gardent à l'écran comme dans le message.
     .map((line, i) => (i === 0 ? line.replace(/^[ \t]+/, indent => (/\t| {4}/.test(indent) ? indent.replace(/\t/g, '    ').replace(/ /g, '\u00a0') : indent)) : line))
     .map(line => line
-      .replace(/^( {0,3})(#{1,6}(?=[ \t]|$)|>|<(?=[a-z/!?])|[-+](?=[ \t]|$)|[-=](?=[-= \t]*$))/i, '$1\\$2')
+      .replace(/^( {0,3})(#{1,6}(?=[ \t]|$)|>|<(?=[a-z/!?])(?!img src="cid:)|[-+](?=[ \t]|$)|[-=](?=[-= \t]*$))/i, '$1\\$2')
       .replace(/^( {0,3}\d{1,9})([.)])(?=[ \t]|$)/, '$1\\$2')
       .replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/, row => row.replace(/\|/g, '\\|')))
     .join('\n')
@@ -58,6 +60,18 @@ const textOf = (node: JSONContent) => (node.content ?? []).map(child => child.te
 
 /** `<br>`, `<br/>`, `<br />` : un retour à la ligne, comme au rendu du message. */
 const lineBreak = (html: string) => /^<br\s*\/?>$/i.test(html.trim())
+
+/** Image collée redimensionnée, seule forme de `<img>` que le message rend (comme `sized_image` côté Rust). */
+const SIZED_IMAGE = /^<img src="cid:([^"\s<>]+)" alt="([^"<>]*)" width="([1-9][0-9]{0,3})"\s*\/?>$/i
+
+const decodeAttribute = (value: string) => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+const encodeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\s+/g, ' ')
+
+/** Jeton d'image d'une image collée redimensionnée. */
+function sizedImage(html: string) {
+  const match = SIZED_IMAGE.exec(html.trim())
+  return match && { type: 'image', raw: html, href: `cid:${match[1]}`, text: decodeAttribute(match[2]!), title: null, width: Number(match[3]), tokens: [] }
+}
 
 /** Balise écrite à la main dans une ligne : affichée en texte, réécrite à l'identique. */
 export const LiteralHtmlInline = Node.create({
@@ -129,17 +143,20 @@ export const LiteralQuote = Node.create({
   },
 })
 
-/** Lecture du Markdown : le HTML écrit à la main reste du texte, comme au rendu du message, sauf un retour à la ligne. */
+/** Lecture du Markdown : le HTML écrit à la main reste du texte, comme au rendu du message, sauf un retour à la ligne et une image collée redimensionnée. */
 const literalHtml: TokenizerObject = {
   tag(src) {
     const token = Tokenizer.prototype.tag.call(this, src)
     if (!token) return token
-    const literal = lineBreak(token.raw) ? { type: 'br', raw: token.raw } : { type: 'htmlInline', raw: token.raw }
+    const literal = lineBreak(token.raw) ? { type: 'br', raw: token.raw } : sizedImage(token.raw) ?? { type: 'htmlInline', raw: token.raw }
     return literal as unknown as Tokens.Tag
   },
   html(src) {
     const token = Tokenizer.prototype.html.call(this, src)
-    return token && ({ type: 'htmlBlock', raw: token.raw, text: token.raw.trimEnd() } as unknown as Tokens.HTML)
+    if (!token) return token
+    const image = sizedImage(token.raw)
+    const block = image ? { type: 'paragraph', raw: token.raw, text: token.raw.trim(), tokens: [image] } : { type: 'htmlBlock', raw: token.raw, text: token.raw.trimEnd() }
+    return block as unknown as Tokens.HTML
   },
 }
 
@@ -196,12 +213,23 @@ export interface MailImageOptions extends ImageOptions {
   preview: (name: string) => Promise<string | null>
 }
 
-/** Image collée : `cid:nom` dans le texte, son fichier à l'écran. Une image distante reste inerte. */
+/** Image en Markdown, ou en `<img width>` si c'est une image collée redimensionnée. */
+function writeImage(attrs: Record<string, unknown>) {
+  const src = String(attrs.src ?? '')
+  const alt = String(attrs.alt ?? '')
+  const name = /^cid:([^"\s<>]+)$/.exec(src)?.[1]
+  const width = Number(attrs.width)
+  if (!name || !(width > 0)) return imageMarkdown(src, alt, attrs.title as string | null)
+  return `<img src="cid:${name}" alt="${encodeAttribute(alt)}" width="${Math.min(9999, Math.max(1, Math.round(width)))}">`
+}
+
+/** Image collée : `cid:nom` dans le texte, son fichier à l'écran, redimensionnable. Une image distante reste inerte. */
 export const MailImage = Image.extend<MailImageOptions>({
   addOptions() {
     return { ...this.parent!(), preview: async () => null }
   },
-  renderMarkdown: node => imageMarkdown(node.attrs?.src ?? '', node.attrs?.alt ?? '', node.attrs?.title),
+  parseMarkdown: (token, helpers) => helpers.createNode('image', { src: token.href, alt: token.text, title: token.title, width: token.width ?? null }),
+  renderMarkdown: node => writeImage(node.attrs ?? {}),
   addProseMirrorPlugins() {
     const editor = this.editor
     return [...(this.parent?.() ?? []), new Plugin({
@@ -214,7 +242,7 @@ export const MailImage = Image.extend<MailImageOptions>({
     })]
   },
   addNodeView() {
-    return ({ node }) => {
+    return ({ node, getPos, editor }) => {
       const img = document.createElement('img')
       img.className = 'mail-image'
       let shown = ''
@@ -240,22 +268,124 @@ export const MailImage = Image.extend<MailImageOptions>({
         })
       }
       show(node.attrs.src ?? '', node.attrs.alt ?? '')
-      return {
-        dom: img,
-        update: (updated) => {
-          if (updated.type !== node.type) return false
+      // Seule une image collée a une largeur : le message ne redimensionne pas une image distante.
+      const pasted = (attrs: Record<string, unknown>) => String(attrs.src ?? '').startsWith('cid:')
+      if (!pasted(node.attrs)) {
+        return {
+          dom: img,
+          update: (updated) => {
+            if (updated.type !== node.type || pasted(updated.attrs)) return false
+            show(updated.attrs.src ?? '', updated.attrs.alt ?? '')
+            return true
+          },
+        }
+      }
+      // Seule la largeur compte, comme dans le message : la hauteur fixée pendant un glissement est retirée, l'image garde ses proportions.
+      const size = (width: unknown) => {
+        img.style.width = width ? `${width}px` : ''
+        img.style.height = ''
+      }
+      return new ResizableNodeView({
+        element: img,
+        editor,
+        node,
+        getPos,
+        onResize: (width) => {
+          img.style.width = `${width}px`
+        },
+        onCommit: (width) => {
+          const pos = getPos()
+          size(Math.round(width))
+          if (pos === undefined) return
+          editor.chain().setNodeSelection(pos).updateAttributes(this.name, { width: Math.round(width), height: null }).run()
+        },
+        onUpdate: (updated) => {
+          if (!pasted(updated.attrs)) return false
           show(updated.attrs.src ?? '', updated.attrs.alt ?? '')
+          size(updated.attrs.width)
           return true
         },
-      }
+        options: { preserveAspectRatio: true, min: { width: 16, height: 16 } },
+      })
     }
+  },
+})
+
+type Alignment = 'center' | 'right'
+const ALIGNMENTS = ['left', 'center', 'right']
+/** Blocs que le message sait aligner : un paragraphe ou un titre hors liste, tableau ou citation. */
+const ALIGNABLE = ['paragraph', 'heading']
+
+/** Bloc aligné : `<div align>`, une ligne vide, le bloc, une ligne vide, `</div>` (comme côté Rust). */
+const ALIGNED = /^<div align="(left|center|right)">[ \t]*\n[ \t]*\n([\s\S]*?)(?:\n[ \t]{0,3}<\/div>[ \t]*(?:\n[ \t]*(?:\n|$)|$)|$)/i
+
+/** Le Markdown d'un bloc, dans son `<div align>` s'il est centré ou à droite. */
+function aligned(markdown: string, node: JSONContent, context: RenderContext) {
+  const align = node.attrs?.textAlign as string | null | undefined
+  if (context.parentType !== 'doc' || (align !== 'center' && align !== 'right') || !markdown) return markdown
+  return `<div align="${align}">\n\n${markdown}\n\n</div>`
+}
+
+/** Alignement à gauche, au centre ou à droite des paragraphes et des titres, écrit dans un `<div align>`. */
+export const MailAlign = Extension.create({
+  name: 'mailAlign',
+  markdownTokenName: 'alignedBlock',
+  markdownTokenizer: {
+    name: 'alignedBlock',
+    level: 'block',
+    // Seulement en début de ligne : au milieu d'une ligne, c'est du texte.
+    start: (src) => {
+      const match = /(?:^|\n)<div align=/i.exec(src)
+      return match ? match.index + (match[0].startsWith('\n') ? 1 : 0) : -1
+    },
+    tokenize: (src, _tokens, helpers) => {
+      const match = ALIGNED.exec(src)
+      if (!match) return undefined
+      return { type: 'alignedBlock', raw: match[0], align: match[1]!.toLowerCase(), tokens: helpers.blockTokens(match[2]!) }
+    },
+  },
+  parseMarkdown: (token, helpers) => {
+    const align = token.align === 'left' ? null : token.align as Alignment
+    return helpers.parseBlockChildren!(token.tokens ?? []).map(node => (ALIGNABLE.includes(node.type ?? '') ? { ...node, attrs: { ...node.attrs, textAlign: align } } : node))
+  },
+  addProseMirrorPlugins() {
+    // Dans une liste, un tableau ou une citation, un alignement ne s'écrirait pas : il ne s'affiche pas non plus.
+    return [new Plugin({
+      appendTransaction: (transactions, _old, state) => {
+        if (!transactions.some(t => t.docChanged)) return null
+        const tr = state.tr
+        state.doc.descendants((node, pos, parent) => {
+          if (parent !== state.doc && ALIGNABLE.includes(node.type.name) && node.attrs.textAlign) tr.setNodeAttribute(pos, 'textAlign', null)
+          return node.isBlock
+        })
+        // Dans l'historique, avec la transformation qui l'a causée : l'annuler rend aussi l'alignement.
+        return tr.docChanged ? tr : null
+      },
+    })]
+  },
+})
+
+/** Alignement du bloc de la sélection (`left` par défaut), `null` s'il ne s'aligne pas (liste, tableau, citation). */
+export function alignmentAt(selection: Selection): 'left' | Alignment | null {
+  const { $from } = selection
+  const block = $from.depth > 0 ? $from.node(1) : $from.nodeAfter
+  if (!block || !ALIGNABLE.includes(block.type.name)) return null
+  return block.attrs.textAlign ?? 'left'
+}
+
+/** Titre, aligné s'il le faut. */
+export const MailHeading = Heading.extend({
+  renderMarkdown(node, helpers: MarkdownRendererHelpers, context: RenderContext) {
+    return aligned(this.parent!(node, helpers, context), node, context)
   },
 })
 
 /** Paragraphe : une image seule y reste, au lieu d'en sortir comme une image en bloc ; un début de ligne qui ouvrirait un bloc est échappé. */
 export const MailParagraph = Paragraph.extend({
   renderMarkdown(node, helpers, context) {
-    return escapeLineStarts(this.parent!(node, helpers, context))
+    // Une image redimensionnée seule sur la première ligne non vide, même après des espaces, ouvrirait un bloc HTML : son retour à la ligne, simple ou forcé (le message rend les deux de la même façon), passe en `\`.
+    const markdown = escapeLineStarts(this.parent!(node, helpers, context)).replace(/^((?:[ \t]*\n)*[ \t]*)(<img [^\n]*>)[ \t]*\n/, (line, before: string, image: string) => (SIZED_IMAGE.test(image) ? `${before}${image}\\\n` : line))
+    return aligned(markdown, node, context)
   },
   parseMarkdown(token, helpers) {
     const tokens = token.tokens ?? []
@@ -294,13 +424,16 @@ export const ImagePaste = Extension.create<{ paste: (images: File[]) => boolean 
   },
 })
 
-/** Options de StarterKit : la citation et le paragraphe sont les nôtres ; pas de soulignement, que le message ne rend pas. */
-export const starterKit = { blockquote: false, paragraph: false, underline: false } as const
+/** Options de StarterKit : la citation, le titre et le paragraphe sont les nôtres ; pas de soulignement, que le message ne rend pas. */
+export const starterKit = { blockquote: false, heading: false, paragraph: false, underline: false } as const
 
 /** Extensions ajoutées à celles de l'éditeur (StarterKit, Markdown). */
 export function mailExtensions(options: { preview: MailImageOptions['preview'], submit: () => void, paste: (images: File[]) => boolean, taskLabel?: (text: string) => string }) {
   return [
     MailParagraph,
+    MailHeading,
+    MailAlign,
+    TextAlign.configure({ types: ALIGNABLE, alignments: ALIGNMENTS }),
     LiteralQuote,
     LiteralHtml,
     LiteralHtmlInline,
