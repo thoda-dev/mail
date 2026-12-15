@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Editor } from '@tiptap/core'
 import { useI18n } from 'vue-i18n'
+import { linkTarget } from '~/utils/mailEditor'
 
 /** Lien de l'éditeur visuel : sur la sélection, ou le lien sous le curseur à modifier. */
 const props = defineProps<{ editor: Editor }>()
@@ -17,8 +18,10 @@ watch(open, (opened) => {
 })
 
 function apply() {
-  const href = url.value.trim()
-  if (!href) return
+  const typed = url.value.trim()
+  if (!typed) return
+  // Un lien existant validé sans changement garde sa destination.
+  const href = typed === props.editor.getAttributes('link').href ? typed : linkTarget(typed)
   const chain = props.editor.chain().focus().extendMarkRange('link').setLink({ href })
   if (props.editor.state.selection.empty && !active.value) chain.insertContent({ type: 'text', text: href })
   chain.run()

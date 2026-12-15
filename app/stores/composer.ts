@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { commands } from '~/bindings'
 import type { PickedFile, ResumedDraft_Serialize, ThreadDraft } from '~/bindings'
 import { formatAddress } from '~/utils/address'
-import { keptAttachments, markPasted, pastedIn, removeImage, swapImage, toBase64 } from '~/utils/pastedImages'
+import { fitImage, keptAttachments, markPasted, pastedIn, removeImage, swapImage, toBase64 } from '~/utils/pastedImages'
 import { t } from '~/i18n'
 import { useMailStore } from './mail'
 
@@ -70,7 +70,7 @@ function fromResumed(d: ResumedDraft_Serialize): ComposeDraft {
 
 /** Quelque chose mérite d'être gardé. */
 function hasContent(d: ComposeDraft): boolean {
-  return d.body.trim() !== '' || d.subject.trim() !== '' || d.to.length + d.cc.length + d.bcc.length > 0 || d.attachments.length > 0
+  return d.body.trim() !== '' || d.subject.trim() !== '' || d.to.length + d.cc.length + d.bcc.length > 0 || keptAttachments(d.body, d.attachments).length > 0
 }
 
 /** Ce que le backend reçoit d'un brouillon, copié : il ne bouge plus pendant l'envoi. */
@@ -357,7 +357,7 @@ export const useComposerStore = defineStore('composer', () => {
 
   /** Quelque chose a été écrit, au-delà de ce que la réponse a préparé d'office. */
   function written(draft: ComposeDraft): boolean {
-    if (draft.body.trim() !== '' || draft.attachments.length > 0 || draft.bcc.length > 0) return true
+    if (draft.body.trim() !== '' || keptAttachments(draft.body, draft.attachments).length > 0 || draft.bcc.length > 0) return true
     return hasContent(draft) && preparedFields.get(draft) !== preparedOf(draft)
   }
 
@@ -373,8 +373,15 @@ export const useComposerStore = defineStore('composer', () => {
     pastes.set(draft, pending)
     return pending
   }
+  /** Jusqu'au dernier : un collage commencé pendant l'attente est attendu aussi. */
   async function pastesDone(draft: ComposeDraft) {
-    await Promise.allSettled([...(pastes.get(draft) ?? [])])
+    const awaited = new Set<Promise<unknown>>()
+    for (;;) {
+      const pending = [...(pastes.get(followed(draft)) ?? []), ...(pastes.get(draft) ?? [])].filter(p => !awaited.has(p))
+      if (!pending.length) return
+      pending.forEach(p => awaited.add(p))
+      await Promise.allSettled(pending)
+    }
   }
 
   /** Réponse réunie à une autre : le brouillon qui l'a absorbée. */
@@ -615,13 +622,13 @@ export const useComposerStore = defineStore('composer', () => {
     }
   }
 
-  /** Retire une pièce jointe ; une image collée part d'abord du texte. Si le texte la cite encore autrement (un lien…), elle reste jointe plutôt que d'arriver cassée : renvoie `false`. */
+  /** Retire une pièce jointe ; une image collée part d'abord du texte. Si le texte la cite encore autrement (un lien…), elle reste jointe plutôt que d'arriver cassée : renvoie `false`. Une image collée garde son fichier au brouillon, sans qu'il parte (`keptAttachments`) : une annulation la ramène entière. */
   function detach(draft: ComposeDraft, path: string): boolean {
     const file = draft.attachments.find(a => a.path === path)
     if (!file) return true
     if (pastedIn(draft.body, file.name)) draft.body = removeImage(draft.body, file.name)
     if (pastedIn(draft.body, file.name)) return false
-    draft.attachments = draft.attachments.filter(a => a.path !== path)
+    if (!file.pasted) draft.attachments = draft.attachments.filter(a => a.path !== path)
     return true
   }
 
@@ -638,16 +645,19 @@ export const useComposerStore = defineStore('composer', () => {
     }
   }
 
-  type Settle = (target: ComposeDraft, placeholder: string, name: string | null) => void
+  /** `image` : le fichier tel qu'il part (allégé par `fitImage`), pour l'aperçu. */
+  type Settle = (target: ComposeDraft, placeholder: string, name: string | null, image?: Blob) => void
 
   /** Le collage s'applique au brouillon tel qu'il est à sa fin : celui qui a absorbé le sien, s'il a été réuni à un autre entre-temps. */
   async function paste(draft: ComposeDraft, image: Blob, placeholder: string, alt: string, settle?: Settle) {
     draft.pasting++
     try {
-      const file = await commands.pasteImage(toBase64(new Uint8Array(await image.arrayBuffer())), image.type)
+      // Trop lourde pour être affichée par le lecteur d'un destinataire, elle est allégée ; l'envoi l'attend, comme le reste du collage.
+      const fitted = await fitImage(image)
+      const file = await commands.pasteImage(toBase64(new Uint8Array(await fitted.arrayBuffer())), fitted.type)
       const target = followed(draft)
       target.attachments.push({ ...file, pasted: true })
-      settle?.(target, placeholder, file.name)
+      settle?.(target, placeholder, file.name, fitted)
       const swapped = swapImage(target.body, placeholder, alt, file.name)
       if (swapped) target.body = swapped.body
       return { file, swapped }

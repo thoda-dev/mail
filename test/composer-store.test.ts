@@ -34,6 +34,13 @@ const backend = vi.hoisted(() => ({
   /** Brouillons du serveur, par identifiant SQLite du message. */
   serverDrafts: {} as Record<number, unknown>,
   opened: [] as number[],
+  /** Image allégée par `fitImage`, à la place de l'originale. */
+  fitted: null as Blob | null,
+}))
+
+vi.mock('~/utils/pastedImages', async original => ({
+  ...await original<typeof import('~/utils/pastedImages')>(),
+  fitImage: async (image: Blob) => backend.fitted ?? image,
 }))
 
 vi.mock('~/bindings', () => ({
@@ -93,6 +100,7 @@ describe('useComposerStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     backend.sent = []
+    backend.fitted = null
     backend.failure = null
     backend.warning = null
     backend.replyDrafts = 0
@@ -1050,12 +1058,77 @@ describe('useComposerStore', () => {
     draft.body = 'Voici ![capture][c]\n\n[c]: cid:image-000000000001.png\n'
     expect(composer.detach(draft, '/cache/1')).toBe(true)
     expect(draft.body).toBe('Voici \n\n')
-    expect(draft.attachments).toEqual([])
+    // Le fichier reste au brouillon, sans partir : une annulation peut ramener l'image dans le texte.
+    expect(draft.attachments.map(f => f.path)).toEqual(['/cache/1'])
 
     draft.attachments.push({ path: '/cache/2', name: 'image-000000000002.png', size: 4, pasted: true })
     draft.body = 'Voir [le lien](cid:image-000000000002.png)'
     expect(composer.detach(draft, '/cache/2')).toBe(false)
-    expect(draft.attachments.map(f => f.path)).toEqual(['/cache/2'])
+    expect(draft.attachments.map(f => f.path)).toEqual(['/cache/1', '/cache/2'])
+  })
+
+  it('une image retirée puis ramenée par une annulation repart avec son fichier', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    const body = 'Voici\n![capture](cid:image-000000000001.png)\n'
+    draft.attachments.push({ path: '/cache/1', name: 'image-000000000001.png', size: 4, pasted: true })
+    Object.assign(draft, { to: ['julien@exemple.fr'], body })
+    composer.detach(draft, '/cache/1')
+    expect(draft.body).toBe('Voici\n')
+    draft.body = body
+    await composer.send(draft)
+    expect(backend.sent).toMatchObject([{ attachments: ['/cache/1'] }])
+  })
+
+  it('une image collée puis retirée ne laisse rien à garder', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = '![…](cid:pasting-1)\n'
+    await composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    composer.detach(draft, draft.attachments[0]!.path)
+    expect(draft.body.trim()).toBe('')
+    await composer.flushDrafts()
+    expect(backend.saved).toEqual([])
+  })
+
+  it('un enregistrement attend aussi un collage commencé pendant qu’il attendait', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    const ticks = () => new Promise(resolve => setTimeout(resolve, 0))
+    Object.assign(draft, { to: ['julien@exemple.fr'], body: 'Voici\n![…](cid:pasting-1)\n' })
+    let first!: () => void
+    backend.pasteGate = new Promise(resolve => (first = resolve))
+    const pasting = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-1', 'capture')
+    await ticks()
+    const saving = composer.saveDraft(draft)
+    await ticks()
+    let second!: () => void
+    backend.pasteGate = new Promise(resolve => (second = resolve))
+    draft.body += '![…](cid:pasting-2)\n'
+    const again = composer.pasteImage(draft, new Blob([new Uint8Array([1])], { type: 'image/png' }), 'pasting-2', 'capture')
+    await ticks()
+    first()
+    await pasting
+    await ticks()
+    expect(backend.saved, 'pas sans la seconde image').toEqual([])
+    second()
+    await again
+    await saving
+    expect(backend.saved.map(d => d.body)).toEqual(['Voici\n![capture](cid:image-000000000001.png)\n![capture](cid:image-000000000002.png)\n'])
+  })
+
+  it('l’éditeur reçoit l’image telle qu’elle part, allégée s’il le faut, pour son aperçu', async () => {
+    const composer = useComposerStore()
+    composer.openNew()
+    const draft = composer.fresh!
+    draft.body = '![…](cid:pasting-1)'
+    backend.fitted = new Blob([new Uint8Array([0xFF, 0xD8])], { type: 'image/jpeg' })
+    const shown: unknown[] = []
+    await composer.pasteImage(draft, new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' }), 'pasting-1', 'capture', (_target, _place, name, image) => shown.push([name, image]))
+    expect(shown).toEqual([['image-000000000001.jpeg', backend.fitted]])
   })
 
   it('un collage qui échoue retire sa place réservée', async () => {

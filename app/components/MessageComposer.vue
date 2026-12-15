@@ -111,6 +111,8 @@ function detach(path: string) {
     error.value = t('composer.stillInText')
     return
   }
+  // Une image collée reste au brouillon, pour une annulation : son aperçu aussi.
+  if (draft.value.attachments.some(a => a.path === path)) return
   const preview = previews.get(path)
   if (preview) URL.revokeObjectURL(preview)
   previews.delete(path)
@@ -119,7 +121,11 @@ function detach(path: string) {
 /** Aperçu des images du texte, par chemin : celui d'un collage tout de suite, sinon lu depuis le fichier. */
 const previews = reactive(new Map<string, string>())
 const loadingPreviews = new Map<string, Promise<string | null>>()
-onBeforeUnmount(() => previews.forEach(url => URL.revokeObjectURL(url)))
+let mounted = true
+onBeforeUnmount(() => {
+  mounted = false
+  previews.forEach(url => URL.revokeObjectURL(url))
+})
 
 function previewOf(path: string): Promise<string | null> {
   const known = previews.get(path)
@@ -163,12 +169,13 @@ function pasteImages(images: File[], reserve: (places: string[]) => void, moved?
   void Promise.all(images.map(async (image, i) => {
     try {
       const alt = t('composer.pastedImage')
-      // L'éditeur visuel place l'image lui-même, hors de son historique : une annulation ne ramène pas la place réservée.
-      const settle = (into: ComposeDraft, place: string, name: string | null) => {
+      // L'éditeur visuel place l'image lui-même, hors de son historique : une annulation ne ramène pas la place réservée. Son aperçu est l'image telle qu'elle part (allégée s'il le faut), connue avant : rien à relire du fichier.
+      const settle = (into: ComposeDraft, place: string, name: string | null, sent?: Blob) => {
+        const file = name === null ? undefined : into.attachments.find(a => a.name === name)
+        if (file && sent && mounted && !previews.has(file.path)) previews.set(file.path, URL.createObjectURL(sent))
         if (into === draft.value) editor.value?.settle(place, name, alt)
       }
-      const { file, swapped } = await composer.pasteImage(target, image, places[i]!, alt, settle)
-      previews.set(file.path, URL.createObjectURL(image))
+      const { swapped } = await composer.pasteImage(target, image, places[i]!, alt, settle)
       if (swapped && draft.value === target) moved?.(swapped)
     }
     catch (e) {

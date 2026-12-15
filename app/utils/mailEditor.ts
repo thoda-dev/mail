@@ -12,6 +12,7 @@ import type { Selection, Transaction } from '@tiptap/pm/state'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { MarkdownExtensionOptions } from '@tiptap/markdown'
 import { Marked, Tokenizer } from 'marked'
+import { encodeAttribute } from '~/utils/pastedImages'
 import type { TokenizerObject, Tokens } from 'marked'
 
 /** Éditeur visuel de la rédaction : il lit et écrit le même Markdown que le champ texte, tel que le message le rend. */
@@ -58,14 +59,13 @@ export function escapeLineStarts(markdown: string): string {
 
 const textOf = (node: JSONContent) => (node.content ?? []).map(child => child.text ?? '').join('')
 
-/** `<br>`, `<br/>`, `<br />` : un retour à la ligne, comme au rendu du message. */
-const lineBreak = (html: string) => /^<br\s*\/?>$/i.test(html.trim())
+/** `<br>`, `<br/>`, `<br />`, et seulement eux : un retour à la ligne, comme au rendu du message (`line_break` côté Rust). */
+const lineBreak = (html: string) => /^<br(?:\/| \/)?>$/i.test(html.trim())
 
 /** Image collée redimensionnée, seule forme de `<img>` que le message rend (comme `sized_image` côté Rust). */
 const SIZED_IMAGE = /^<img src="cid:([^"\s<>]+)" alt="([^"<>]*)" width="([1-9][0-9]{0,3})"\s*\/?>$/i
 
 const decodeAttribute = (value: string) => value.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
-const encodeAttribute = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\s+/g, ' ')
 
 /** Jeton d'image d'une image collée redimensionnée. */
 function sizedImage(html: string) {
@@ -151,6 +151,8 @@ const literalHtml: TokenizerObject = {
     const literal = lineBreak(token.raw) ? { type: 'br', raw: token.raw } : sizedImage(token.raw) ?? { type: 'htmlInline', raw: token.raw }
     return literal as unknown as Tokens.Tag
   },
+  // Une adresse nue (`www.exemple.fr`, `https://…`) reste du texte : le message ne la lie pas. `undefined`, et non `false` qui rendrait la main à marked.
+  url: () => undefined,
   html(src) {
     const token = Tokenizer.prototype.html.call(this, src)
     if (!token) return token
@@ -394,6 +396,15 @@ export const MailParagraph = Paragraph.extend({
       : this.parent!(token, helpers)
   },
 })
+
+/** Destination d'un lien saisi : une adresse e-mail en `mailto:`, un site sans protocole en `https://`, sans quoi le lien serait relatif à la messagerie du destinataire. Une ancre (`#section`) reste telle quelle. */
+export function linkTarget(input: string): string {
+  const href = input.trim()
+  // Un protocole, ou une ancre dans le message (`#section`), reste tel quel.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('#')) return href
+  if (/^[^\s@/:]+@[^\s@/:]+\.[^\s@/:]+$/.test(href)) return `mailto:${href}`
+  return `https://${href.replace(/^\/+/, '')}`
+}
 
 /** ⌘↩ envoie, au lieu d'un retour à la ligne. */
 export const SubmitShortcut = Extension.create<{ submit: () => void }>({

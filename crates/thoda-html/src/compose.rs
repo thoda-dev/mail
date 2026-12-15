@@ -223,11 +223,12 @@ pub fn pasted_image(url: &str) -> Option<&str> {
     url.strip_prefix("cid:").filter(|name| !name.trim().is_empty())
 }
 
-/// Le texte d'un message, ses images collées remplacées par leur nom : `[capture]`, et sans les lignes qui alignent un bloc. Le reste du Markdown reste tel quel.
+/// Le texte d'un message, ses images collées remplacées par leur nom : `[capture]`, et sans les lignes qui alignent un bloc. Le reste du Markdown reste tel quel, comme une citation, que le HTML montre telle qu'écrite.
 fn name_pasted_images(markdown: &str) -> String {
     let mut out = String::new();
     let mut at = 0;
     let mut aligned = 0usize;
+    let mut quoted = 0usize;
     let named = |alt: &str| {
         format!(
             "[{}]",
@@ -241,17 +242,27 @@ fn name_pasted_images(markdown: &str) -> String {
     // Image collée en cours de remplacement, et profondeur des images imbriquées dans son texte : seule sa propre fin la termine.
     let mut image: Option<(std::ops::Range<usize>, String, usize)> = None;
     for (event, range) in Parser::new_ext(markdown, Options::empty()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => quoted += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quoted = quoted.saturating_sub(1),
+            _ => {}
+        }
+        if quoted > 0 {
+            continue;
+        }
         if image.is_none()
             && matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_))
             && range.start >= at
         {
             let source = &markdown[range.clone()];
+            // Un alignement n'est qu'un bloc HTML à lui seul, comme au rendu ; une image redimensionnée peut être dans une ligne.
+            let block = matches!(event, Event::Start(Tag::HtmlBlock));
             let replaced = match Written::of(source) {
-                Some(Written::Open(_)) => {
+                Some(Written::Open(_)) if block => {
                     aligned += 1;
                     Some(String::new())
                 }
-                Some(Written::Close) if aligned > 0 => {
+                Some(Written::Close) if block && aligned > 0 => {
                     aligned -= 1;
                     Some(String::new())
                 }
@@ -438,6 +449,17 @@ mod tests {
             indented.contains("<img src=\"cid:image-1.png\" alt=\"capture\" width=\"120\"><br />"),
             "{indented}"
         );
+    }
+
+    #[test]
+    fn the_text_part_keeps_what_the_html_part_shows_literally() {
+        for markdown in [
+            "See <div align=\"center\">x</div> here",
+            "> ![capture](cid:image-1.png)\n> <img src=\"cid:image-2.png\" alt=\"b\" width=\"80\">",
+            "> <div align=\"center\">\n>\n> x\n>\n> </div>",
+        ] {
+            assert_eq!(compose(markdown, None, None).text, format!("{markdown}\n"));
+        }
     }
 
     #[test]

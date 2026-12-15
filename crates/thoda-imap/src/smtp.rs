@@ -96,11 +96,17 @@ fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderEr
         ContentType::parse(&a.mime)
             .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("type MIME valide"))
     };
-    // Une image collée dans le texte (`cid:` + son nom dans le HTML) l'accompagne, à sa place ; le reste est joint.
-    let (pasted, attached): (Vec<_>, Vec<_>) = message
-        .attachments
-        .iter()
-        .partition(|a| message.html.contains(&format!("src=\"cid:{}\"", a.filename)));
+    // Une image collée dans le texte (`cid:` + son nom dans le HTML, échappé comme tout attribut) l'accompagne, à sa place ; le reste est joint.
+    let shown = |name: &str| {
+        let escaped = name
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        message.html.contains(&format!("src=\"cid:{escaped}\""))
+            || message.html.contains(&format!("src=\"cid:{name}\""))
+    };
+    let (pasted, attached): (Vec<_>, Vec<_>) = message.attachments.iter().partition(|a| shown(&a.filename));
     let body = if pasted.is_empty() {
         body
     } else {
@@ -321,6 +327,21 @@ pub(crate) mod tests {
         assert_eq!(part.attachment_name(), Some("Devis été.pdf"));
         assert!(part.is_content_type("application", "pdf"));
         assert_eq!(part.decoded().as_ref(), b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn a_pasted_image_named_with_html_characters_still_goes_inline() {
+        let mut message = outgoing();
+        message.html = "<p><img src=\"cid:a&amp;b.png\" alt=\"capture\"></p>".into();
+        message.attachments = vec![thoda_core::OutgoingAttachment {
+            filename: "a&b.png".into(),
+            mime: "image/png".into(),
+            data: b"\x89PNG".to_vec(),
+        }];
+        let raw = draft(&message).unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let image = parsed.attachments().next().unwrap();
+        assert_eq!(image.content_id(), Some("a&b.png"));
     }
 
     #[test]

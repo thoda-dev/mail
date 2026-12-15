@@ -4,7 +4,7 @@ import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from '@tiptap/markdown'
 import { closeHistory } from '@tiptap/pm/history'
-import { escapeText, insertPlaceholders, mailExtensions, mailMarkdown, quote, settlePlaceholder, starterKit, unquote } from '~/utils/mailEditor'
+import { escapeText, insertPlaceholders, linkTarget, mailExtensions, mailMarkdown, quote, settlePlaceholder, starterKit, unquote } from '~/utils/mailEditor'
 
 let editors: Editor[] = []
 afterEach(() => {
@@ -222,6 +222,29 @@ describe('alignement et taille des images', () => {
     const middle = editor('<div align="middle">\n\nx\n\n</div>')
     expect(middle.state.doc.child(0).type.name).toBe('htmlBlock')
   })
+})
+
+it('un lien saisi sans protocole mène au site ou à l’adresse, pas à un chemin relatif', () => {
+  expect(linkTarget('exemple.fr/page')).toBe('https://exemple.fr/page')
+  expect(linkTarget('julie@exemple.fr')).toBe('mailto:julie@exemple.fr')
+  expect(linkTarget('http://exemple.fr')).toBe('http://exemple.fr')
+  expect(linkTarget('mailto:julie@exemple.fr')).toBe('mailto:julie@exemple.fr')
+  expect(linkTarget('tel:+33100000000')).toBe('tel:+33100000000')
+  expect(linkTarget('#section'), 'une ancre reste une ancre').toBe('#section')
+})
+
+it.each([['<br >'], ['<br  />'], ['<BR\t/>']])('%j, que le message envoie tel quel, reste du texte dans l’éditeur', (tag) => {
+  const md = `x${tag}y`
+  const e = editor(md)
+  expect(e.view.dom.querySelector('p br:not(.ProseMirror-trailingBreak)')).toBeNull()
+  expect(e.getMarkdown()).toBe(md)
+})
+
+it('une adresse web nue reste du texte, comme dans le message envoyé ; un lien explicite reste un lien', () => {
+  const md = 'voir www.exemple.fr, https://exemple.fr/a et julie@exemple.fr ou [ici](https://exemple.fr)'
+  const e = editor(md)
+  expect([...e.view.dom.querySelectorAll('a')].map(a => a.getAttribute('href'))).toEqual(['https://exemple.fr'])
+  expect(e.getMarkdown()).toBe(md)
 })
 
 describe('listes de tâches', () => {
