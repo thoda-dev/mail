@@ -11,7 +11,7 @@ use thoda_core::{
 };
 use thoda_store::{Store, StoreError};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinHandle;
 
 /// Intervalle de synchro de secours, quand le fournisseur ne pousse rien.
@@ -59,6 +59,12 @@ struct Workers {
     generations: HashMap<AccountId, u64>,
     /// Tout est arrêté (fermeture de l'appli) : plus rien ne démarre.
     closed: bool,
+    /// Boîte de chaque compte : partagée par les opérations hors synchro ([`Lease`]), prise seule pour la remplacer ([`SyncEngine::replacing`]).
+    mailboxes: HashMap<AccountId, Arc<RwLock<()>>>,
+    /// Époque à laquelle la boîte de chaque compte a été remplacée pour la dernière fois.
+    replaced_at: HashMap<AccountId, u64>,
+    /// Augmente à chaque remplacement de boîte, tous comptes confondus.
+    epoch: u64,
 }
 
 impl Workers {
@@ -68,6 +74,73 @@ impl Workers {
 
     fn is_current(&self, ticket: &Ticket) -> bool {
         !self.closed && self.generation(ticket.account) == ticket.generation
+    }
+}
+
+/// Pris par une commande avant de lire quoi que ce soit dans le cache : si la boîte du compte est remplacée entre-temps, ce qu'elle a lu vient de l'ancienne, et le fournisseur de la nouvelle lui est refusé ([`SyncEngine::lease`]).
+#[derive(Debug, Clone, Copy)]
+pub struct MailboxTicket(u64);
+
+/// Fournisseur refusé à une opération.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseRefused {
+    /// Le compte ne se synchronise pas (pas encore démarré, mot de passe illisible…).
+    NotRunning,
+    /// La boîte du compte a été remplacée depuis le début de l'opération.
+    Replaced,
+}
+
+impl LeaseRefused {
+    /// Le message à montrer, avec celui de l'opération pour un compte qui ne se synchronise pas.
+    pub fn message(self, not_running: impl FnOnce() -> String) -> String {
+        match self {
+            LeaseRefused::NotRunning => not_running(),
+            LeaseRefused::Replaced => thoda_core::tr!(
+                "Les serveurs de ce compte ont changé pendant l'opération : rien n'a été fait. Réessaie.",
+                "This account’s servers changed during the operation: nothing was done. Try again."
+            ),
+        }
+    }
+}
+
+/// Garde d'un remplacement de boîte ([`SyncEngine::replacing`]). Relâchée, elle fait passer le compte à une nouvelle époque, puis laisse reprendre les opérations en attente : celles commencées avant sont refusées.
+pub struct Replacing<'a> {
+    engine: &'a SyncEngine,
+    account: AccountId,
+    _alone: OwnedRwLockWriteGuard<()>,
+}
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        let mut workers = self.engine.workers();
+        workers.epoch += 1;
+        let epoch = workers.epoch;
+        workers.replaced_at.insert(self.account, epoch);
+    }
+}
+
+/// Écriture locale dans la copie d'un compte (marquage lu, non lu…) : tant qu'elle est tenue, la boîte du compte ne peut pas être remplacée, et elle est refusée à une opération commencée sur l'ancienne ([`SyncEngine::hold`]).
+pub struct Hold {
+    _shared: OwnedRwLockReadGuard<()>,
+}
+
+/// Le fournisseur d'un compte, prêté à une opération hors synchro (rangement, envoi, lecture d'un corps…). Tant qu'il est tenu, la boîte du compte ne peut pas être remplacée : ce que l'opération écrit dans le cache vient bien de la boîte configurée.
+pub struct Lease {
+    provider: Arc<dyn MailProvider>,
+    _hold: Hold,
+}
+
+impl std::ops::Deref for Lease {
+    type Target = dyn MailProvider;
+
+    fn deref(&self) -> &Self::Target {
+        self.provider.as_ref()
+    }
+}
+
+impl AsRef<dyn MailProvider> for Lease {
+    fn as_ref(&self) -> &(dyn MailProvider + 'static) {
+        self.provider.as_ref()
     }
 }
 
@@ -146,9 +219,51 @@ impl SyncEngine {
         }
     }
 
-    /// Fournisseur d'un compte synchronisé, pour lire ou modifier un message hors des passes.
-    pub fn provider(&self, account: AccountId) -> Option<Arc<dyn MailProvider>> {
-        self.workers().running.get(&account).map(|w| w.provider.clone())
+    fn mailbox(&self, account: AccountId) -> Arc<RwLock<()>> {
+        self.workers().mailboxes.entry(account).or_default().clone()
+    }
+
+    /// À prendre au début d'une commande, avant toute lecture du cache.
+    pub fn ticket(&self) -> MailboxTicket {
+        MailboxTicket(self.workers().epoch)
+    }
+
+    /// La boîte du compte n'a pas été remplacée depuis `ticket` : ce que l'opération a lu ou téléchargé vient de la boîte actuelle.
+    pub fn mailbox_unchanged(&self, account: AccountId, ticket: MailboxTicket) -> bool {
+        self.workers()
+            .replaced_at
+            .get(&account)
+            .is_none_or(|&at| at <= ticket.0)
+    }
+
+    /// Fournisseur d'un compte synchronisé, pour lire ou modifier un message hors des passes. Pendant un remplacement de sa boîte, attend la fin de celui-ci ; une opération commencée avant (son `ticket`) est alors refusée, plutôt que de partir sur la nouvelle boîte avec ce qu'elle a lu de l'ancienne.
+    pub async fn lease(&self, account: AccountId, ticket: MailboxTicket) -> Result<Lease, LeaseRefused> {
+        let hold = self.hold(account, ticket).await?;
+        let provider = self.workers().running.get(&account).map(|w| w.provider.clone());
+        Ok(Lease {
+            provider: provider.ok_or(LeaseRefused::NotRunning)?,
+            _hold: hold,
+        })
+    }
+
+    /// Pour écrire dans la copie locale d'un compte sans son fournisseur (hors ligne compris). Attend la fin d'un remplacement de sa boîte, et refuse alors une opération commencée avant (`ticket`), comme [`SyncEngine::lease`].
+    pub async fn hold(&self, account: AccountId, ticket: MailboxTicket) -> Result<Hold, LeaseRefused> {
+        let shared = self.mailbox(account).read_owned().await;
+        if !self.mailbox_unchanged(account, ticket) {
+            return Err(LeaseRefused::Replaced);
+        }
+        Ok(Hold { _shared: shared })
+    }
+
+    /// Remplacement de la boîte d'un compte : attend la fin des opérations qui tiennent son fournisseur, puis l'arrêt complet de sa synchro. Tant que la garde vit, aucune opération ne commence : le cache peut être effacé et la synchro relancée sur la nouvelle boîte.
+    pub async fn replacing(&self, account: AccountId) -> Replacing<'_> {
+        let alone = self.mailbox(account).write_owned().await;
+        self.stop_and_wait(account).await;
+        Replacing {
+            engine: self,
+            account,
+            _alone: alone,
+        }
     }
 
     /// Demande une passe tout de suite, ou juste après celle en cours. `false` si le compte n'a pas de tâche.
@@ -171,6 +286,19 @@ impl SyncEngine {
         *workers.generations.entry(account).or_default() += 1;
         if let Some(worker) = workers.running.remove(&account) {
             worker.task.abort();
+        }
+    }
+
+    /// Arrête le compte et attend la fin de sa tâche : plus aucune écriture de sa part ne peut arriver ensuite.
+    pub async fn stop_and_wait(&self, account: AccountId) {
+        let task = {
+            let mut workers = self.workers();
+            *workers.generations.entry(account).or_default() += 1;
+            workers.running.remove(&account).map(|w| w.task)
+        };
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
         }
     }
 
@@ -935,12 +1063,97 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(provider.passes.load(SeqCst), 1);
 
-        assert!(engine.provider(account.id).is_some());
-        assert!(engine.provider(account.id + 1).is_none());
+        assert!(engine.lease(account.id, engine.ticket()).await.is_ok());
+        assert_eq!(
+            engine.lease(account.id + 1, engine.ticket()).await.err(),
+            Some(LeaseRefused::NotRunning)
+        );
         assert!(engine.sync_now(account.id));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(provider.passes.load(SeqCst), 2);
         assert!(!engine.sync_now(account.id + 1), "compte sans tâche");
+        engine.stop_all();
+    }
+
+    /// Un remplacement de boîte attend les opérations en cours ; celles qui arrivent pendant attendent sa fin. Commencées avant sa fin, elles sont alors refusées ; commencées après, elles reçoivent le fournisseur de la nouvelle boîte.
+    #[tokio::test]
+    async fn replacing_a_mailbox_refuses_operations_begun_on_the_old_one() {
+        let store = Store::open_in_memory().await.unwrap();
+        let account = imap_account(&store).await;
+        let engine = Arc::new(SyncEngine::new(
+            store,
+            Arc::new(Recorder::default()),
+            Handle::current(),
+        ));
+        let provider = || -> Arc<dyn MailProvider> {
+            Arc::new(ClosedWatch {
+                passes: 0.into(),
+                watches: 0.into(),
+            })
+        };
+        engine.start(account.clone(), provider());
+
+        let before = engine.ticket();
+        let moving = engine.lease(account.id, before).await.unwrap();
+        let replacing = engine.replacing(account.id);
+        tokio::pin!(replacing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut replacing)
+                .await
+                .is_err(),
+            "le remplacement attend l'opération en cours"
+        );
+        assert!(
+            engine.is_running(account.id),
+            "la synchro tourne tant qu'il attend"
+        );
+
+        drop(moving);
+        let alone = replacing.await;
+        assert!(!engine.is_running(account.id), "synchro arrêtée et terminée");
+
+        let during = engine.ticket();
+        let waiting = |ticket| {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.lease(account.id, ticket).await.map(|l| l.provider.clone()) })
+        };
+        let (stale, begun_during) = (waiting(before), waiting(during));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !stale.is_finished() && !begun_during.is_finished(),
+            "elles attendent la fin du remplacement"
+        );
+
+        let new = provider();
+        engine.start(account.clone(), new.clone());
+        drop(alone);
+        assert_eq!(stale.await.unwrap().err(), Some(LeaseRefused::Replaced));
+        assert_eq!(begun_during.await.unwrap().err(), Some(LeaseRefused::Replaced));
+        assert!(!engine.mailbox_unchanged(account.id, before));
+        assert!(
+            engine.mailbox_unchanged(account.id + 1, before),
+            "les autres comptes ne changent pas"
+        );
+        let lent = engine.lease(account.id, engine.ticket()).await.unwrap();
+        assert!(Arc::ptr_eq(&lent.provider, &new), "celui de la nouvelle boîte");
+        drop(lent);
+
+        // Un marquage local, sans fournisseur : refusé s'il a commencé sur l'ancienne boîte, et il retient le remplacement suivant.
+        assert!(matches!(
+            engine.hold(account.id, before).await,
+            Err(LeaseRefused::Replaced)
+        ));
+        let marking = engine.hold(account.id, engine.ticket()).await.unwrap();
+        let replacing = engine.replacing(account.id);
+        tokio::pin!(replacing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut replacing)
+                .await
+                .is_err(),
+            "un marquage en cours retient le remplacement, même sans fournisseur"
+        );
+        drop(marking);
+        drop(replacing.await);
         engine.stop_all();
     }
 

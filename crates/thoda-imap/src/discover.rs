@@ -1,5 +1,6 @@
 //! Configuration automatique à partir d'une adresse, dans l'ordre de Thunderbird :
 //!
+//! 0. Proton, qui ne s'ouvre qu'à travers Proton Mail Bridge, sur cet ordinateur (adresse Proton, ou domaine dont le courrier arrive chez Proton) ;
 //! 1. le fichier autoconfig publié par le domaine (`autoconfig.<domaine>`, `.well-known`) ;
 //! 2. la base ISPDB de Thunderbird, pour le domaine puis pour celui de son serveur MX (domaine perso hébergé chez Google, OVH…) ;
 //! 3. les enregistrements DNS SRV (RFC 6186 / 8314) ;
@@ -28,6 +29,8 @@ pub enum Source {
     Ispdb,
     Dns,
     Guess,
+    /// Proton Mail Bridge, sur cet ordinateur.
+    Bridge,
 }
 
 /// Résultat de la recherche.
@@ -62,6 +65,9 @@ pub async fn discover(email: &str) -> Discovery {
         domain: &domain,
     };
 
+    if PROTON_DOMAINS.contains(&domain.as_str()) {
+        return bridge(email).await;
+    }
     let urls = config_urls(email, &domain);
     for (url, source) in urls {
         if let Some(found) = fetch_config(&http, &url, &ctx, source).await {
@@ -70,7 +76,11 @@ pub async fn discover(email: &str) -> Discovery {
     }
     let resolver = TokioResolver::builder_tokio().ok().and_then(|b| b.build().ok());
     if let Some(resolver) = &resolver {
-        if let Some(mx_domain) = mx_base_domain(resolver, &domain).await
+        let mx_domain = mx_base_domain(resolver, &domain).await;
+        if mx_domain.as_deref().is_some_and(|d| PROTON_DOMAINS.contains(&d)) {
+            return bridge(email).await;
+        }
+        if let Some(mx_domain) = mx_domain
             && mx_domain != domain
             && let Some(found) =
                 fetch_config(&http, &format!("{ISPDB}{mx_domain}"), &ctx, Source::Ispdb).await
@@ -90,6 +100,17 @@ pub async fn discover(email: &str) -> Discovery {
             source: Source::Guess,
         },
         None => Discovery::NotFound,
+    }
+}
+
+/// Domaines de Proton, ceux des adresses comme celui de ses serveurs MX (domaine perso).
+const PROTON_DOMAINS: &[&str] = &["proton.me", "protonmail.com", "protonmail.ch", "pm.me"];
+
+/// Proton Mail Bridge, sur cet ordinateur : les ports et le chiffrement qu'il utilise vraiment.
+async fn bridge(email: &str) -> Discovery {
+    Discovery::Found {
+        config: crate::bridge::locate(email).await,
+        source: Source::Bridge,
     }
 }
 
@@ -190,6 +211,7 @@ pub fn parse_autoconfig(xml: &str, email: &str, local: &str, domain: &str) -> Au
                     port: text("port")?.parse().ok()?,
                     security,
                     username: text("username").unwrap_or_else(|| email.to_owned()),
+                    certificate: None,
                 })
             })
             .collect();
@@ -259,6 +281,7 @@ async fn from_srv(resolver: &TokioResolver, email: &str, domain: &str) -> Option
             port: best.port,
             security,
             username: email.to_owned(),
+            certificate: None,
         })
     };
     let imap = match srv("_imaps._tcp", Security::Tls).await {
@@ -285,6 +308,7 @@ async fn guess(email: &str, domain: &str) -> Option<ImapAccountConfig> {
                 port,
                 security,
                 username: email.to_owned(),
+                certificate: None,
             };
             if probe(&server).await {
                 let smtp_host = if host.starts_with("imap.") {
@@ -299,6 +323,7 @@ async fn guess(email: &str, domain: &str) -> Option<ImapAccountConfig> {
                         port: 465,
                         security: Security::Tls,
                         username: email.to_owned(),
+                        certificate: None,
                     }),
                 });
             }
@@ -347,6 +372,7 @@ mod tests {
                 port: 993,
                 security: Security::Tls,
                 username: "moi@gmail.com".into(),
+                certificate: None,
             }
         );
         assert_eq!(c.smtp.unwrap().host, "smtp.gmail.com");
@@ -405,6 +431,16 @@ mod tests {
             urls[1].0,
             "https://exemple.fr/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress=alice%2Bwork%26co%231%40exemple.fr"
         );
+    }
+
+    #[tokio::test]
+    async fn proton_goes_through_bridge() {
+        let Discovery::Found { config, source } = discover("Moi@pm.me").await else {
+            panic!("configuration attendue")
+        };
+        assert_eq!(source, Source::Bridge);
+        assert_eq!(config.imap.host, "127.0.0.1");
+        assert_eq!(config.smtp.map(|s| s.host).as_deref(), Some("127.0.0.1"));
     }
 
     #[test]

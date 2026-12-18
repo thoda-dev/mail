@@ -197,10 +197,11 @@ pub async fn message_content(
     mode: ViewMode,
     remote_images: bool,
 ) -> CmdResult<MessageContent> {
+    let ticket = state.engine.ticket();
     let mut body = state.store.message_body(id).await.map_err(|e| e.to_string())?;
     let mut content = None;
     if !body.fetched {
-        match fetch_body(&state, id, body.account_id).await {
+        match fetch_body(&state, id, body.account_id, ticket).await {
             Ok(thread) => {
                 emit_changed(&app, body.account_id, thread);
                 body = state.store.message_body(id).await.map_err(|e| e.to_string())?;
@@ -230,12 +231,19 @@ fn or_cached(
     })
 }
 
-async fn fetch_body(state: &AppState, id: MessageId, account: AccountId) -> CmdResult<ThreadId> {
-    let provider = state.engine.provider(account).ok_or_else(|| {
-        tr!(
-            "Ce compte ne se synchronise pas : impossible de télécharger le message.",
-            "This account doesn’t sync: the message can’t be downloaded."
-        )
+async fn fetch_body(
+    state: &AppState,
+    id: MessageId,
+    account: AccountId,
+    ticket: thoda_sync::MailboxTicket,
+) -> CmdResult<ThreadId> {
+    let provider = state.engine.lease(account, ticket).await.map_err(|e| {
+        e.message(|| {
+            tr!(
+                "Ce compte ne se synchronise pas : impossible de télécharger le message.",
+                "This account doesn’t sync: the message can’t be downloaded."
+            )
+        })
     })?;
     let source = state
         .store
@@ -268,12 +276,14 @@ async fn fetch_body(state: &AppState, id: MessageId, account: AccountId) -> CmdR
 /// Marque le fil lu dans le cache, puis sur le serveur en tâche de fond. Un marquage que le serveur ne reçoit pas reste en attente et repart à chaque passe.
 #[tauri::command]
 pub async fn mark_thread_read(app: AppHandle, state: State<'_, AppState>, id: ThreadId) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     let account = state
         .store
         .thread(id)
         .await
         .map_err(|e| e.to_string())?
         .account_id;
+    let _held = hold(&state, account, ticket).await?;
     if !state
         .store
         .mark_thread_read(id)
@@ -297,12 +307,29 @@ pub async fn set_unread(
     unread: bool,
     revealed: Option<MessageId>,
 ) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     let account = state
         .store
         .thread(thread)
         .await
         .map_err(|e| e.to_string())?
         .account_id;
+    let _held = hold(&state, account, ticket).await?;
+    // Les messages visés sont du même compte que le fil : c'est sa boîte qui est tenue.
+    for id in message.iter().chain(&revealed) {
+        let owner = state
+            .store
+            .reply_target(*id)
+            .await
+            .map_err(|e| e.to_string())?
+            .account_id;
+        if owner != account {
+            return Err(tr!(
+                "Ce message n'est pas dans ce fil.",
+                "This message isn’t in this thread."
+            ));
+        }
+    }
     let touched = match (message, unread) {
         (Some(message), _) => state.store.mark_messages(&[message], unread).await,
         (None, true) => state.store.mark_thread_unread(thread, revealed).await,
@@ -326,16 +353,31 @@ pub async fn set_unread(
     Ok(())
 }
 
+/// Retient le remplacement de la boîte du compte pendant une écriture dans sa copie locale, et la refuse si la boîte a été remplacée depuis le début de la commande.
+async fn hold(
+    state: &AppState,
+    account: AccountId,
+    ticket: thoda_sync::MailboxTicket,
+) -> CmdResult<thoda_sync::Hold> {
+    state
+        .engine
+        .hold(account, ticket)
+        .await
+        .map_err(|e| e.message(String::new))
+}
+
 /// Envoie au serveur les marquages en attente du compte, en tâche de fond. Un marquage qu'il ne reçoit pas reste en attente et repart à chaque passe.
 fn push_flags_later(state: &AppState, account: AccountId) {
-    if let Some(provider) = state.engine.provider(account) {
-        let store = state.store.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = thoda_sync::push_pending_flags(&store, provider.as_ref(), account).await {
-                log::info!("compte {account} : marquage en attente du serveur ({e})");
-            }
-        });
-    }
+    let (engine, store) = (state.engine.clone(), state.store.clone());
+    tauri::async_runtime::spawn(async move {
+        // Les marquages en attente sont relus dans le cache au moment de l'envoi : ceux de la boîte actuelle.
+        let Ok(provider) = engine.lease(account, engine.ticket()).await else {
+            return;
+        };
+        if let Err(e) = thoda_sync::push_pending_flags(&store, provider.as_ref(), account).await {
+            log::info!("compte {account} : marquage en attente du serveur ({e})");
+        }
+    });
 }
 
 /// Mode d'affichage par défaut des messages d'un compte.

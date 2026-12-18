@@ -78,9 +78,7 @@ export default {
   },
   suggestions: 'Suggested recipients',
   signature: {
-    title: 'Account signatures',
     description: 'Added to the end of messages sent from this account.',
-    account: 'Account',
     htmlLabel: 'HTML signature',
     loadFailed: '{error} Nothing can be edited until it has been read.',
     preview: 'Preview',

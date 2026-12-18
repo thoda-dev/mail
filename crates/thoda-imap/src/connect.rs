@@ -1,15 +1,18 @@
 //! Connexion et identification : TLS, STARTTLS ou (en local seulement) en clair.
 
 use std::fmt::Debug;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use thoda_core::{ProviderError, tr};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::ClientConfig;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::crypto::CryptoProvider;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 
 use crate::config::{Security, ServerConfig};
 
@@ -22,6 +25,14 @@ pub type Session = async_imap::Session<Stream>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn tls_error(e: impl std::fmt::Display) -> ProviderError {
+    ProviderError::Other(tr!("configuration TLS : {e}", "TLS configuration: {e}"))
+}
+
 /// Vérifie les certificats avec le magasin de l'OS, comme le navigateur (certificats d'entreprise compris).
 fn tls_config() -> Result<Arc<ClientConfig>, ProviderError> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -29,27 +40,124 @@ fn tls_config() -> Result<Arc<ClientConfig>, ProviderError> {
         return Ok(c.clone());
     }
     use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .and_then(|b| b.with_platform_verifier())
-        .map_err(|e| ProviderError::Other(tr!("configuration TLS : {e}", "TLS configuration: {e}")))?
+        .map_err(tls_error)?
         .with_no_client_auth();
     Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
 }
 
-async fn tls_wrap(tcp: TcpStream, host: &str) -> Result<Stream, ProviderError> {
+/// Empreinte SHA-256 d'un certificat, en hexadécimal.
+pub fn fingerprint(der: &[u8]) -> String {
+    use std::fmt::Write;
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+}
+
+/// Pour un serveur de cet ordinateur seulement (Proton Bridge et son certificat auto-signé) : le certificat de l'OS d'abord, sinon celui retenu pour le compte. Celui qui a été présenté et refusé est gardé, pour pouvoir le retenir à la demande de l'utilisateur.
+#[derive(Debug)]
+struct LocalVerifier {
+    system: rustls_platform_verifier::Verifier,
+    pinned: Option<String>,
+    refused: Mutex<Option<String>>,
+}
+
+impl ServerCertVerifier for LocalVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+        let refused =
+            match self
+                .system
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            {
+                Ok(verified) => return Ok(verified),
+                Err(e) => e,
+            };
+        let presented = fingerprint(end_entity);
+        if self.pinned.as_deref() == Some(presented.as_str()) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        *self.refused.lock().expect("verrou du certificat refusé") = Some(presented);
+        Err(refused)
+    }
+
+    // La signature de l'échange prouve que le serveur détient la clé du certificat, retenu ou non.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        self.system.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        self.system.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.system.supported_verify_schemes()
+    }
+}
+
+/// Chiffre une connexion établie. Vers cet ordinateur, un certificat que l'OS ne reconnaît pas est accepté s'il est celui retenu pour ce serveur ; sinon son empreinte revient dans [`ProviderError::LocalCertificate`].
+pub async fn tls(tcp: TcpStream, server: &ServerConfig) -> Result<TlsStream<TcpStream>, ProviderError> {
+    let host = &server.host;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| {
         ProviderError::Other(tr!(
             "nom de serveur invalide : {host}",
             "invalid server name: {host}"
         ))
     })?;
-    let tls = TlsConnector::from(tls_config()?)
-        .connect(name, tcp)
-        .await
-        .map_err(|e| ProviderError::Network(tls_message(&e)))?;
-    Ok(Box::new(tls))
+    let local = tcp.peer_addr().is_ok_and(|peer| is_local(peer.ip()));
+    let (config, verifier) = if local {
+        let verifier = Arc::new(LocalVerifier {
+            system: rustls_platform_verifier::Verifier::new(provider()).map_err(tls_error)?,
+            pinned: server.certificate.clone(),
+            refused: Mutex::new(None),
+        });
+        let config = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(tls_error)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
+        (Arc::new(config), Some(verifier))
+    } else {
+        (tls_config()?, None)
+    };
+    match TlsConnector::from(config).connect(name, tcp).await {
+        Ok(stream) => Ok(stream),
+        Err(e) => {
+            let refused =
+                verifier.and_then(|v| v.refused.lock().expect("verrou du certificat refusé").take());
+            Err(match refused {
+                Some(fingerprint) => ProviderError::LocalCertificate(fingerprint),
+                None => ProviderError::Network(tls_message(&e)),
+            })
+        }
+    }
+}
+
+async fn tls_wrap(tcp: TcpStream, server: &ServerConfig) -> Result<Stream, ProviderError> {
+    Ok(Box::new(tls(tcp, server).await?))
 }
 
 fn tls_message(e: &std::io::Error) -> String {
@@ -79,8 +187,8 @@ async fn connect_inner(server: &ServerConfig, password: &str) -> Result<Session,
     login(client, server, password).await
 }
 
-/// Connexion jusqu'au message d'accueil (et STARTTLS), sans s'identifier.
-async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, ProviderError> {
+/// Connexion TCP au serveur. Sans chiffrement, seulement vers cet ordinateur.
+pub async fn tcp(server: &ServerConfig) -> Result<TcpStream, ProviderError> {
     let tcp = tokio::time::timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((server.host.as_str(), server.port)),
@@ -104,16 +212,22 @@ async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, Provi
     })?;
     let _ = tcp.set_nodelay(true);
     // L'adresse réellement jointe, pas le nom : un nom local qui pointerait ailleurs ne passe pas.
-    if server.security == Security::None && !tcp.peer_addr().is_ok_and(|peer| plaintext_allowed(peer.ip())) {
+    if server.security == Security::None && !tcp.peer_addr().is_ok_and(|peer| is_local(peer.ip())) {
         // Le message est préfixé par l'hôte à l'ajout du compte.
         return Err(ProviderError::Other(tr!(
             "connexion sans chiffrement refusée hors de cet ordinateur, choisis TLS ou STARTTLS",
             "unencrypted connections are refused outside this computer, choose TLS or STARTTLS"
         )));
     }
+    Ok(tcp)
+}
+
+/// Connexion jusqu'au message d'accueil (et STARTTLS), sans s'identifier.
+async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, ProviderError> {
+    let tcp = tcp(server).await?;
 
     let mut client = match server.security {
-        Security::Tls => async_imap::Client::new(tls_wrap(tcp, &server.host).await?),
+        Security::Tls => async_imap::Client::new(tls_wrap(tcp, server).await?),
         Security::None => async_imap::Client::new(Box::new(tcp) as Stream),
         Security::Starttls => {
             let mut plain = async_imap::Client::new(tcp);
@@ -124,7 +238,7 @@ async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, Provi
                 .map_err(|e| {
                     ProviderError::Network(tr!("STARTTLS refusé ({e})", "STARTTLS was refused ({e})"))
                 })?;
-            let stream = tls_wrap(plain.into_inner(), &server.host).await?;
+            let stream = tls_wrap(plain.into_inner(), server).await?;
             // Pas de nouveau message d'accueil après STARTTLS.
             return Ok(async_imap::Client::new(stream));
         }
@@ -133,8 +247,8 @@ async fn open(server: &ServerConfig) -> Result<async_imap::Client<Stream>, Provi
     Ok(client)
 }
 
-/// Sans chiffrement, l'identifiant et le mot de passe circulent en clair : seulement vers cet ordinateur (Proton Bridge, tests).
-fn plaintext_allowed(peer: std::net::IpAddr) -> bool {
+/// Une adresse de cet ordinateur : le mot de passe peut y circuler en clair, et un certificat auto-signé (Proton Bridge) y être retenu.
+fn is_local(peer: std::net::IpAddr) -> bool {
     peer.is_loopback() || peer.to_canonical().is_loopback()
 }
 
@@ -202,10 +316,10 @@ mod tests {
 
     #[test]
     fn plaintext_only_to_this_machine() {
-        assert!(plaintext_allowed("127.0.0.1".parse().unwrap()));
-        assert!(plaintext_allowed("::1".parse().unwrap()));
-        assert!(!plaintext_allowed("192.168.1.20".parse().unwrap()));
-        assert!(!plaintext_allowed("93.184.216.34".parse().unwrap()));
-        assert!(!plaintext_allowed("2001:db8::1".parse().unwrap()));
+        assert!(is_local("127.0.0.1".parse().unwrap()));
+        assert!(is_local("::1".parse().unwrap()));
+        assert!(!is_local("192.168.1.20".parse().unwrap()));
+        assert!(!is_local("93.184.216.34".parse().unwrap()));
+        assert!(!is_local("2001:db8::1".parse().unwrap()));
     }
 }

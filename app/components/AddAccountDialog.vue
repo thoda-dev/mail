@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import type { Security, ServerConfig } from '~/bindings'
+import type { ServerConfig } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
 const { t } = useI18n()
@@ -11,15 +11,8 @@ const { email, password, displayName, busy, error, oauthOnly, config, source, ed
   address => toast.add({ title: t('accounts.add.added'), description: t('accounts.add.syncing', { address }), icon: 'i-lucide-check' }),
 )
 
-const securityItems = computed<{ label: string, value: Security }[]>(() => [
-  { label: 'TLS', value: 'tls' },
-  { label: 'STARTTLS', value: 'starttls' },
-  { label: t('accounts.add.securityNone'), value: 'none' },
-])
-
 function describe(server: ServerConfig) {
-  const security = securityItems.value.find(s => s.value === server.security)?.label ?? server.security
-  return `${server.host}:${server.port} · ${security}`
+  return describeServer(server, t('accounts.add.securityNone'))
 }
 </script>
 
@@ -99,12 +92,17 @@ function describe(server: ServerConfig) {
                   class="font-normal text-muted"
                 >· {{ t(`accounts.add.source.${source}`) }}</span>
               </p>
-              <p
-                v-if="!editServers"
-                class="truncate text-muted"
-              >
-                {{ t('accounts.add.incoming', { server: describe(config.imap) }) }}
-              </p>
+              <template v-if="!editServers">
+                <p class="truncate text-muted">
+                  {{ t('accounts.add.incoming', { server: describe(config.imap) }) }}
+                </p>
+                <p
+                  v-if="config.smtp"
+                  class="truncate text-muted"
+                >
+                  {{ t('accounts.add.outgoing', { server: describe(config.smtp) }) }}
+                </p>
+              </template>
             </div>
             <UButton
               v-if="!editServers"
@@ -118,69 +116,17 @@ function describe(server: ServerConfig) {
 
           <div
             v-if="editServers"
-            class="mt-3 flex flex-col gap-3"
+            class="mt-3 flex flex-col gap-4"
           >
-            <p class="text-xs font-semibold uppercase text-muted">
-              {{ t('accounts.add.incomingImap') }}
-            </p>
-            <div class="grid grid-cols-[1fr_6rem] gap-2">
-              <UFormField :label="t('accounts.add.server')">
-                <UInput
-                  v-model="config.imap.host"
-                  class="w-full"
-                />
-              </UFormField>
-              <UFormField :label="t('accounts.add.port')">
-                <UInput
-                  v-model.number="config.imap.port"
-                  type="number"
-                  class="w-full"
-                />
-              </UFormField>
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <UFormField :label="t('accounts.add.encryption')">
-                <USelect
-                  v-model="config.imap.security"
-                  :items="securityItems"
-                  class="w-full"
-                />
-              </UFormField>
-              <UFormField :label="t('accounts.add.username')">
-                <UInput
-                  v-model="config.imap.username"
-                  class="w-full"
-                />
-              </UFormField>
-            </div>
-
-            <template v-if="config.smtp">
-              <p class="mt-1 text-xs font-semibold uppercase text-muted">
-                {{ t('accounts.add.outgoingSmtp') }}
-              </p>
-              <div class="grid grid-cols-[1fr_6rem_8rem] gap-2">
-                <UFormField :label="t('accounts.add.server')">
-                  <UInput
-                    v-model="config.smtp.host"
-                    class="w-full"
-                  />
-                </UFormField>
-                <UFormField :label="t('accounts.add.port')">
-                  <UInput
-                    v-model.number="config.smtp.port"
-                    type="number"
-                    class="w-full"
-                  />
-                </UFormField>
-                <UFormField :label="t('accounts.add.encryption')">
-                  <USelect
-                    v-model="config.smtp.security"
-                    :items="securityItems"
-                    class="w-full"
-                  />
-                </UFormField>
-              </div>
-            </template>
+            <ServerFields
+              v-model:server="config.imap"
+              :title="t('accounts.add.incomingImap')"
+            />
+            <ServerFields
+              v-if="config.smtp"
+              v-model:server="config.smtp"
+              :title="t('accounts.add.outgoingSmtp')"
+            />
           </div>
         </div>
       </form>

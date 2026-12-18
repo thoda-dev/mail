@@ -27,6 +27,8 @@ export const useMailStore = defineStore('mail', () => {
   /** Adresses d'envoi des comptes, en plus de leur principale. */
   const addresses = ref<AccountAddress_Serialize[]>([])
   const unreadByAccount = ref<Record<number, number>>({})
+  /** Remplacements de boîte de chaque compte depuis le lancement (autre serveur ou identifiant, copie locale effacée). */
+  const replacedMailboxes = ref<Record<number, number>>({})
   const rows = ref<ListRow_Serialize[]>([])
   const unreadCount = ref(0)
   const syncing = ref(new Set<number>())
@@ -242,6 +244,9 @@ export const useMailStore = defineStore('mail', () => {
         await refreshAccounts()
         await refresh()
       }),
+      await events.mailboxReplaced.listen(({ payload }) => {
+        replacedMailboxes.value = { ...replacedMailboxes.value, [payload.accountId]: (replacedMailboxes.value[payload.accountId] ?? 0) + 1 }
+      }),
       await events.syncStatus.listen(({ payload }) => {
         const next = new Set(syncing.value)
         if (payload.syncing) next.add(payload.accountId)
@@ -283,8 +288,13 @@ export const useMailStore = defineStore('mail', () => {
     ready.value = false
   }
 
+  /** Identité de la boîte d'un compte : les identifiants SQLite se réutilisent, d'un compte retiré à un autre comme d'une boîte remplacée à la suivante. */
+  function mailboxKey(account: Account_Serialize): string {
+    return `${account.kind}:${account.email}:${replacedMailboxes.value[account.id] ?? 0}`
+  }
+
   return {
-    ready, error, prefs, accounts, groups, addresses, unreadByAccount, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
+    ready, error, prefs, accounts, groups, addresses, unreadByAccount, replacedMailboxes, mailboxKey, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
     hasAccounts, hasDemo, selectedAccounts, myEmails, sections,
     init, dispose, refresh, setFilter, setAccounts, setMode, setUnreadFirst, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
   }

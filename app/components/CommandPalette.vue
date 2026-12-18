@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
-import type { Account_Serialize } from '~/bindings'
 
 const open = defineModel<boolean>('open', { default: false })
-const emit = defineEmits<{ about: [], addAccount: [], removeAccount: [account: Account_Serialize], signatures: [], blocked: [], groups: [], shortcuts: [], contacts: [], sendingAddresses: [] }>()
+const emit = defineEmits<{ about: [], addAccount: [], accounts: [], blocked: [], groups: [], shortcuts: [], contacts: [] }>()
 
 const { t } = useI18n()
 const mail = useMailStore()
@@ -88,20 +87,11 @@ const groups = computed<CommandPaletteGroup<CommandPaletteItem>[]>(() => [
     label: t('app.palette.groups.accounts'),
     items: [
       ...(mail.hasAccounts ? [{ label: t('app.palette.syncNow'), icon: 'i-lucide-refresh-cw', onSelect: run(() => mail.syncNow()) }] : []),
+      ...(mail.hasAccounts ? [{ label: t('app.palette.manageAccounts'), icon: 'i-lucide-user-cog', onSelect: run(() => emit('accounts')) }] : []),
       { label: t('app.palette.addAccount'), icon: 'i-lucide-user-plus', onSelect: run(() => emit('addAccount')) },
       { label: t('app.palette.contacts'), icon: 'i-lucide-contact', onSelect: run(() => emit('contacts')) },
-      ...(mail.hasAccounts ? [{ label: t('app.palette.sendingAddresses'), icon: 'i-lucide-at-sign', onSelect: run(() => emit('sendingAddresses')) }] : []),
       ...(mail.hasAccounts ? [{ label: t('app.palette.accountGroups'), icon: 'i-lucide-folders', onSelect: run(() => emit('groups')) }] : []),
-      ...(mail.hasAccounts ? [{ label: t('app.palette.signatures'), icon: 'i-lucide-signature', onSelect: run(() => emit('signatures')) }] : []),
       ...(mail.hasAccounts ? [{ label: t('app.palette.blockedSenders'), icon: 'i-lucide-ban', onSelect: run(() => emit('blocked')) }] : []),
-      ...mail.accounts
-        .filter(account => account.kind !== 'demo')
-        .map(account => ({
-          label: t('app.palette.removeAccount', { label: account.label }),
-          suffix: account.email,
-          icon: 'i-lucide-user-minus',
-          onSelect: run(() => emit('removeAccount', account)),
-        })),
     ],
   },
   {

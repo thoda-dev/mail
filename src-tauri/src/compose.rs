@@ -55,9 +55,10 @@ pub struct Draft {
 /// Prépare la réponse à un message : à qui, sous quel objet.
 #[tauri::command]
 pub async fn reply_draft(state: State<'_, AppState>, message: MessageId) -> CmdResult<ReplyDraft> {
+    let ticket = state.engine.ticket();
     let mut target = state.store.reply_target(message).await.map_err(err)?;
     if target.reply_to.is_none() {
-        target.reply_to = Some(fetch_reply_to(&state, message, &target).await);
+        target.reply_to = Some(fetch_reply_to(&state, message, &target, ticket).await);
     }
     let account = state.store.account(target.account_id).await.map_err(err)?;
     let addresses = own_addresses(&state, account.id).await?;
@@ -72,8 +73,13 @@ pub async fn reply_draft(state: State<'_, AppState>, message: MessageId) -> CmdR
 }
 
 /// `Reply-To` d'un message synchronisé avant que l'appli le relève, lu sur le serveur et gardé. Sans réponse du serveur, on répond à l'expéditeur.
-async fn fetch_reply_to(state: &AppState, message: MessageId, target: &ReplyTarget) -> Vec<Address> {
-    let Some(provider) = state.engine.provider(target.account_id) else {
+async fn fetch_reply_to(
+    state: &AppState,
+    message: MessageId,
+    target: &ReplyTarget,
+    ticket: thoda_sync::MailboxTicket,
+) -> Vec<Address> {
+    let Ok(provider) = state.engine.lease(target.account_id, ticket).await else {
         return vec![];
     };
     let Ok(Some(source)) = state.store.message_location(message).await else {
@@ -179,6 +185,8 @@ fn dedup(list: &[Address], already: &[Address], me: &[String]) -> Vec<Address> {
 /// Envoie un message rédigé dans l'appli. Une réponse reprend les en-têtes du fil et cite le message auquel elle répond. Renvoie ce qu'il faut signaler malgré l'envoi réussi.
 #[tauri::command]
 pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult<Option<String>> {
+    // Avant de lire le compte et le message auquel on répond : remplacée entre-temps, la boîte ne reçoit pas ce qui a été préparé avec l'ancienne.
+    let ticket = state.engine.ticket();
     let account = state.store.account(draft.account_id).await.map_err(err)?;
     let target = match draft.reply_to {
         Some(id) => Some(state.store.reply_target(id).await.map_err(err)?),
@@ -193,11 +201,13 @@ pub async fn send_message(state: State<'_, AppState>, draft: Draft) -> CmdResult
     let signature = state.store.signature(account.id).await.map_err(err)?;
     let mut message = outgoing(from, &draft, target.as_ref(), signature.as_deref(), now())?;
     message.attachments = crate::attachments::read_attachments(&state.picked_files, &draft.attachments)?;
-    let provider = state.engine.provider(account.id).ok_or_else(|| {
-        tr!(
-            "Ce compte n'est pas connecté : réessaie dans un instant.",
-            "This account isn’t connected: try again in a moment."
-        )
+    let provider = state.engine.lease(account.id, ticket).await.map_err(|e| {
+        e.message(|| {
+            tr!(
+                "Ce compte n'est pas connecté : réessaie dans un instant.",
+                "This account isn’t connected: try again in a moment."
+            )
+        })
     })?;
     let report = provider
         .send(&message)

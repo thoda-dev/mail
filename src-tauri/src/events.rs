@@ -17,6 +17,13 @@ pub struct MailChanged {
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 pub struct AccountsChanged;
 
+/// La boîte d'un compte a été remplacée (autre serveur ou identifiant) et sa copie locale effacée : ce qui est affiché ou en cours de rédaction pour lui vient de l'ancienne boîte, et ses identifiants pourront désigner des messages de la nouvelle.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct MailboxReplaced {
+    pub account_id: AccountId,
+}
+
 /// État de la synchro d'un compte.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 #[serde(rename_all = "camelCase")]

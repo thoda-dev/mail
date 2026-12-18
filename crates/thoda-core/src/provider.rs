@@ -12,6 +12,8 @@ pub enum ProviderError {
     Network(String),
     FolderGone(String),
     Unsupported,
+    /// Certificat d'un serveur de cet ordinateur que ni l'OS ni le compte ne reconnaissent ; porte son empreinte.
+    LocalCertificate(String),
     Other(String),
 }
 
@@ -28,6 +30,10 @@ impl std::fmt::Display for ProviderError {
             ProviderError::Unsupported => f.write_str(&tr!(
                 "opération non prise en charge par ce type de compte",
                 "this operation isn’t supported by this type of account"
+            )),
+            ProviderError::LocalCertificate(_) => f.write_str(&tr!(
+                "certificat du serveur local inconnu : vérifie et enregistre ses réglages dans Gestion des comptes",
+                "unknown certificate on the local server: check and save its settings in Manage accounts"
             )),
             ProviderError::Other(e) => f.write_str(e),
         }

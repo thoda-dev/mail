@@ -1210,6 +1210,7 @@ mod tests {
             port,
             security: Security::None,
             username: "moi".into(),
+            certificate: None,
         }
     }
 
@@ -1255,6 +1256,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         );
@@ -1308,6 +1310,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         );
@@ -1430,6 +1433,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             commands,
         )
@@ -1482,6 +1486,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             commands,
         )
@@ -1769,6 +1774,7 @@ mod tests {
                 port: closed,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         )
@@ -1824,6 +1830,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         );
@@ -1875,6 +1882,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         )
@@ -1924,6 +1932,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         );
@@ -1969,6 +1978,7 @@ mod tests {
                 port,
                 security: Security::None,
                 username: "moi".into(),
+                certificate: None,
             },
             "secret".into(),
         );

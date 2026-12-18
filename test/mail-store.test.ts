@@ -84,6 +84,7 @@ vi.mock('~/bindings', () => {
     events: {
       mailChanged: event('mailChanged'),
       accountsChanged: event('accountsChanged'),
+      mailboxReplaced: event('mailboxReplaced'),
       syncStatus: event('syncStatus'),
     },
   }
@@ -134,6 +135,17 @@ describe('useMailStore.init', () => {
     await mail.init()
     syncWrites('mailChanged')
     await vi.waitFor(() => expect(mail.rows).toHaveLength(1), { timeout: 500 })
+  })
+
+  it('compte les remplacements de boîte de chaque compte, et l’identité de sa boîte change avec eux', async () => {
+    const store = useMailStore()
+    await store.init()
+    const account = { id: 1, kind: 'imap', email: 'moi@exemple.fr' } as never
+    const before = store.mailboxKey(account)
+    backend.listeners.get('mailboxReplaced')!({ payload: { accountId: 1 } })
+    backend.listeners.get('mailboxReplaced')!({ payload: { accountId: 1 } })
+    expect(store.replacedMailboxes).toEqual({ 1: 2 })
+    expect(store.mailboxKey(account)).not.toBe(before)
   })
 
   it('enregistre les préférences dans l’ordre des modifications', async () => {

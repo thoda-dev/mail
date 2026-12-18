@@ -532,7 +532,7 @@ export const useComposerStore = defineStore('composer', () => {
 
   function accountKey(accountId: number): string | null {
     const account = mail.accounts.find(a => a.id === accountId)
-    return account ? `${account.kind}:${account.email}` : null
+    return account ? mail.mailboxKey(account) : null
   }
 
   /**
@@ -727,10 +727,10 @@ export const useComposerStore = defineStore('composer', () => {
   /** Brouillons en cours d'envoi : rien ne les enregistre entre-temps. */
   const sendingDrafts = new WeakSet<ComposeDraft>()
 
-  // Les identifiants SQLite se réutilisent : un compte retiré emporte ses brouillons, avant qu'un autre compte reprenne son identifiant et ses fils.
+  // Les identifiants SQLite se réutilisent : un compte retiré, ou dont la boîte est remplacée, emporte ses brouillons, avant qu'un autre compte ou la nouvelle boîte reprenne ses identifiants de fils et de messages. Leur copie sur le serveur n'est pas touchée.
   let identities = new Map<number, string>()
-  watch(() => mail.accounts, (accounts) => {
-    const current = new Map(accounts.map(a => [a.id, `${a.kind}:${a.email}`]))
+  watch([() => mail.accounts, () => mail.replacedMailboxes], ([accounts]) => {
+    const current = new Map(accounts.map(a => [a.id, mail.mailboxKey(a)]))
     const gone = (id: number | null) => id !== null && identities.has(id) && identities.get(id) !== current.get(id)
     replies.value = Object.fromEntries(Object.entries(replies.value).filter(([, draft]) => !gone(draft.accountId)))
     if (fresh.value && gone(fresh.value.accountId)) dropNew()

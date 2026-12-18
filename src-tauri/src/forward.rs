@@ -31,12 +31,13 @@ pub async fn forward_draft(
     state: State<'_, AppState>,
     message: MessageId,
 ) -> CmdResult<ForwardDraft> {
+    let ticket = state.engine.ticket();
     let target = state
         .store
         .reply_target(message)
         .await
         .map_err(|e| e.to_string())?;
-    let (text, attachments) = match crate::attachments::message_source(&state, message).await {
+    let (text, attachments) = match crate::attachments::message_source(&state, message, ticket).await {
         Ok(raw) => {
             let (text, files) = source_parts(&raw);
             (

@@ -148,6 +148,41 @@ describe('useComposerStore', () => {
     expect(composer.fresh).toMatchObject({ accountId: 1, body: '' })
   })
 
+  it('la boîte d’un compte remplacée emporte ses réponses et son nouveau message, sans toucher au serveur', async () => {
+    const composer = useComposerStore()
+    const mail = useMailStore()
+    const kept = composer.reply(thread(1, 3))!
+    const dropped = composer.reply(thread(2, 6, 7))!
+    composer.replies[dropped]!.body = 'Oui'
+    composer.openNew()
+    composer.fresh!.body = 'Bonjour'
+    expect(composer.fresh!.accountId).toBe(2)
+
+    mail.replacedMailboxes = { 2: 1 }
+    await nextTick()
+    expect(Object.keys(composer.replies)).toEqual([kept])
+    expect(composer.fresh).toBeNull()
+    expect(backend.discarded).toEqual([])
+    // Un fil de la nouvelle boîte, même avec les mêmes Message-ID, ne retrouve pas l'ancienne réponse.
+    const fresh = composer.reply(thread(2, 6, 7))!
+    expect(fresh).not.toBe(dropped)
+    expect(composer.replies[fresh]!.body).toBe('')
+  })
+
+  it('un brouillon lu pendant le remplacement de la boîte de son compte ne se rouvre pas', async () => {
+    backend.serverDrafts[41] = { draftId: 'y@exemple.fr', accountId: 2, from: null, to: [], cc: [], bcc: [], subject: 'Lent', body: 'Lent', replyTo: null, replyToHeader: null, attachments: [] }
+    let release!: () => void
+    backend.openGates[41] = new Promise(resolve => (release = resolve))
+    const composer = useComposerStore()
+    const resuming = composer.resumeNew(41, 'y@exemple.fr')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    useMailStore().replacedMailboxes = { 2: 1 }
+    await nextTick()
+    release()
+    await resuming
+    expect(composer.fresh).toBeNull()
+  })
+
   it('la réponse reçoit ses destinataires une fois, sans perdre ce qui est déjà écrit', async () => {
     const composer = useComposerStore()
     const key = composer.reply(thread(2, 6, 7))!

@@ -8,12 +8,11 @@ import { unsavedWarning } from '~/stores/composer'
 const mail = useMailStore()
 const reader = useReaderStore()
 const composer = useComposerStore()
-const signaturesOpen = ref(false)
 const blockedOpen = ref(false)
 const groupsOpen = ref(false)
 const shortcutsOpen = ref(false)
 const contactsOpen = ref(false)
-const sendingAddressesOpen = ref(false)
+const accountsOpen = ref(false)
 const paletteOpen = ref(false)
 const aboutOpen = ref(false)
 const addAccountOpen = ref(false)
@@ -31,7 +30,7 @@ useDockBadge(() => mail.unreadByAccount)
 
 const overlays = useOverlay().overlays
 /** Une fenêtre ouverte (confirmations comprises) garde ses touches : Échap la ferme sans fermer la lecture. */
-const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || signaturesOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || contactsOpen.value || sendingAddressesOpen.value || overlays.some(o => o.isOpen))
+const dialogOpen = computed(() => paletteOpen.value || aboutOpen.value || addAccountOpen.value || removeOpen.value || accountsOpen.value || blockedOpen.value || groupsOpen.value || shortcutsOpen.value || contactsOpen.value || overlays.some(o => o.isOpen))
 
 const filing = useFiling()
 const forwarding = useForward()
@@ -162,20 +161,21 @@ onBeforeUnmount(() => {
       v-model:open="paletteOpen"
       @about="aboutOpen = true"
       @add-account="addAccountOpen = true"
-      @remove-account="askRemove"
-      @signatures="signaturesOpen = true"
+      @accounts="accountsOpen = true"
       @blocked="blockedOpen = true"
       @groups="groupsOpen = true"
       @shortcuts="shortcutsOpen = true"
       @contacts="contactsOpen = true"
-      @sending-addresses="sendingAddressesOpen = true"
     />
-    <SignatureDialog v-model:open="signaturesOpen" />
+    <AccountsDialog
+      v-model:open="accountsOpen"
+      @add-account="addAccountOpen = true"
+      @remove-account="askRemove"
+    />
     <BlockedSendersDialog v-model:open="blockedOpen" />
     <GroupsDialog v-model:open="groupsOpen" />
     <ShortcutsDialog v-model:open="shortcutsOpen" />
     <ContactsDialog v-model:open="contactsOpen" />
-    <SendingAddressesDialog v-model:open="sendingAddressesOpen" />
     <AboutDialog v-model:open="aboutOpen" />
     <AddAccountDialog v-model:open="addAccountOpen" />
     <RemoveAccountDialog

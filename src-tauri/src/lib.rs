@@ -60,6 +60,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
             accounts::discover_account,
             accounts::add_imap_account,
             accounts::remove_account,
+            accounts::account_servers,
+            accounts::update_account_servers,
             accounts::sync_states,
             accounts::sync_now,
             reading::open_thread,
@@ -95,6 +97,7 @@ fn specta_builder() -> Builder<tauri::Wry> {
         .events(collect_events![
             events::MailChanged,
             events::AccountsChanged,
+            events::MailboxReplaced,
             events::SyncStatus,
             events::UpdateStatus,
             events::FlushDrafts,

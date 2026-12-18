@@ -12,7 +12,7 @@ use thoda_core::{AccountId, AccountKind, NewAccount, ProviderError};
 use thoda_imap::{Discovery, ImapAccountConfig};
 
 use crate::credentials;
-use crate::events::AccountsChanged;
+use crate::events::{AccountsChanged, MailboxReplaced};
 use crate::prefs::Prefs;
 use crate::state::{AppState, SyncState};
 
@@ -54,9 +54,8 @@ pub async fn add_imap_account(
         ));
     }
 
-    thoda_imap::check_login(&account.config.imap, &account.password)
-        .await
-        .map_err(|e| login_message(&e, &account.config.imap.host))?;
+    let mut config = account.config;
+    check_servers(&mut config, &account.password).await?;
 
     credentials::store(AccountKind::Imap, &email, &account.password).await?;
     let used: Vec<&str> = existing.iter().map(|a| a.color.as_str()).collect();
@@ -69,7 +68,7 @@ pub async fn add_imap_account(
             email: email.clone(),
             display_name: account.display_name.filter(|n| !n.trim().is_empty()),
             color: pick_color(&used).into(),
-            config_json: serde_json::to_string(&account.config).map_err(|e| e.to_string())?,
+            config_json: serde_json::to_string(&config).map_err(|e| e.to_string())?,
         })
         .await;
     let id = match created {
@@ -86,6 +85,113 @@ pub async fn add_imap_account(
     drop(ids);
     AccountsChanged.emit(&app).map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+/// Serveurs d'un compte IMAP, pour les vérifier ou les corriger.
+#[tauri::command]
+pub async fn account_servers(state: State<'_, AppState>, id: AccountId) -> CmdResult<ImapAccountConfig> {
+    let json = state.store.account_config(id).await.map_err(|e| e.to_string())?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+/// Corrige les serveurs d'un compte IMAP, et son mot de passe s'il est donné. Rien n'est enregistré si la réception ou l'envoi refuse ces réglages ; la synchro repart ensuite avec eux. Renvoie les réglages enregistrés, certificat local retenu compris.
+#[tauri::command]
+pub async fn update_account_servers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: AccountId,
+    mut config: ImapAccountConfig,
+    password: Option<String>,
+) -> CmdResult<ImapAccountConfig> {
+    let seen = state.store.account(id).await.map_err(|e| e.to_string())?;
+    // Tenu jusqu'au redémarrage de la synchro : un retrait de ce compte attend.
+    let _locked = state.account_locks.lock(&seen.email).await;
+    // Relu sous le verrou : retiré entre-temps, ou identifiant réattribué à un autre compte.
+    let account = match state.store.account(id).await {
+        Ok(current) if current.kind == seen.kind && current.email == seen.email => current,
+        Ok(_) | Err(thoda_store::StoreError::NotFound(_)) => {
+            return Err(tr!(
+                "Ce compte n'est plus dans Thoda Mail.",
+                "This account is no longer in Thoda Mail."
+            ));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if account.kind != AccountKind::Imap {
+        return Err(tr!(
+            "Ce compte n'a pas de serveurs à régler.",
+            "This account has no servers to set up."
+        ));
+    }
+    // Peut-être une autre boîte (autre hôte, port ou identifiant) : ses UID n'ont rien à voir avec ceux du cache, même à UIDVALIDITY égal.
+    let previous = state.store.account_config(id).await.map_err(|e| e.to_string())?;
+    let other_mailbox = serde_json::from_str::<ImapAccountConfig>(&previous)
+        .map_or(true, |previous| !previous.imap.same_mailbox(&config.imap));
+    let new_password = password.filter(|p| !p.is_empty());
+    let password = match &new_password {
+        Some(p) => p.clone(),
+        None => credentials::load(AccountKind::Imap, &account.email).await?,
+    };
+    check_servers(&mut config, &password).await?;
+    if new_password.is_some() {
+        credentials::store(AccountKind::Imap, &account.email, &password).await?;
+    }
+    let json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
+    if !other_mailbox {
+        state
+            .store
+            .set_account_config(id, &json)
+            .await
+            .map_err(|e| e.to_string())?;
+        state.engine.stop(id);
+        state.start_sync(account);
+        return Ok(config);
+    }
+    // Les opérations sur l'ancienne boîte (rangement, envoi…) et sa synchro sont terminées avant d'effacer : aucune de leurs écritures ne peut suivre. Celles qui arrivent attendent la nouvelle boîte.
+    // Déclarée après le verrou du compte, la garde est relâchée avant lui : la boîte change d'époque avant qu'une pièce jointe en attente de ce verrou revérifie la sienne.
+    let _alone = state.engine.replacing(id).await;
+    let reset = state.store.reset_account_mail(id, &json).await;
+    let announced = match reset {
+        Ok(()) => {
+            state.sink.states.forget(id);
+            crate::attachments::forget_account(&app, account.kind, &account.email);
+            // Avant la synchro de la nouvelle boîte : le front ferme la lecture et abandonne la rédaction de l'ancienne avant qu'un de ses identifiants puisse désigner un nouveau message.
+            MailboxReplaced { account_id: id }
+                .emit(&app)
+                .and_then(|()| AccountsChanged.emit(&app))
+                .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    // Relancée dans tous les cas : sur l'ancienne configuration si l'effacement a échoué.
+    state.start_sync(account);
+    announced?;
+    Ok(config)
+}
+
+/// S'identifie à la réception puis à l'envoi : un compte qui reçoit mais ne peut pas envoyer se voit tout de suite.
+///
+/// Un serveur de cet ordinateur au certificat inconnu de l'OS (Proton Bridge) : ce certificat est retenu, puisque l'utilisateur vient de demander l'ajout ou l'enregistrement de ces réglages. Il est ensuite exigé à chaque connexion.
+async fn check_servers(config: &mut ImapAccountConfig, password: &str) -> CmdResult<()> {
+    let imap = match thoda_imap::check_login(&config.imap, password).await {
+        Err(ProviderError::LocalCertificate(fingerprint)) => {
+            config.imap.certificate = Some(fingerprint);
+            thoda_imap::check_login(&config.imap, password).await
+        }
+        other => other,
+    };
+    imap.map_err(|e| login_message(&e, &config.imap.host))?;
+    if let Some(smtp) = &mut config.smtp {
+        let sent = match thoda_imap::check_smtp(smtp, password).await {
+            Err(ProviderError::LocalCertificate(fingerprint)) => {
+                smtp.certificate = Some(fingerprint);
+                thoda_imap::check_smtp(smtp, password).await
+            }
+            other => other,
+        };
+        sent.map_err(|e| tr!("Envoi : {}", "Sending: {}", login_message(&e, &smtp.host)))?;
+    }
+    Ok(())
 }
 
 /// Retire un compte, son cache local et son mot de passe. Rien n'est touché sur le serveur.
