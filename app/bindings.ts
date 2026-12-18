@@ -51,6 +51,10 @@ export const commands = {
 	addImapAccount: (account: NewImapAccount_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<number>("add_imap_account", { account }, options),
 	/** Retire un compte, son cache local et son mot de passe. Rien n'est touché sur le serveur. */
 	removeAccount: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_account", { id }, options),
+	/** Serveurs d'un compte IMAP, pour les vérifier ou les corriger. */
+	accountServers: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<ImapAccountConfig_Serialize>("account_servers", { id }, options),
+	/** Corrige les serveurs d'un compte IMAP, et son mot de passe s'il est donné. Rien n'est enregistré si la réception ou l'envoi refuse ces réglages ; la synchro repart ensuite avec eux. Renvoie les réglages enregistrés, certificat local retenu compris. */
+	updateAccountServers: (id: number, config: ImapAccountConfig_Deserialize, password: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImapAccountConfig_Serialize>("update_account_servers", { id, config, password }, options),
 	/** État de synchro de chaque compte depuis le lancement. */
 	syncStates: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in number]: SyncState_Serialize }>("sync_states", undefined, options),
 	/** Synchronise tout de suite les comptes donnés (tous si `None`). Un compte dont la synchro n'a pas pu démarrer (trousseau…) est relancé. */
@@ -119,6 +123,7 @@ export const events = {
 	accountsChanged: makeEvent<AccountsChanged, AccountsChanged>("accounts-changed"),
 	flushDrafts: makeEvent<FlushDrafts, FlushDrafts>("flush-drafts"),
 	mailChanged: makeEvent<MailChanged, MailChanged>("mail-changed"),
+	mailboxReplaced: makeEvent<MailboxReplaced, MailboxReplaced>("mailbox-replaced"),
 	syncStatus: makeEvent<SyncStatus_Serialize, SyncStatus_Deserialize>("sync-status"),
 	updateStatus: makeEvent<UpdateStatus, UpdateStatus>("update-status"),
 };
@@ -370,14 +375,14 @@ export type ImapAccountConfig = ImapAccountConfig_Serialize | ImapAccountConfig_
 
 /**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
 export type ImapAccountConfig_Deserialize = {
-	imap: ServerConfig,
-	smtp?: ServerConfig | null,
+	imap: ServerConfig_Deserialize,
+	smtp?: ServerConfig_Deserialize | null,
 };
 
 /**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
 export type ImapAccountConfig_Serialize = {
-	imap: ServerConfig,
-	smtp: ServerConfig | null,
+	imap: ServerConfig_Serialize,
+	smtp: ServerConfig_Serialize | null,
 };
 
 /**  Langue de l'appli. */
@@ -478,6 +483,11 @@ export type ListRow_Serialize = {
 export type MailChanged = {
 	accountId: number,
 	threadIds: number[],
+};
+
+/**  La boîte d'un compte a été remplacée (autre serveur ou identifiant) et sa copie locale effacée : ce qui est affiché ou en cours de rédaction pour lui vient de l'ancienne boîte, et ses identifiants pourront désigner des messages de la nouvelle. */
+export type MailboxReplaced = {
+	accountId: number,
 };
 
 /**  Ce que le drawer affiche d'un message : un texte, ou un document HTML pour une iframe sandboxée. Sa citation et sa signature sont à part, pour être repliées. */
@@ -791,15 +801,30 @@ export type Security =
 /**  Aucun chiffrement : seulement pour un serveur local (Proton Bridge, tests). */
 "none";
 
-export type ServerConfig = {
+export type ServerConfig = ServerConfig_Serialize | ServerConfig_Deserialize;
+
+export type ServerConfig_Deserialize = {
 	host: string,
 	port: number,
 	security: Security,
 	username: string,
+	/**  Empreinte SHA-256 du certificat retenu pour un serveur de cet ordinateur (Proton Bridge) que l'OS ne reconnaît pas. */
+	certificate?: string | null,
+};
+
+export type ServerConfig_Serialize = {
+	host: string,
+	port: number,
+	security: Security,
+	username: string,
+	/**  Empreinte SHA-256 du certificat retenu pour un serveur de cet ordinateur (Proton Bridge) que l'OS ne reconnaît pas. */
+	certificate?: string,
 };
 
 /**  Origine de la configuration trouvée, affichée à l'ajout du compte. */
-export type Source = "autoconfig" | "ispdb" | "dns" | "guess";
+export type Source = "autoconfig" | "ispdb" | "dns" | "guess" | 
+/**  Proton Mail Bridge, sur cet ordinateur. */
+"bridge";
 
 /**  État de synchro d'un compte, relu par le front au démarrage. */
 export type SyncState = SyncState_Serialize | SyncState_Deserialize;

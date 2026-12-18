@@ -132,6 +132,11 @@ export const useReaderStore = defineStore('reader', () => {
   const unlisteners: UnlistenFn[] = []
 
   async function init() {
+    // Boîte du compte remplacée : son fil n'existe plus, et son identifiant pourra désigner un fil de la nouvelle boîte. Un fil encore en chargement est d'un compte inconnu : abandonné aussi.
+    unlisteners.push(await events.mailboxReplaced.listen(({ payload }) => {
+      const loading = requested !== null && thread.value?.id !== requested
+      if (thread.value?.accountId === payload.accountId || loading) void close()
+    }))
     unlisteners.push(await events.mailChanged.listen(({ payload }) => {
       if (requested === null) return
       const shown = thread.value

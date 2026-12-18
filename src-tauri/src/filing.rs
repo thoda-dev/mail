@@ -40,6 +40,7 @@ pub async fn move_messages(
     messages: Vec<MessageId>,
     to: Destination,
 ) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     let mut by_account: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
     for id in messages {
         let target = state.store.reply_target(id).await.map_err(|e| e.to_string())?;
@@ -48,11 +49,13 @@ pub async fn move_messages(
     let mut moved = 0;
     for (account_id, ids) in by_account {
         let account = state.store.account(account_id).await.map_err(|e| e.to_string())?;
-        let provider = state.engine.provider(account_id).ok_or_else(|| {
-            tr!(
-                "Ce compte n'est pas connecté : réessaie dans un instant.",
-                "This account isn’t connected: try again in a moment."
-            )
+        let provider = state.engine.lease(account_id, ticket).await.map_err(|e| {
+            e.message(|| {
+                tr!(
+                    "Ce compte n'est pas connecté : réessaie dans un instant.",
+                    "This account isn’t connected: try again in a moment."
+                )
+            })
         })?;
         moved += thoda_sync::move_messages(
             &state.store,
@@ -91,6 +94,7 @@ pub async fn move_messages(
 /// Remet dans la boîte de réception des messages supprimés, depuis la corbeille.
 #[tauri::command]
 pub async fn restore_from_trash(state: State<'_, AppState>, messages: Vec<MessageId>) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     let mut by_account: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
     for id in messages {
         let target = state.store.reply_target(id).await.map_err(|e| e.to_string())?;
@@ -99,11 +103,13 @@ pub async fn restore_from_trash(state: State<'_, AppState>, messages: Vec<Messag
     let mut moved = 0;
     for (account_id, ids) in by_account {
         let account = state.store.account(account_id).await.map_err(|e| e.to_string())?;
-        let provider = state.engine.provider(account_id).ok_or_else(|| {
-            tr!(
-                "Ce compte n'est pas connecté : réessaie dans un instant.",
-                "This account isn’t connected: try again in a moment."
-            )
+        let provider = state.engine.lease(account_id, ticket).await.map_err(|e| {
+            e.message(|| {
+                tr!(
+                    "Ce compte n'est pas connecté : réessaie dans un instant.",
+                    "This account isn’t connected: try again in a moment."
+                )
+            })
         })?;
         moved +=
             thoda_sync::restore_from_trash(&state.store, provider.as_ref(), &account, &*state.sink, &ids)
@@ -122,6 +128,7 @@ pub async fn restore_from_trash(state: State<'_, AppState>, messages: Vec<Messag
 /// Bloque un expéditeur : ses messages partent dans le spam, dans tous les comptes, maintenant et à chaque synchro.
 #[tauri::command]
 pub async fn block_sender(state: State<'_, AppState>, address: String) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     let address = address.trim().to_lowercase();
     if !address.contains('@') {
         return Err(tr!("Adresse invalide.", "Invalid address."));
@@ -142,7 +149,8 @@ pub async fn block_sender(state: State<'_, AppState>, address: String) -> CmdRes
         .await
         .map_err(|e| e.to_string())?;
     for account in accounts {
-        let Some(provider) = state.engine.provider(account.id) else {
+        // Pas connecté, ou boîte remplacée entre-temps : la prochaine synchro s'en chargera.
+        let Ok(provider) = state.engine.lease(account.id, ticket).await else {
             continue;
         };
         // Hors ligne, la prochaine synchro s'en chargera.

@@ -52,6 +52,7 @@ fn err(e: impl std::fmt::Display) -> String {
 /// Range le brouillon sur le serveur, à la place de sa version précédente. Une erreur : rien n'a été envoyé au serveur.
 #[tauri::command]
 pub async fn save_draft(state: State<'_, AppState>, draft: Draft) -> CmdResult<SavedDraft> {
+    let ticket = state.engine.ticket();
     let account = state.store.account(draft.account_id).await.map_err(err)?;
     let target = match draft.reply_to {
         Some(id) => Some(state.store.reply_target(id).await.map_err(err)?),
@@ -65,11 +66,13 @@ pub async fn save_draft(state: State<'_, AppState>, draft: Draft) -> CmdResult<S
     )?;
     let mut message = draft_message(from, &draft, target.as_ref(), now())?;
     message.attachments = crate::attachments::read_attachments(&state.picked_files, &draft.attachments)?;
-    let provider = state.engine.provider(account.id).ok_or_else(|| {
-        tr!(
-            "Ce compte n'est pas connecté : brouillon gardé dans l'appli.",
-            "This account isn’t connected: the draft is kept in the app."
-        )
+    let provider = state.engine.lease(account.id, ticket).await.map_err(|e| {
+        e.message(|| {
+            tr!(
+                "Ce compte n'est pas connecté : brouillon gardé dans l'appli.",
+                "This account isn’t connected: the draft is kept in the app."
+            )
+        })
     })?;
     let result = provider.save_draft(&message).await;
     Ok(saved(message.message_id, result, || {
@@ -108,18 +111,21 @@ pub async fn discard_draft(
     account: AccountId,
     draft_id: String,
 ) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     if !valid_draft_id(&draft_id) {
         return Err(tr!(
             "Identifiant de brouillon invalide : {draft_id}",
             "Invalid draft identifier: {draft_id}"
         ));
     }
-    let Some(provider) = state.engine.provider(account) else {
-        return Err(tr!(
-            "Ce compte n'est pas connecté : le brouillon reste sur le serveur.",
-            "This account isn’t connected: the draft stays on the server."
-        ));
-    };
+    let provider = state.engine.lease(account, ticket).await.map_err(|e| {
+        e.message(|| {
+            tr!(
+                "Ce compte n'est pas connecté : le brouillon reste sur le serveur.",
+                "This account isn’t connected: the draft stays on the server."
+            )
+        })
+    })?;
     match provider.delete_draft(&draft_id).await {
         Ok(()) => {
             state.engine.sync_now(account);
@@ -140,6 +146,7 @@ pub async fn open_draft(
     state: State<'_, AppState>,
     message: MessageId,
 ) -> CmdResult<ResumedDraft> {
+    let ticket = state.engine.ticket();
     let source = state
         .store
         .message_location(message)
@@ -152,11 +159,13 @@ pub async fn open_draft(
             )
         })?;
     let account = state.store.account(source.account()).await.map_err(err)?;
-    let provider = state.engine.provider(account.id).ok_or_else(|| {
-        tr!(
-            "Ce compte n'est pas connecté : réessaie dans un instant.",
-            "This account isn’t connected: try again in a moment."
-        )
+    let provider = state.engine.lease(account.id, ticket).await.map_err(|e| {
+        e.message(|| {
+            tr!(
+                "Ce compte n'est pas connecté : réessaie dans un instant.",
+                "This account isn’t connected: try again in a moment."
+            )
+        })
     })?;
     let raw = provider
         .fetch_raw(&source.folder, &source.remote_id, source.validity)

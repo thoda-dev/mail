@@ -3,7 +3,7 @@ use thoda_core::{
     NewAccount, RemoteFolder, SyncCursor,
 };
 
-use crate::{ListFilter, ListMode, ListQuery, QuoteKind, Store, ThreadView};
+use crate::{ListFilter, ListMode, ListQuery, QuoteKind, Store, StoreError, ThreadView};
 
 const ME: &str = "moi@exemple.fr";
 
@@ -3808,4 +3808,116 @@ async fn recipients_are_suggested_from_contacts_and_sent_mail() {
         [(Some("Elsa".into()), "elsa@exemple.fr".into(), false)],
         "les destinataires déjà choisis sont écartés avant la limite"
     );
+}
+
+#[tokio::test]
+async fn account_servers_can_be_corrected() {
+    let (store, account) = setup().await;
+    store
+        .set_account_config(account.id, r#"{"port":1026}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.account_config(account.id).await.unwrap(),
+        r#"{"port":1026}"#
+    );
+    assert!(matches!(
+        store.set_account_config(account.id + 1, "{}").await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn another_mailbox_starts_from_an_empty_cache() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&account, inbox, &[msg("a", "Ancienne boîte", &[], NOW)])
+        .await
+        .unwrap();
+    store.unannounced_mail(account.id, NOW).await.unwrap();
+    store
+        .add_account_address(account.id, "alias@exemple.fr", None)
+        .await
+        .unwrap();
+    store.set_signature(account.id, "<p>Moi</p>").await.unwrap();
+
+    let other_id = store
+        .create_account(&NewAccount {
+            kind: AccountKind::Imap,
+            label: "Perso".into(),
+            email: "perso@exemple.fr".into(),
+            display_name: None,
+            color: "#000".into(),
+            config_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    let other = store.account(other_id).await.unwrap();
+    let other_inbox = folder(&store, &other, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(&other, other_inbox, &[msg("p", "Autre compte", &[], NOW)])
+        .await
+        .unwrap();
+
+    store
+        .reset_account_mail(account.id, r#"{"host":"autre"}"#)
+        .await
+        .unwrap();
+
+    let subjects: Vec<_> = store
+        .list_rows(&all_threads())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.subject)
+        .collect();
+    assert_eq!(subjects, vec!["Autre compte"]);
+    let count = |sql: &'static str| {
+        let store = store.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(account.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM folders WHERE account_id = ?1").await,
+        0,
+        "curseurs de synchro effacés"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM threads WHERE account_id = ?1").await,
+        0
+    );
+    let indexed: i64 = sqlx::query_scalar("SELECT count(*) FROM messages_fts")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(indexed, 1, "l'index ne garde que l'autre compte");
+    assert_eq!(
+        store.account_config(account.id).await.unwrap(),
+        r#"{"host":"autre"}"#
+    );
+    assert_eq!(
+        store.signature(account.id).await.unwrap().as_deref(),
+        Some("<p>Moi</p>")
+    );
+    assert!(
+        store
+            .account_addresses()
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.email == "alias@exemple.fr")
+    );
+    // Les annonces repartent d'un nouveau point de départ : rien de la nouvelle boîte n'est annoncé d'un coup.
+    let mark: i64 = sqlx::query_scalar("SELECT count(*) FROM settings WHERE key = ?1")
+        .bind(crate::notify::mark_key(account.id))
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(mark, 0);
 }

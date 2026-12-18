@@ -112,6 +112,52 @@ impl Store {
             .ok_or(StoreError::NotFound("compte"))
     }
 
+    /// Remplace la configuration propre au fournisseur (serveurs corrigés…).
+    pub async fn set_account_config(&self, id: AccountId, config_json: &str) -> Result<()> {
+        let _turn = self.write_turn().await;
+        let done = sqlx::query("UPDATE accounts SET config_json = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(config_json)
+            .execute(&self.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("compte"));
+        }
+        Ok(())
+    }
+
+    /// Remplace la configuration d'un compte qui désigne désormais une autre boîte, et efface la copie locale de l'ancienne : messages, fils, dossiers et leurs curseurs de synchro, index de recherche, point de départ des annonces. Ce qui appartient à l'utilisateur reste (adresses d'envoi, signature, groupe, couleur, affichage).
+    pub async fn reset_account_mail(&self, id: AccountId, config_json: &str) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        let done = sqlx::query("UPDATE accounts SET config_json = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(config_json)
+            .execute(&mut **tx)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("compte"));
+        }
+        sqlx::query(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE account_id = ?1)",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        for sql in [
+            "DELETE FROM messages WHERE account_id = ?1",
+            "DELETE FROM threads WHERE account_id = ?1",
+            "DELETE FROM folders WHERE account_id = ?1",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut **tx).await?;
+        }
+        sqlx::query("DELETE FROM settings WHERE key = ?1")
+            .bind(crate::notify::mark_key(id))
+            .execute(&mut **tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Supprime un compte, ses dossiers, ses messages, leur index de recherche et le point de départ de ses annonces. Ses groupes restent : ils appartiennent à l'utilisateur.
     pub async fn delete_account(&self, id: AccountId) -> Result<()> {
         let mut tx = self.write_tx().await?;

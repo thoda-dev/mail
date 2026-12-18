@@ -72,6 +72,7 @@ vi.mock('~/bindings', () => {
     events: {
       mailChanged: event('mailChanged'),
       accountsChanged: event('accountsChanged'),
+      mailboxReplaced: event('mailboxReplaced'),
       syncStatus: event('syncStatus'),
     },
   }
@@ -129,6 +130,34 @@ describe('useReaderStore', () => {
     await reader.open(1, 10)
     expect(reader.focusId).toBe(10)
     expect(reader.focusRequests).toBe(first + 1)
+  })
+
+  it('ferme le fil d’un compte dont la boîte est remplacée, pas celui d’un autre compte', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    await reader.open(1)
+
+    backend.listeners.get('mailboxReplaced')!({ payload: { accountId: 2 } })
+    await tick()
+    expect(reader.thread?.id).toBe(1)
+
+    backend.listeners.get('mailboxReplaced')!({ payload: { accountId: 1 } })
+    await tick()
+    expect(reader.thread).toBeNull()
+  })
+
+  it('n’affiche pas un fil encore en chargement quand une boîte est remplacée', async () => {
+    const reader = useReaderStore()
+    await reader.init()
+    let release!: () => void
+    backend.gates.set(2, new Promise<void>(resolve => (release = resolve)))
+    const opening = reader.open(2)
+    await tick()
+
+    backend.listeners.get('mailboxReplaced')!({ payload: { accountId: 1 } })
+    release()
+    await opening
+    expect(reader.thread).toBeNull()
   })
 
   it('cible le message demandé', async () => {

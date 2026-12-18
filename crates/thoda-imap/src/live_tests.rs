@@ -33,6 +33,7 @@ fn server() -> Option<ServerConfig> {
         port: port.parse().ok()?,
         security: Security::None,
         username: format!("test{nanos}x{n}"),
+        certificate: None,
     })
 }
 

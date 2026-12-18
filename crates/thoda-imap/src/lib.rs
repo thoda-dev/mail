@@ -1,5 +1,6 @@
 //! Comptes IMAP : le fournisseur [`ImapProvider`] et la configuration automatique.
 
+mod bridge;
 mod config;
 mod connect;
 mod discover;
@@ -14,6 +15,7 @@ pub use config::{ImapAccountConfig, Security, ServerConfig};
 pub use discover::{Discovery, Source, discover};
 pub use parse::{DraftSource, attachment_of, body_of, draft_of, reply_to_of};
 pub use provider::{ImapProvider, check_login};
+pub use smtp::check as check_smtp;
 
 #[cfg(test)]
 mod live_tests;

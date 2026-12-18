@@ -75,9 +75,7 @@ export default {
   },
   suggestions: 'Destinataires proposés',
   signature: {
-    title: 'Signatures des comptes',
     description: 'Ajoutée à la fin des messages envoyés depuis ce compte.',
-    account: 'Compte',
     htmlLabel: 'Signature en HTML',
     loadFailed: '{error} Rien n’est modifiable tant qu’elle n’a pas pu être lue.',
     preview: 'Aperçu',

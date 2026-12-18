@@ -254,13 +254,18 @@ fn quarantine(path: &Path) -> Result<(), String> {
 }
 
 /// Nom et contenu d'une pièce jointe, relus dans la source du message sur le serveur.
-async fn download(state: &AppState, message: MessageId, index: u32) -> CmdResult<(String, Vec<u8>)> {
+async fn download(
+    state: &AppState,
+    message: MessageId,
+    index: u32,
+    ticket: thoda_sync::MailboxTicket,
+) -> CmdResult<(String, Vec<u8>)> {
     let listed = state.store.attachments(message).await.map_err(err)?;
     let expected = listed
         .iter()
         .find(|a| a.index == index)
         .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
-    let raw = message_source(state, message).await?;
+    let raw = message_source(state, message, ticket).await?;
     let (name, data) = thoda_imap::attachment_of(&raw, index)
         .ok_or_else(|| tr!("Pièce jointe introuvable.", "Attachment not found."))?;
     if name != expected.filename {
@@ -273,13 +278,19 @@ async fn download(state: &AppState, message: MessageId, index: u32) -> CmdResult
 }
 
 /// Source brute d'un message, relue sur le serveur, vérifiée par son `Message-ID` : l'identifiant distant a pu changer de message entre-temps.
-pub async fn message_source(state: &AppState, message: MessageId) -> CmdResult<Vec<u8>> {
+pub async fn message_source(
+    state: &AppState,
+    message: MessageId,
+    ticket: thoda_sync::MailboxTicket,
+) -> CmdResult<Vec<u8>> {
     let target = state.store.reply_target(message).await.map_err(err)?;
-    let provider = state.engine.provider(target.account_id).ok_or_else(|| {
-        tr!(
-            "Ce compte n'est pas connecté : réessaie dans un instant.",
-            "This account isn’t connected: try again in a moment."
-        )
+    let provider = state.engine.lease(target.account_id, ticket).await.map_err(|e| {
+        e.message(|| {
+            tr!(
+                "Ce compte n'est pas connecté : réessaie dans un instant.",
+                "This account isn’t connected: try again in a moment."
+            )
+        })
     })?;
     let source = state
         .store
@@ -311,6 +322,7 @@ async fn cached(
     state: &AppState,
     message: MessageId,
     index: u32,
+    ticket: thoda_sync::MailboxTicket,
 ) -> CmdResult<(PathBuf, OwnedMutexGuard<()>)> {
     let listed = state.store.attachments(message).await.map_err(err)?;
     let attachment = listed
@@ -345,13 +357,17 @@ async fn cached(
     );
     let dir = account_cache(&cache_root(app)?, account.kind, &account.email).join(key);
     let path = dir.join(safe_name(&attachment.filename));
-    // Sous le verrou que prend le retrait du compte : la copie n'est écrite que si le compte est encore là, et le nettoyage attend qu'elle ait servi.
+    // Sous le verrou que prennent le retrait du compte et le remplacement de sa boîte, du début à la fin : la copie n'est servie ou écrite que si le compte est encore là, avec la même boîte, et le nettoyage attend qu'elle ait servi.
     let still_there = async || {
         let locked = state.account_locks.lock(&account.email).await;
         match state.store.account(account.id).await {
-            Ok(current) if current.kind == account.kind && current.email == account.email => Ok(locked),
-            _ => Err(tr!("Ce compte a été retiré.", "This account was removed.")),
+            Ok(current) if current.kind == account.kind && current.email == account.email => {}
+            _ => return Err(tr!("Ce compte a été retiré.", "This account was removed.")),
         }
+        if !state.engine.mailbox_unchanged(account.id, ticket) {
+            return Err(thoda_sync::LeaseRefused::Replaced.message(String::new));
+        }
+        Ok(locked)
     };
     {
         let locked = still_there().await?;
@@ -359,7 +375,7 @@ async fn cached(
             return Ok((path, locked));
         }
     }
-    let (_, data) = download(state, message, index).await?;
+    let (_, data) = download(state, message, index, ticket).await?;
     let locked = still_there().await?;
     std::fs::create_dir_all(&dir).map_err(err)?;
     // Écrit à côté puis renommé : un fichier interrompu ne passe jamais pour la copie complète.
@@ -556,6 +572,7 @@ pub async fn open_attachment(
     message: MessageId,
     index: u32,
 ) -> CmdResult<()> {
+    let ticket = state.engine.ticket();
     let refused = || {
         tr!(
             "Ce type de fichier peut lancer un programme : enregistre-le, puis ouvre-le toi-même si tu lui fais confiance.",
@@ -570,7 +587,7 @@ pub async fn open_attachment(
     if is_risky(&attachment.filename) || is_risky(&safe_name(&attachment.filename)) {
         return Err(refused());
     }
-    let (path, _locked) = cached(&app, &state, message, index).await?;
+    let (path, _locked) = cached(&app, &state, message, index, ticket).await?;
     let written = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if written.is_empty() || is_risky(written) {
         return Err(refused());
@@ -588,7 +605,8 @@ pub async fn save_attachment(
     message: MessageId,
     index: u32,
 ) -> CmdResult<String> {
-    let (cached, _locked) = cached(&app, &state, message, index).await?;
+    let ticket = state.engine.ticket();
+    let (cached, _locked) = cached(&app, &state, message, index, ticket).await?;
     let downloads = app.path().download_dir().map_err(err)?;
     let name = cached
         .file_name()
