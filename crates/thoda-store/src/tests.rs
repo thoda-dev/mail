@@ -3,7 +3,7 @@ use thoda_core::{
     NewAccount, RemoteFolder, SyncCursor,
 };
 
-use crate::{ListFilter, ListMode, ListQuery, QuoteKind, Store, StoreError, ThreadView};
+use crate::{ListFilter, ListMode, ListQuery, MonthCount, QuoteKind, Store, StoreError, ThreadView};
 
 const ME: &str = "moi@exemple.fr";
 
@@ -236,6 +236,74 @@ async fn unread_filter_keeps_open_thread() {
 }
 
 /// « Non lus d'abord » : les non lus en tête, chacun des deux groupes par date ; le fil ouvert (`keep_thread`) reste en tête une fois lu.
+// Le 15 à midi UTC : le même mois local, quel que soit le fuseau des tests.
+const OCT_15: i64 = 1_792_065_600;
+const NOV_15: i64 = 1_794_744_000;
+const NOV_20: i64 = 1_795_176_000;
+const DEC_15: i64 = 1_797_336_000;
+
+#[tokio::test]
+async fn a_period_bounds_the_list_and_its_counts() {
+    let (store, account) = setup().await;
+    let inbox = folder(&store, &account, "INBOX", Some(FolderRole::Inbox)).await;
+    store
+        .ingest(
+            &account,
+            inbox,
+            &[
+                msg("oct", "Octobre", &[], OCT_15),
+                msg("nov", "Novembre", &[], NOV_15),
+                msg("nov-re", "Re: Novembre", &["nov"], NOV_20),
+                msg("nov-2", "Autre de novembre", &[], NOV_20),
+                msg("dec", "Décembre", &[], DEC_15),
+            ],
+        )
+        .await
+        .unwrap();
+    // Du 1er novembre au 1er décembre, en UTC : seule la borne de début est incluse.
+    let november = ListQuery {
+        since: Some(1_793_491_200),
+        until: Some(1_796_083_200),
+        ..all_threads()
+    };
+    assert_eq!(
+        subjects(&store.list_rows(&november).await.unwrap()),
+        ["Autre de novembre", "Novembre"]
+    );
+    assert_eq!(store.count_rows(&november).await.unwrap(), 2);
+    let lines = ListQuery {
+        mode: ListMode::Lines,
+        ..november.clone()
+    };
+    assert_eq!(store.list_rows(&lines).await.unwrap().len(), 3);
+    assert_eq!(store.count_rows(&lines).await.unwrap(), 3);
+    assert_eq!(
+        store.count_rows(&all_threads()).await.unwrap(),
+        4,
+        "sans période ni limite"
+    );
+    let limited = ListQuery {
+        limit: 1,
+        ..all_threads()
+    };
+    assert_eq!(
+        store.count_rows(&limited).await.unwrap(),
+        4,
+        "la limite ne compte pas"
+    );
+
+    // Un fil compte dans le mois de son dernier message ; la période de la requête est ignorée.
+    let month = |year, month, count| MonthCount { year, month, count };
+    assert_eq!(
+        store.month_counts(&november).await.unwrap(),
+        [month(2026, 12, 1), month(2026, 11, 2), month(2026, 10, 1)]
+    );
+    assert_eq!(
+        store.month_counts(&lines).await.unwrap(),
+        [month(2026, 12, 1), month(2026, 11, 3), month(2026, 10, 1)]
+    );
+}
+
 #[tokio::test]
 async fn unread_first_puts_unread_mail_on_top() {
     let (store, account) = setup().await;

@@ -155,6 +155,7 @@ onBeforeUnmount(() => {
           </i18n-t>
         </p>
       </div>
+      <PeriodBar v-if="inTauri" />
       <StatusBar v-if="inTauri" />
     </div>
     <CommandPalette
