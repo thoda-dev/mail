@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick, ref } from 'vue'
+import type { Ref } from 'vue'
 import { useMailStore } from '../app/stores/mail'
 import { currentLang, setLang } from '../app/i18n'
 
@@ -31,7 +33,13 @@ const backend = vi.hoisted(() => ({
   saves: [] as { prefs: { filter: string, mode: string }, done: () => void }[],
   /** Retient la réponse sur la langue du système jusqu'à sa résolution. */
   systemLanguageGate: null as Promise<void> | null,
+  /** Début de la période des relectures de la liste, dans l'ordre. */
+  listedSince: [] as (number | null | undefined)[],
 }))
+
+// Horloge du jour, propre à chaque test : un store d'un test précédent ne la suit pas.
+const clock = vi.hoisted(() => ({ now: null as unknown as Ref<Date> }))
+vi.mock('~/composables/useNow', () => ({ useNow: () => clock.now }))
 
 vi.mock('~/bindings', () => {
   const event = (name: string) => ({
@@ -57,6 +65,8 @@ vi.mock('~/bindings', () => {
       listAccountAddresses: async () => [],
       unreadByAccount: async () => ({}),
       unreadCount: async () => 0,
+      countRows: async () => backend.rows.length,
+      monthCounts: async () => [],
       syncStates: async () => {
         backend.beforeSyncStates?.()
         return { ...backend.syncStates }
@@ -73,6 +83,7 @@ vi.mock('~/bindings', () => {
       listRows: async (query: { accounts: number[] | null, filter: string }) => {
         backend.listedAccounts.push(query.accounts)
         backend.listedFilters.push(query.filter)
+        backend.listedSince.push((query as { since?: number | null }).since)
         backend.listedOrders.push({ unreadFirst: (query as { unreadFirst?: boolean }).unreadFirst, keepThread: (query as { keepThread?: number | null }).keepThread })
         const snapshot = [...backend.rows]
         const hook = backend.duringFirstRead
@@ -110,6 +121,8 @@ describe('useMailStore.init', () => {
     backend.listedAccounts = []
     backend.listedFilters = []
     backend.listedOrders = []
+    backend.listedSince = []
+    clock.now = ref(new Date())
     backend.prefsAccounts = null
     backend.removalGate = null
     backend.prefsGate = null
@@ -128,6 +141,21 @@ describe('useMailStore.init', () => {
     const mail = useMailStore()
     await mail.init()
     await vi.waitFor(() => expect(mail.accounts).toHaveLength(1), { timeout: 500 })
+  })
+
+  it('relit les 30 derniers jours au changement de jour, pas une autre période', async () => {
+    const mail = useMailStore()
+    await mail.init()
+    const reads = backend.listedSince.length
+    clock.now.value = new Date(Date.now() + 24 * 3600 * 1000)
+    await vi.waitFor(() => expect(backend.listedSince).toHaveLength(reads + 1), { timeout: 500 })
+
+    await mail.setPeriod({ kind: 'month', year: 2026, month: 1 })
+    const afterMonth = backend.listedSince.length
+    clock.now.value = new Date(Date.now() + 48 * 3600 * 1000)
+    await nextTick()
+    await Promise.resolve()
+    expect(backend.listedSince).toHaveLength(afterMonth)
   })
 
   it('relit la liste quand la synchro change le cache après le lancement', async () => {

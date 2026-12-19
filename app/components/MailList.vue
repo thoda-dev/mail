@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import { intlLocale } from '~/i18n'
 
 defineEmits<{ addAccount: [] }>()
 
@@ -7,6 +8,7 @@ const { t } = useI18n()
 const mail = useMailStore()
 const reader = useReaderStore()
 const loadingDemo = ref(false)
+const number = (n: number) => new Intl.NumberFormat(intlLocale()).format(n)
 /** Un seul fil déplié à la fois. */
 const expanded = ref<number | null>(null)
 
@@ -85,6 +87,12 @@ async function loadDemo() {
           @toggle="expanded = expanded === row.threadId ? null : row.threadId"
         />
       </section>
+      <p
+        v-if="mail.periodApplies && mail.total > mail.rows.length"
+        class="mx-5 my-6 text-center text-xs text-muted"
+      >
+        {{ t('list.period.truncated', { shown: number(mail.rows.length), total: number(mail.total) }) }}
+      </p>
     </template>
 
     <div
@@ -125,6 +133,13 @@ async function loadDemo() {
         class="size-4 animate-spin"
       />
       {{ t('list.empty.syncing', { accounts: syncingLabels.join(', ') }) }}
+    </p>
+
+    <p
+      v-else-if="mail.ready && mail.periodApplies && mail.period.kind !== 'all' && mail.months.length"
+      class="mx-5 my-16 text-center text-muted"
+    >
+      {{ t('list.empty.period') }}
     </p>
 
     <p

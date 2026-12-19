@@ -32,6 +32,8 @@ fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             commands::list_rows,
+            commands::count_rows,
+            commands::month_counts,
             commands::search_messages,
             groups::create_group,
             groups::update_group,

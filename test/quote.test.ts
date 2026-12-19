@@ -15,10 +15,14 @@ describe('quoteLabel', () => {
 })
 
 describe('quoteOpenByDefault', () => {
-  it('replie ce qui est déjà dans le fil, montre le reste', () => {
+  it('replie l’historique cité, même absent du fil', () => {
     expect(quoteOpenByDefault({ kind: 'reply', inThread: 1 })).toBe(false)
-    expect(quoteOpenByDefault({ kind: 'reply', inThread: 0 })).toBe(true)
+    expect(quoteOpenByDefault({ kind: 'reply', inThread: 0 })).toBe(false)
+  })
+
+  it('montre un transfert absent du fil, replie celui déjà dans le fil', () => {
     expect(quoteOpenByDefault({ kind: 'forward', inThread: 0 })).toBe(true)
+    expect(quoteOpenByDefault({ kind: 'forward', inThread: 1 })).toBe(false)
   })
 })
 

@@ -58,7 +58,23 @@ pub struct ListQuery {
     /// Les non lus en tête, puis les lus, chaque groupe par date.
     #[serde(default)]
     pub unread_first: bool,
+    /// Début de la période affichée, inclus (secondes Unix ; None : sans borne).
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// Fin de la période affichée, exclue.
+    #[serde(default)]
+    pub until: Option<i64>,
     pub limit: u32,
+}
+
+/// Lignes d'un mois, en heure locale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthCount {
+    pub year: i32,
+    /// De 1 à 12.
+    pub month: u32,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -103,12 +119,95 @@ macro_rules! folders_of {
 }
 pub(crate) use folders_of;
 
+// Les trois portées de la liste partagent leurs paramètres : ?1 comptes, ?2 filtre, ?3 fil maintenu, ?4 et ?5 bornes de la période.
+
+/// Fils `t` du filtre, des comptes et de la période.
+macro_rules! thread_scope {
+    () => {
+        concat!(
+            " FROM threads t JOIN accounts a ON a.id = t.account_id
+             WHERE t.message_count > 0
+               AND (?1 IS NULL OR t.account_id IN (SELECT value FROM json_each(?1)))
+               AND (?2 IN ('all', 'archived') OR (?2 = 'unread' AND (t.unread_count > 0 OR t.id = ?3))
+                    OR (?2 = 'sent' AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 1 AND ",
+            visible_message!(),
+            ")))
+               AND (?2 = 'archived') = ",
+            archived_thread!(),
+            "
+               AND (?4 IS NULL OR t.last_date >= ?4) AND (?5 IS NULL OR t.last_date < ?5)"
+        )
+    };
+}
+
+/// Messages `m` du filtre, des comptes et de la période (mode Lignes).
+macro_rules! line_scope {
+    () => {
+        concat!(
+            " FROM messages m JOIN accounts a ON a.id = m.account_id
+             WHERE ",
+            visible_message!(),
+            "
+               AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
+               AND (?2 IN ('all', 'archived') OR (?2 = 'unread' AND (m.is_unread = 1 OR m.thread_id = ?3)) OR (?2 = 'sent' AND m.is_from_me = 1))
+               AND (?2 = 'archived') = ",
+            archived_message!(),
+            "
+               AND (?4 IS NULL OR m.date >= ?4) AND (?5 IS NULL OR m.date < ?5)"
+        )
+    };
+}
+
+/// Brouillons `m` des comptes et de la période.
+macro_rules! draft_scope {
+    () => {
+        concat!(
+            " FROM messages m JOIN accounts a ON a.id = m.account_id
+             WHERE ",
+            draft_message!(),
+            " AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
+               AND (?4 IS NULL OR m.date >= ?4) AND (?5 IS NULL OR m.date < ?5)"
+        )
+    };
+}
+
+/// Mois local d'une date `$date`, puis le nombre de lignes de chacun.
+macro_rules! by_month {
+    ($date:literal) => {
+        concat!(
+            "SELECT CAST(strftime('%Y', ",
+            $date,
+            ", 'unixepoch', 'localtime') AS INTEGER) AS year, CAST(strftime('%m', ",
+            $date,
+            ", 'unixepoch', 'localtime') AS INTEGER) AS month, COUNT(*) AS n"
+        )
+    };
+}
+
+macro_rules! month_order {
+    () => {
+        " GROUP BY year, month ORDER BY year DESC, month DESC"
+    };
+}
+
+/// Lie les paramètres communs des portées.
+macro_rules! bind_scope {
+    ($sql:expr, $q:expr, $accounts:expr) => {
+        sqlx::query($sql)
+            .bind($accounts)
+            .bind($q.filter.as_str())
+            .bind($q.keep_thread)
+            .bind($q.since)
+            .bind($q.until)
+    };
+}
+
 impl Store {
     pub async fn list_rows(&self, q: &ListQuery) -> Result<Vec<ListRow>> {
         let accounts = q.accounts.as_ref().map(serde_json::to_string).transpose()?;
         let limit = if q.limit == 0 { 500 } else { q.limit };
         if q.filter == ListFilter::Drafts {
-            return self.list_drafts(accounts, limit).await;
+            return self.list_drafts(q, accounts, limit).await;
         }
         match q.mode {
             ListMode::Threads => self.list_threads(q, accounts, limit).await,
@@ -129,24 +228,13 @@ impl Store {
             visible_message!(),
             ") AS has_attachments, ",
             folders_of!("fm.thread_id = t.id"),
-            " AS folders_json
-             FROM threads t JOIN accounts a ON a.id = t.account_id
-             WHERE t.message_count > 0
-               AND (?1 IS NULL OR t.account_id IN (SELECT value FROM json_each(?1)))
-               AND (?2 IN ('all', 'archived') OR (?2 = 'unread' AND (t.unread_count > 0 OR t.id = ?3))
-                    OR (?2 = 'sent' AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 1 AND ",
-            visible_message!(),
-            ")))
-               AND (?2 = 'archived') = ",
-            archived_thread!(),
+            " AS folders_json",
+            thread_scope!(),
             "
-             ORDER BY ?5 AND (t.unread_count > 0 OR t.id IS ?3) DESC, t.last_date DESC, t.id DESC
-             LIMIT ?4"
+             ORDER BY ?7 AND (t.unread_count > 0 OR t.id IS ?3) DESC, t.last_date DESC, t.id DESC
+             LIMIT ?6"
         );
-        let rows = sqlx::query(sql)
-            .bind(accounts)
-            .bind(q.filter.as_str())
-            .bind(q.keep_thread)
+        let rows = bind_scope!(sql, q, accounts)
             .bind(limit)
             .bind(q.unread_first)
             .fetch_all(&self.pool)
@@ -179,23 +267,13 @@ impl Store {
             "SELECT m.id, m.thread_id, m.account_id, a.label, a.color, m.from_name, m.from_addr, m.is_from_me,
                  m.subject, m.snippet, m.date, m.is_unread, m.has_attachments, ",
             folders_of!("fm.id = m.id"),
-            " AS folders_json
-             FROM messages m JOIN accounts a ON a.id = m.account_id
-             WHERE ",
-            visible_message!(),
+            " AS folders_json",
+            line_scope!(),
             "
-               AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
-               AND (?2 IN ('all', 'archived') OR (?2 = 'unread' AND (m.is_unread = 1 OR m.thread_id = ?3)) OR (?2 = 'sent' AND m.is_from_me = 1))
-               AND (?2 = 'archived') = ",
-            archived_message!(),
-            "
-             ORDER BY ?5 AND (m.is_unread = 1 OR m.thread_id IS ?3) DESC, m.date DESC, m.id DESC
-             LIMIT ?4"
+             ORDER BY ?7 AND (m.is_unread = 1 OR m.thread_id IS ?3) DESC, m.date DESC, m.id DESC
+             LIMIT ?6"
         );
-        let rows = sqlx::query(sql)
-            .bind(accounts)
-            .bind(q.filter.as_str())
-            .bind(q.keep_thread)
+        let rows = bind_scope!(sql, q, accounts)
             .bind(limit)
             .bind(q.unread_first)
             .fetch_all(&self.pool)
@@ -225,20 +303,17 @@ impl Store {
     }
 
     /// Brouillons, du plus récent au plus ancien. À la place des expéditeurs, leurs destinataires ; à la place du nombre de messages, celui du fil auquel ils répondent.
-    async fn list_drafts(&self, accounts: Option<String>, limit: u32) -> Result<Vec<ListRow>> {
+    async fn list_drafts(&self, q: &ListQuery, accounts: Option<String>, limit: u32) -> Result<Vec<ListRow>> {
         let sql = concat!(
             "SELECT m.id, m.thread_id, m.account_id, a.label, a.color, m.message_id_hdr, m.to_json, m.cc_json, m.subject, m.snippet, m.date, m.has_attachments,
                  CASE WHEN m.in_reply_to IS NULL THEN 0
-                      ELSE COALESCE((SELECT t.message_count FROM threads t WHERE t.id = m.thread_id), 0) END AS answered
-             FROM messages m JOIN accounts a ON a.id = m.account_id
-             WHERE ",
-            draft_message!(),
-            " AND (?1 IS NULL OR m.account_id IN (SELECT value FROM json_each(?1)))
+                      ELSE COALESCE((SELECT t.message_count FROM threads t WHERE t.id = m.thread_id), 0) END AS answered",
+            draft_scope!(),
+            "
              ORDER BY m.date DESC, m.id DESC
-             LIMIT ?2"
+             LIMIT ?6"
         );
-        let rows = sqlx::query(sql)
-            .bind(accounts)
+        let rows = bind_scope!(sql, q, accounts)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;
@@ -274,6 +349,42 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Nombre de lignes de la requête, sans sa limite.
+    pub async fn count_rows(&self, q: &ListQuery) -> Result<i64> {
+        let accounts = q.accounts.as_ref().map(serde_json::to_string).transpose()?;
+        let sql = match (q.filter, q.mode) {
+            (ListFilter::Drafts, _) => concat!("SELECT COUNT(*) AS n", draft_scope!()),
+            (_, ListMode::Threads) => concat!("SELECT COUNT(*) AS n", thread_scope!()),
+            (_, ListMode::Lines) => concat!("SELECT COUNT(*) AS n", line_scope!()),
+        };
+        let row = bind_scope!(sql, q, accounts).fetch_one(&self.pool).await?;
+        Ok(row.get("n"))
+    }
+
+    /// Lignes de la requête par mois, du plus récent au plus ancien, sans sa période ni sa limite.
+    pub async fn month_counts(&self, q: &ListQuery) -> Result<Vec<MonthCount>> {
+        let accounts = q.accounts.as_ref().map(serde_json::to_string).transpose()?;
+        let q = ListQuery {
+            since: None,
+            until: None,
+            ..q.clone()
+        };
+        let sql = match (q.filter, q.mode) {
+            (ListFilter::Drafts, _) => concat!(by_month!("m.date"), draft_scope!(), month_order!()),
+            (_, ListMode::Threads) => concat!(by_month!("t.last_date"), thread_scope!(), month_order!()),
+            (_, ListMode::Lines) => concat!(by_month!("m.date"), line_scope!(), month_order!()),
+        };
+        let rows = bind_scope!(sql, q, accounts).fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| MonthCount {
+                year: r.get::<i64, _>("year") as i32,
+                month: r.get::<i64, _>("month") as u32,
+                count: r.get("n"),
+            })
+            .collect())
     }
 
     /// Nombre de fils non lus dans les comptes donnés (None : tous).

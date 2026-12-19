@@ -3,8 +3,14 @@ import { defineStore } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { commands, events } from '~/bindings'
-import type { AccountAddress_Serialize, AccountGroup_Serialize, Account_Serialize, LanguagePref, ListFilter, ListMode, ListRow_Serialize, Prefs_Serialize } from '~/bindings'
+import type { AccountAddress_Serialize, AccountGroup_Serialize, Account_Serialize, LanguagePref, ListFilter, ListMode, ListQuery_Deserialize, ListRow_Serialize, MonthCount, Prefs_Serialize } from '~/bindings'
 import { setLang, t } from '~/i18n'
+import { useNow } from '~/composables/useNow'
+import { periodBounds } from '~/utils/period'
+import type { Period } from '~/utils/period'
+
+/** Lignes lues au plus pour une période : au-delà, la liste invite à en choisir une plus courte. */
+export const LIST_LIMIT = 500
 
 /** État de l'écran principal. Le cache SQLite côté Rust fait foi : la liste est relue à chaque `mailChanged`, jamais par polling. */
 export const useMailStore = defineStore('mail', () => {
@@ -30,6 +36,12 @@ export const useMailStore = defineStore('mail', () => {
   /** Remplacements de boîte de chaque compte depuis le lancement (autre serveur ou identifiant, copie locale effacée). */
   const replacedMailboxes = ref<Record<number, number>>({})
   const rows = ref<ListRow_Serialize[]>([])
+  /** Période affichée, les 30 derniers jours à chaque lancement. */
+  const period = ref<Period>({ kind: 'recent' })
+  /** Lignes de la période, au-delà de la limite comprises. */
+  const total = ref(0)
+  /** Lignes de chaque mois, toutes périodes confondues, du plus récent au plus ancien. */
+  const months = ref<MonthCount[]>([])
   const unreadCount = ref(0)
   const syncing = ref(new Set<number>())
   /** Fil ouvert dans le drawer : il reste dans la liste « Non lus » jusqu'à sa fermeture. */
@@ -47,6 +59,8 @@ export const useMailStore = defineStore('mail', () => {
   const lastSynced = ref<Record<number, number>>({})
 
   const hasAccounts = computed(() => accounts.value.length > 0)
+  /** Les brouillons sont tous montrés, quelle que soit leur date. */
+  const periodApplies = computed(() => prefs.value.filter !== 'drafts')
   /** Toutes mes adresses, principales et d'envoi, en minuscules. */
   const myEmails = computed(() => new Set([...accounts.value.map(a => a.email), ...addresses.value.map(a => a.email)].map(e => e.toLowerCase())))
   const hasDemo = computed(() => accounts.value.some(a => a.kind === 'demo'))
@@ -67,25 +81,36 @@ export const useMailStore = defineStore('mail', () => {
   // Une relecture plus ancienne qui répond en retard ne doit pas écraser un résultat plus récent.
   let lastRefresh = 0
 
+  /** Requête de la liste pour une période (celle affichée par défaut), bornes calculées maintenant : les 30 derniers jours glissent. */
+  function listQuery(shown: Period = period.value): ListQuery_Deserialize {
+    return {
+      accounts: prefs.value.accounts,
+      filter: prefs.value.filter,
+      mode: prefs.value.mode,
+      keepThread: prefs.value.filter === 'unread' ? keepThread.value : keptUnread.value,
+      unreadFirst: unreadFirst.value,
+      ...(periodApplies.value ? periodBounds(shown, new Date()) : { since: null, until: null }),
+      limit: LIST_LIMIT,
+    }
+  }
+
   async function refresh() {
     const current = ++lastRefresh
     try {
       const accountIds = prefs.value.accounts
       const kept = keptUnread.value
-      const [list, unread, perAccount] = await Promise.all([
-        commands.listRows({
-          accounts: accountIds,
-          filter: prefs.value.filter,
-          mode: prefs.value.mode,
-          keepThread: prefs.value.filter === 'unread' ? keepThread.value : kept,
-          unreadFirst: unreadFirst.value,
-          limit: 500,
-        }),
+      const query = listQuery()
+      const [list, count, perMonth, unread, perAccount] = await Promise.all([
+        commands.listRows(query),
+        commands.countRows(query),
+        commands.monthCounts(query),
         commands.unreadCount(accountIds),
         commands.unreadByAccount(),
       ])
       if (current !== lastRefresh) return
       rows.value = list
+      total.value = count
+      months.value = perMonth
       rowsKept.value = kept
       unreadCount.value = unread
       unreadByAccount.value = perAccount
@@ -95,6 +120,11 @@ export const useMailStore = defineStore('mail', () => {
       if (current === lastRefresh) error.value = String(e)
     }
   }
+
+  // Les 30 derniers jours glissent à minuit, même sans nouveau mail : la liste suit la barre.
+  watch(useNow(), () => {
+    if (ready.value && period.value.kind === 'recent' && periodApplies.value) void refresh()
+  })
 
   // Un événement par dossier synchronisé : on regroupe les relectures.
   const refreshSoon = useDebounceFn(refresh, 80)
@@ -184,6 +214,16 @@ export const useMailStore = defineStore('mail', () => {
 
   async function setMode(mode: ListMode) {
     await applyPrefs({ mode })
+  }
+
+  async function setPeriod(shown: Period) {
+    period.value = shown
+    await refresh()
+  }
+
+  /** Lignes qu'afficherait une autre période, sans la limite. */
+  function countPeriod(shown: Period): Promise<number> {
+    return commands.countRows(listQuery(shown))
   }
 
   async function setUnreadFirst(unreadFirst: boolean) {
@@ -294,8 +334,8 @@ export const useMailStore = defineStore('mail', () => {
   }
 
   return {
-    ready, error, prefs, accounts, groups, addresses, unreadByAccount, replacedMailboxes, mailboxKey, rows, unreadCount, syncing, syncErrors, lastSynced, keepThread,
+    ready, error, prefs, accounts, groups, addresses, unreadByAccount, replacedMailboxes, mailboxKey, rows, period, total, months, periodApplies, unreadCount, syncing, syncErrors, lastSynced, keepThread,
     hasAccounts, hasDemo, selectedAccounts, myEmails, sections,
-    init, dispose, refresh, setFilter, setAccounts, setMode, setUnreadFirst, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
+    init, dispose, refresh, setFilter, setAccounts, setMode, setUnreadFirst, setPeriod, countPeriod, loadDemo, syncNow, clearDemo, removeAccount, savePrefs,
   }
 })
