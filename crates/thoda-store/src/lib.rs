@@ -25,7 +25,7 @@ use thoda_core::AccountId;
 
 pub use addresses::AccountAddress;
 pub use contacts::{Contact, ContactId, RecipientSuggestion};
-pub use list::{ListFilter, ListMode, ListQuery, ListRow};
+pub use list::{ListFilter, ListMode, ListQuery, ListRow, MonthCount};
 pub use moves::{MAX_MOVE_BATCH, MoveBatch};
 pub use notify::NewMail;
 pub use read::{

@@ -6,7 +6,7 @@ use tauri::{AppHandle, State};
 use tauri_specta::Event;
 use thoda_core::demo::{ACCOUNTS, GROUPS};
 use thoda_core::{Account, AccountGroup, AccountId, AccountKind, NewAccount};
-use thoda_store::{ListQuery, ListRow, SearchHit};
+use thoda_store::{ListQuery, ListRow, MonthCount, SearchHit};
 
 use crate::events::AccountsChanged;
 use crate::prefs::Prefs;
@@ -21,6 +21,18 @@ fn err(e: impl std::fmt::Display) -> String {
 #[tauri::command]
 pub async fn list_rows(state: State<'_, AppState>, query: ListQuery) -> CmdResult<Vec<ListRow>> {
     state.store.list_rows(&query).await.map_err(err)
+}
+
+/// Nombre de lignes de la liste dans sa période, sans sa limite.
+#[tauri::command]
+pub async fn count_rows(state: State<'_, AppState>, query: ListQuery) -> CmdResult<i64> {
+    state.store.count_rows(&query).await.map_err(err)
+}
+
+/// Lignes de la liste par mois, toutes périodes confondues.
+#[tauri::command]
+pub async fn month_counts(state: State<'_, AppState>, query: ListQuery) -> CmdResult<Vec<MonthCount>> {
+    state.store.month_counts(&query).await.map_err(err)
 }
 
 /// Recherche de la palette, dans tous les comptes : texte libre et opérateurs `de:`, `dans:`, `compte:`.

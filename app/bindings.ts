@@ -7,6 +7,10 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	listRows: (query: ListQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListRow_Serialize[]>("list_rows", { query }, options),
+	/** Nombre de lignes de la liste dans sa période, sans sa limite. */
+	countRows: (query: ListQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<number>("count_rows", { query }, options),
+	/** Lignes de la liste par mois, toutes périodes confondues. */
+	monthCounts: (query: ListQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<MonthCount[]>("month_counts", { query }, options),
 	/** Recherche de la palette, dans tous les comptes : texte libre et opérateurs `de:`, `dans:`, `compte:`. */
 	searchMessages: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<SearchHit[]>("search_messages", { query }, options),
 	createGroup: (label: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("create_group", { label }, options),
@@ -416,6 +420,10 @@ export type ListQuery_Deserialize = {
 	keepThread?: number | null,
 	/**  Les non lus en tête, puis les lus, chaque groupe par date. */
 	unreadFirst?: boolean,
+	/**  Début de la période affichée, inclus (secondes Unix ; None : sans borne). */
+	since?: number | null,
+	/**  Fin de la période affichée, exclue. */
+	until?: number | null,
 	limit: number,
 };
 
@@ -428,6 +436,10 @@ export type ListQuery_Serialize = {
 	keepThread: number | null,
 	/**  Les non lus en tête, puis les lus, chaque groupe par date. */
 	unreadFirst: boolean,
+	/**  Début de la période affichée, inclus (secondes Unix ; None : sans borne). */
+	since: number | null,
+	/**  Fin de la période affichée, exclue. */
+	until: number | null,
 	limit: number,
 };
 
@@ -573,6 +585,14 @@ export type MessageSummary_Serialize = {
 	inInbox: boolean,
 	/**  Dans la corbeille : affiché seulement trouvé par la recherche (`dans:corbeille`). */
 	inTrash: boolean,
+};
+
+/**  Lignes d'un mois, en heure locale. */
+export type MonthCount = {
+	year: number,
+	/**  De 1 à 12. */
+	month: number,
+	count: number,
 };
 
 export type NewImapAccount = NewImapAccount_Serialize | NewImapAccount_Deserialize;
