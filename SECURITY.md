@@ -8,6 +8,7 @@ Everything is cached locally, in a SQLite database in the app's data directory (
 
 - **The cache is not encrypted by Thoda Mail.** Anyone who can read your user account's files can read your cached mail. Use full-disk encryption (FileVault, BitLocker, LUKS) if your threat model needs it.
 - **Passwords and API keys never touch the database.** They are stored in the operating system's keychain (Keychain, Credential Manager, Secret Service), and never written to the logs. Removing an account removes its password too.
+- **Google and Microsoft accounts have no password here.** You sign in on the provider's page, in your own browser; the app only receives an authorization, kept in the keychain like a password. Signing in uses PKCE and a random `state`, and the app listens for the answer on this computer only, for as long as the sign-in lasts. Access tokens stay in memory and are only sent to the provider's own servers. Removing an account deletes the authorization from this computer but does not revoke it at the provider, since other computers may share it: do that from your [Google](https://myaccount.google.com/connections) or [Microsoft](https://account.live.com/consent/Manage) account.
 
 ## Connections
 

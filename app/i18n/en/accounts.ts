@@ -4,7 +4,7 @@ import type { Messages } from '../types'
 export default {
   add: {
     title: 'Add an account',
-    description: 'An email address and its password: Thoda Mail finds the server settings.',
+    description: 'Sign in to a Google or Microsoft account, or enter an address and its password: Thoda Mail finds the server settings.',
     added: 'Account added',
     syncing: '{address} is syncing.',
     address: 'Email address',
@@ -15,7 +15,7 @@ export default {
     optional: 'Optional',
     yourNameHelp: 'Shown to your recipients when you write from this account.',
     oauthTitle: '{provider} only allows signing in through its own website',
-    oauthDescription: 'This method (OAuth) isn’t supported yet. It’s planned: see the roadmap.',
+    oauthDescription: 'This sign-in isn’t available in this version of Thoda Mail.',
     servers: 'Servers',
     incoming: 'Incoming {server}',
     outgoing: 'Outgoing {server}',
@@ -38,6 +38,18 @@ export default {
       bridge: 'Proton Mail Bridge, on this computer',
     },
   },
+  oauth: {
+    continue: 'Continue with {provider}',
+    or: 'or with a password',
+    waiting: 'Finish signing in on {provider}’s page',
+    waitingHelp: 'It just opened in your browser. Thoda Mail takes it from there.',
+    required: 'Use “Continue with {provider}” at the top of this window. No password needed here.',
+    connected: 'Signed in with {provider}',
+    reconnect: 'Sign in again',
+    reconnected: 'Signed in again',
+    available: 'Drop the app-specific password',
+    availableHelp: 'Sign this account in on its provider’s page. Your messages stay in place.',
+  },
   manage: {
     title: 'Manage accounts',
     description: 'Servers, password, sending addresses and signature of each account.',
@@ -59,7 +71,7 @@ export default {
   remove: {
     title: 'Remove {label}?',
     titleNoAccount: 'Remove the account?',
-    body: '{email} and its local copy of your messages will be removed from Thoda Mail, along with its password stored in the keychain. {strong}: you can add the account again at any time.',
+    body: '{email} and its local copy of your messages will be removed from Thoda Mail, along with its password or authorization in the keychain. {strong}: you can add the account again at any time.',
     bodyStrong: 'Nothing is deleted on the server',
     confirm: 'Remove account',
     failed: 'Couldn’t remove the account',

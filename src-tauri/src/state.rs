@@ -9,7 +9,7 @@ use tauri::AppHandle;
 use tauri_specta::Event;
 use thoda_core::demo::DemoProvider;
 use thoda_core::{Account, AccountId, AccountKind, MailProvider, ThreadId};
-use thoda_imap::{ImapAccountConfig, ImapProvider};
+use thoda_imap::{ImapAccountConfig, ImapProvider, Login, OauthTokens};
 use thoda_store::Store;
 use thoda_sync::{EventSink, SyncEngine};
 
@@ -24,6 +24,7 @@ pub struct AppState {
     /// Création et retrait de comptes, un à la fois : un identifiant libéré n'est réattribué qu'une fois sa synchro arrêtée et son état oublié.
     pub account_ids: tokio::sync::Mutex<()>,
     pub picked_files: crate::attachments::PickedFiles,
+    pub sign_ins: crate::oauth::SignIns,
 }
 
 impl AppState {
@@ -71,9 +72,29 @@ async fn imap_provider(store: &Store, account: &Account) -> Result<Arc<dyn MailP
             "unreadable account configuration: {e}"
         )
     })?;
-    let password = credentials::load(AccountKind::Imap, &account.email).await?;
+    let login = match config.oauth {
+        None => Login::from(credentials::load(AccountKind::Imap, &account.email).await?),
+        Some(provider) => {
+            let client = crate::oauth::client(provider).ok_or_else(|| crate::oauth::unavailable(provider))?;
+            let token = credentials::load_token(AccountKind::Imap, &account.email).await?;
+            let email = account.email.clone();
+            Login::from(Arc::new(OauthTokens::new(client, token, move |rotation| {
+                let email = email.clone();
+                Box::pin(async move {
+                    // Le jeton précédent sert encore un moment : un échec ici n'interrompt pas la synchro.
+                    match credentials::replace_token(AccountKind::Imap, &email, rotation).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log::warn!("nouveau jeton non rangé dans le trousseau, à retenter : {e}");
+                            false
+                        }
+                    }
+                })
+            })))
+        }
+    };
     Ok(Arc::new(
-        ImapProvider::new(config.imap, password).with_smtp(config.smtp),
+        ImapProvider::new(config.imap, login).with_smtp(config.smtp),
     ))
 }
 

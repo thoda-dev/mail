@@ -68,7 +68,7 @@ async fn inbox(provider: &ImapProvider) -> RemoteFolder {
 #[tokio::test]
 async fn live_folders_and_incremental_sync() {
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     admin.create("Projets/&AMk-t&AOk-").await.unwrap();
     append(&mut admin, "INBOX", 3).await;
 
@@ -138,7 +138,7 @@ async fn live_folders_and_incremental_sync() {
 #[tokio::test]
 async fn live_big_mailbox_arrives_in_batches() {
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     append(&mut admin, "INBOX", 230).await;
 
     let provider = ImapProvider::new(server, PASSWORD.into());
@@ -204,7 +204,7 @@ async fn live_idle_announces_new_mail() {
     // Le temps que la connexion IDLE s'installe.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     append(&mut admin, "INBOX", 1).await;
     let hint = tokio::time::timeout(Duration::from_secs(10), hints.next()).await;
     assert!(matches!(hint, Ok(Some(_))), "IDLE a signalé le nouveau message");
@@ -223,7 +223,7 @@ async fn live_account_sync_end_to_end() {
     }
 
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     // Un fil : la question dans la boîte de réception, ma réponse dans Envoyés.
     admin
         .append(
@@ -305,7 +305,7 @@ async fn live_a_sent_message_is_kept_once_in_sent() {
         provider.send(&message).await.unwrap();
     }
 
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     admin.select("Sent").await.unwrap();
     let all = admin.uid_search("ALL").await.unwrap();
     assert_eq!(all.len(), 1, "une seule copie");
@@ -322,7 +322,7 @@ async fn live_a_sent_message_is_kept_once_in_sent() {
 #[tokio::test]
 async fn live_a_message_too_heavy_is_not_downloaded() {
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     append(&mut admin, "INBOX", 1).await;
     let provider = ImapProvider::new(server.clone(), PASSWORD.into());
     let inbox = inbox(&provider).await;
@@ -341,7 +341,7 @@ async fn count(admin: &mut Session, mailbox: &str) -> u32 {
 #[tokio::test]
 async fn live_messages_move_between_inbox_archive_and_junk() {
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     append(&mut admin, "INBOX", 2).await;
     let provider = ImapProvider::new(server.clone(), PASSWORD.into());
     let inbox = inbox(&provider).await;
@@ -393,7 +393,7 @@ fn draft(id: &str, body: &str) -> String {
 #[tokio::test]
 async fn live_a_draft_is_replaced_then_deleted() {
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     admin
         .append("Drafts", None, None, draft("xd1@exemple.fr", "autre"))
         .await
@@ -491,7 +491,7 @@ async fn live_a_draft_comes_back_as_written() {
 #[tokio::test]
 async fn live_a_draft_marked_deleted_is_not_synced() {
     let Some(server) = server() else { return };
-    let mut admin = connect(&server, PASSWORD).await.unwrap();
+    let mut admin = connect(&server, &PASSWORD.into()).await.unwrap();
     admin
         .append("Drafts", None, None, draft("garde@exemple.fr", "garde"))
         .await

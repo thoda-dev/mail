@@ -15,6 +15,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 
 use crate::config::{Security, ServerConfig};
+use crate::login::Login;
 
 pub trait ImapIo: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> ImapIo for T {}
@@ -176,15 +177,25 @@ fn tls_message(e: &std::io::Error) -> String {
 }
 
 /// Ouvre une session identifiée.
-pub async fn connect(server: &ServerConfig, password: &str) -> Result<Session, ProviderError> {
-    tokio::time::timeout(LOGIN_TIMEOUT, connect_inner(server, password))
-        .await
-        .map_err(|_| ProviderError::Network(tr!("{} ne répond pas", "{} isn’t responding", server.host)))?
+pub async fn connect(server: &ServerConfig, login: &Login) -> Result<Session, ProviderError> {
+    let secret = login.secret().await?;
+    match attempt(server, login, &secret).await {
+        Err(ProviderError::Auth) => match login.renewed(&secret).await? {
+            Some(fresh) => attempt(server, login, &fresh).await,
+            None => Err(ProviderError::Auth),
+        },
+        other => other,
+    }
 }
 
-async fn connect_inner(server: &ServerConfig, password: &str) -> Result<Session, ProviderError> {
-    let client = open(server).await?;
-    login(client, server, password).await
+async fn attempt(server: &ServerConfig, login: &Login, secret: &str) -> Result<Session, ProviderError> {
+    let opened = async {
+        let client = open(server).await?;
+        identify(client, server, login, secret).await
+    };
+    tokio::time::timeout(LOGIN_TIMEOUT, opened)
+        .await
+        .map_err(|_| ProviderError::Network(tr!("{} ne répond pas", "{} isn’t responding", server.host)))?
 }
 
 /// Connexion TCP au serveur. Sans chiffrement, seulement vers cet ordinateur.
@@ -270,18 +281,33 @@ async fn read_greeting<T: ImapIo>(client: &mut async_imap::Client<T>) -> Result<
     }
 }
 
-async fn login(
+/// Mécanisme XOAUTH2. En cas de refus, le serveur détaille l'erreur dans un second défi et attend une réponse vide avant de conclure.
+struct Xoauth2(Option<String>);
+
+impl async_imap::Authenticator for Xoauth2 {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+async fn identify(
     client: async_imap::Client<Stream>,
     server: &ServerConfig,
-    password: &str,
+    login: &Login,
+    secret: &str,
 ) -> Result<Session, ProviderError> {
-    client
-        .login(&server.username, password)
-        .await
-        .map_err(|(e, _)| match e {
-            async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => ProviderError::Auth,
-            other => ProviderError::Network(other.to_string()),
-        })
+    let identified = if login.is_oauth() {
+        let response = format!("user={}\x01auth=Bearer {secret}\x01\x01", server.username);
+        client.authenticate("XOAUTH2", Xoauth2(Some(response))).await
+    } else {
+        client.login(&server.username, secret).await
+    };
+    identified.map_err(|(e, _)| match e {
+        async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => ProviderError::Auth,
+        other => ProviderError::Network(other.to_string()),
+    })
 }
 
 pub fn command_error(e: async_imap::error::Error) -> ProviderError {
@@ -321,5 +347,72 @@ mod tests {
         assert!(!is_local("192.168.1.20".parse().unwrap()));
         assert!(!is_local("93.184.216.34".parse().unwrap()));
         assert!(!is_local("2001:db8::1".parse().unwrap()));
+    }
+
+    /// Un jeton révoqué avant son échéance est refusé en deux temps ; le suivant est essayé aussitôt.
+    #[tokio::test]
+    async fn a_refused_access_token_is_replaced_once() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            security: Security::None,
+            username: "moi@outlook.fr".into(),
+            certificate: None,
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"* OK ready\r\n").await.unwrap();
+                let command = lines.next_line().await.unwrap().unwrap();
+                let tag = command.strip_suffix(" AUTHENTICATE XOAUTH2").unwrap();
+                write.write_all(b"+ \r\n").await.unwrap();
+                let response = lines.next_line().await.unwrap().unwrap();
+                let response = String::from_utf8(STANDARD.decode(response).unwrap()).unwrap();
+                let accepted = response.contains("Bearer a2");
+                log.lock().unwrap().push(response);
+                if !accepted {
+                    write.write_all(b"+ eyJzdGF0dXMiOiI0MDEifQ==\r\n").await.unwrap();
+                    assert_eq!(lines.next_line().await.unwrap().unwrap(), "");
+                    write
+                        .write_all(format!("{tag} NO AUTHENTICATE failed.\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                write
+                    .write_all(format!("{tag} OK done\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (url, _) = crate::oauth::tests::token_server(vec![
+            (
+                200,
+                serde_json::json!({ "access_token": "a1", "expires_in": 3600 }),
+            ),
+            (
+                200,
+                serde_json::json!({ "access_token": "a2", "expires_in": 3600 }),
+            ),
+        ])
+        .await;
+        let login = Login::from(Arc::new(crate::oauth::tests::tokens(url).0));
+        connect(&server, &login).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "user=moi@outlook.fr\x01auth=Bearer a1\x01\x01",
+                "user=moi@outlook.fr\x01auth=Bearer a2\x01\x01"
+            ]
+        );
     }
 }

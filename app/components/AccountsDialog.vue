@@ -27,7 +27,7 @@ const tabs = computed<TabsItem[]>(() => [
 
 // Un compte de démonstration n'a pas de serveurs.
 watch(tabs, (items) => {
-  if (!items.some(i => i.value === tab.value)) tab.value = items[0]!.value as typeof tab.value
+  if (selected.value && !items.some(i => i.value === tab.value)) tab.value = items[0]!.value as typeof tab.value
 }, { immediate: true })
 </script>
 

@@ -8,8 +8,8 @@ use serde::Deserialize;
 use specta::Type;
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
-use thoda_core::{AccountId, AccountKind, NewAccount, ProviderError};
-use thoda_imap::{Discovery, ImapAccountConfig};
+use thoda_core::{Account, AccountId, AccountKind, NewAccount, ProviderError};
+use thoda_imap::{Discovery, ImapAccountConfig, Login, OauthProvider};
 
 use crate::credentials;
 use crate::events::{AccountsChanged, MailboxReplaced};
@@ -44,38 +44,60 @@ pub async fn add_imap_account(
     // Tenu jusqu'à la fin : un ajout ou un retrait de la même adresse en cours croiserait sinon le contrôle de doublon et le trousseau.
     let _locked = state.account_locks.lock(&email).await;
     let existing = state.store.accounts().await.map_err(|e| e.to_string())?;
+    refuse_duplicate(&existing, &email)?;
+
+    let mut config = ImapAccountConfig {
+        oauth: None,
+        ..account.config
+    };
+    let login = Login::from(account.password);
+    check_servers(&mut config, &login).await?;
+    create(&app, &state, &email, account.display_name, &config, &login).await
+}
+
+pub fn refuse_duplicate(existing: &[Account], email: &str) -> CmdResult<()> {
     if existing
         .iter()
-        .any(|a| a.kind == AccountKind::Imap && a.email.eq_ignore_ascii_case(&email))
+        .any(|a| a.kind == AccountKind::Imap && a.email.eq_ignore_ascii_case(email))
     {
         return Err(tr!(
             "Ce compte est déjà dans Thoda Mail.",
             "This account is already in Thoda Mail."
         ));
     }
+    Ok(())
+}
 
-    let mut config = account.config;
-    check_servers(&mut config, &account.password).await?;
-
-    credentials::store(AccountKind::Imap, &email, &account.password).await?;
+/// Enregistre un compte déjà vérifié et lance sa synchro. L'appelant tient le verrou de son adresse.
+pub async fn create(
+    app: &AppHandle,
+    state: &AppState,
+    email: &str,
+    display_name: Option<String>,
+    config: &ImapAccountConfig,
+    login: &Login,
+) -> CmdResult<AccountId> {
+    let existing = state.store.accounts().await.map_err(|e| e.to_string())?;
+    refuse_duplicate(&existing, email)?;
+    credentials::store_login(AccountKind::Imap, email, login).await?;
     let used: Vec<&str> = existing.iter().map(|a| a.color.as_str()).collect();
     let ids = state.account_ids.lock().await;
     let created = state
         .store
         .create_account(&NewAccount {
             kind: AccountKind::Imap,
-            label: label_for(&email),
-            email: email.clone(),
-            display_name: account.display_name.filter(|n| !n.trim().is_empty()),
+            label: label_for(email),
+            email: email.to_owned(),
+            display_name: display_name.filter(|n| !n.trim().is_empty()),
             color: pick_color(&used).into(),
-            config_json: serde_json::to_string(&config).map_err(|e| e.to_string())?,
+            config_json: serde_json::to_string(config).map_err(|e| e.to_string())?,
         })
         .await;
     let id = match created {
         Ok(id) => id,
         Err(e) => {
             // Un nouvel essai d'ajout de la même adresse remplacera ce mot de passe orphelin.
-            if let Err(cleanup) = credentials::forget(AccountKind::Imap, &email).await {
+            if let Err(cleanup) = credentials::forget(AccountKind::Imap, email).await {
                 log::warn!("ajout de compte annulé, mot de passe resté dans le trousseau : {cleanup}");
             }
             return Err(e.to_string());
@@ -83,7 +105,7 @@ pub async fn add_imap_account(
     };
     state.start_sync(state.store.account(id).await.map_err(|e| e.to_string())?);
     drop(ids);
-    AccountsChanged.emit(&app).map_err(|e| e.to_string())?;
+    AccountsChanged.emit(app).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
@@ -104,19 +126,7 @@ pub async fn update_account_servers(
     password: Option<String>,
 ) -> CmdResult<ImapAccountConfig> {
     let seen = state.store.account(id).await.map_err(|e| e.to_string())?;
-    // Tenu jusqu'au redémarrage de la synchro : un retrait de ce compte attend.
-    let _locked = state.account_locks.lock(&seen.email).await;
-    // Relu sous le verrou : retiré entre-temps, ou identifiant réattribué à un autre compte.
-    let account = match state.store.account(id).await {
-        Ok(current) if current.kind == seen.kind && current.email == seen.email => current,
-        Ok(_) | Err(thoda_store::StoreError::NotFound(_)) => {
-            return Err(tr!(
-                "Ce compte n'est plus dans Thoda Mail.",
-                "This account is no longer in Thoda Mail."
-            ));
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (_locked, account) = locked_account(&state, seen).await?;
     if account.kind != AccountKind::Imap {
         return Err(tr!(
             "Ce compte n'a pas de serveurs à régler.",
@@ -125,14 +135,22 @@ pub async fn update_account_servers(
     }
     // Peut-être une autre boîte (autre hôte, port ou identifiant) : ses UID n'ont rien à voir avec ceux du cache, même à UIDVALIDITY égal.
     let previous = state.store.account_config(id).await.map_err(|e| e.to_string())?;
-    let other_mailbox = serde_json::from_str::<ImapAccountConfig>(&previous)
-        .map_or(true, |previous| !previous.imap.same_mailbox(&config.imap));
+    let previous = serde_json::from_str::<ImapAccountConfig>(&previous).ok();
+    // Ses serveurs sont ceux du fournisseur, et le trousseau garde un jeton qui ne doit partir que chez lui.
+    if previous.as_ref().is_some_and(|p| p.oauth.is_some()) {
+        return Err(tr!(
+            "Ce compte se connecte sur le site de son fournisseur : ses serveurs ne se règlent pas.",
+            "This account signs in through its provider’s website: its servers can’t be changed."
+        ));
+    }
+    config.oauth = None;
+    let other_mailbox = previous.is_none_or(|previous| !previous.imap.same_mailbox(&config.imap));
     let new_password = password.filter(|p| !p.is_empty());
     let password = match &new_password {
         Some(p) => p.clone(),
         None => credentials::load(AccountKind::Imap, &account.email).await?,
     };
-    check_servers(&mut config, &password).await?;
+    check_servers(&mut config, &Login::from(password.as_str())).await?;
     if new_password.is_some() {
         credentials::store(AccountKind::Imap, &account.email, &password).await?;
     }
@@ -169,27 +187,50 @@ pub async fn update_account_servers(
     Ok(config)
 }
 
+/// Prend le verrou du compte, tenu jusqu'au redémarrage de sa synchro : un retrait attend. Le compte est relu sous ce verrou : il a pu être retiré entre-temps, ou son identifiant réattribué.
+pub async fn locked_account(
+    state: &AppState,
+    seen: Account,
+) -> CmdResult<(tokio::sync::OwnedMutexGuard<()>, Account)> {
+    let locked = state.account_locks.lock(&seen.email).await;
+    match state.store.account(seen.id).await {
+        Ok(current) if current.kind == seen.kind && current.email == seen.email => Ok((locked, current)),
+        Ok(_) | Err(thoda_store::StoreError::NotFound(_)) => Err(tr!(
+            "Ce compte n'est plus dans Thoda Mail.",
+            "This account is no longer in Thoda Mail."
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// S'identifie à la réception puis à l'envoi : un compte qui reçoit mais ne peut pas envoyer se voit tout de suite.
 ///
 /// Un serveur de cet ordinateur au certificat inconnu de l'OS (Proton Bridge) : ce certificat est retenu, puisque l'utilisateur vient de demander l'ajout ou l'enregistrement de ces réglages. Il est ensuite exigé à chaque connexion.
-async fn check_servers(config: &mut ImapAccountConfig, password: &str) -> CmdResult<()> {
-    let imap = match thoda_imap::check_login(&config.imap, password).await {
+pub async fn check_servers(config: &mut ImapAccountConfig, login: &Login) -> CmdResult<()> {
+    let oauth = config.oauth;
+    let imap = match thoda_imap::check_login(&config.imap, login).await {
         Err(ProviderError::LocalCertificate(fingerprint)) => {
             config.imap.certificate = Some(fingerprint);
-            thoda_imap::check_login(&config.imap, password).await
+            thoda_imap::check_login(&config.imap, login).await
         }
         other => other,
     };
-    imap.map_err(|e| login_message(&e, &config.imap.host))?;
+    imap.map_err(|e| match (&e, oauth) {
+        (ProviderError::Auth, Some(provider)) => imap_refused(provider),
+        _ => login_message(&e, &config.imap.host),
+    })?;
     if let Some(smtp) = &mut config.smtp {
-        let sent = match thoda_imap::check_smtp(smtp, password).await {
+        let sent = match thoda_imap::check_smtp(smtp, login).await {
             Err(ProviderError::LocalCertificate(fingerprint)) => {
                 smtp.certificate = Some(fingerprint);
-                thoda_imap::check_smtp(smtp, password).await
+                thoda_imap::check_smtp(smtp, login).await
             }
             other => other,
         };
-        sent.map_err(|e| tr!("Envoi : {}", "Sending: {}", login_message(&e, &smtp.host)))?;
+        sent.map_err(|e| match (&e, oauth) {
+            (ProviderError::Auth, Some(provider)) => smtp_refused(provider),
+            _ => tr!("Envoi : {}", "Sending: {}", login_message(&e, &smtp.host)),
+        })?;
     }
     Ok(())
 }
@@ -274,6 +315,28 @@ pub async fn sync_now(state: State<'_, AppState>, accounts: Option<Vec<AccountId
 #[tauri::command]
 pub async fn sync_states(state: State<'_, AppState>) -> CmdResult<HashMap<AccountId, SyncState>> {
     Ok(state.sink.states.snapshot())
+}
+
+/// Le compte est le bon, puisque l'utilisateur vient de s'y connecter : c'est l'accès IMAP qui est coupé.
+fn imap_refused(provider: OauthProvider) -> String {
+    match provider {
+        OauthProvider::Google => tr!(
+            "Google refuse l'accès IMAP à ce compte. S'il est géré par une organisation, son administrateur doit l'autoriser.",
+            "Google refuses IMAP access to this account. If an organization manages it, its administrator has to allow it."
+        ),
+        OauthProvider::Microsoft => tr!(
+            "Microsoft refuse l'accès IMAP à ce compte. Sur Outlook.com, active-le dans Paramètres > Courrier > Transfert et IMAP, puis réessaie. Pour un compte d'organisation, c'est à l'administrateur de l'autoriser.",
+            "Microsoft refuses IMAP access to this account. On Outlook.com, turn it on in Settings > Mail > Forwarding and IMAP, then try again. For a work or school account, the administrator has to allow it."
+        ),
+    }
+}
+
+fn smtp_refused(provider: OauthProvider) -> String {
+    let name = provider.name();
+    tr!(
+        "{name} refuse l'envoi (SMTP) depuis ce compte. S'il est géré par une organisation, son administrateur doit autoriser le SMTP authentifié.",
+        "{name} refuses sending (SMTP) from this account. If an organization manages it, its administrator has to allow authenticated SMTP."
+    )
 }
 
 fn login_message(e: &ProviderError, host: &str) -> String {

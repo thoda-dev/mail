@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 
 use crate::config::{Security, ServerConfig};
 use crate::connect;
+use crate::login::Login;
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fermeture de politesse : un serveur qui n'y répond pas ne doit retenir ni l'envoi ni la vérification, déjà réussis.
@@ -147,8 +148,8 @@ fn mime(message: &OutgoingMessage, keep_bcc: bool) -> Result<Message, ProviderEr
 }
 
 /// Remet le message au serveur d'envoi.
-pub async fn send(server: &ServerConfig, password: &str, message: &Message) -> Result<(), ProviderError> {
-    let mut conn = session(server, password).await?;
+pub async fn send(server: &ServerConfig, login: &Login, message: &Message) -> Result<(), ProviderError> {
+    let mut conn = session(server, login).await?;
     conn.send(message.envelope(), &message.formatted())
         .await
         .map_err(|e| smtp_error(server, &e))?;
@@ -157,8 +158,8 @@ pub async fn send(server: &ServerConfig, password: &str, message: &Message) -> R
 }
 
 /// Se connecte et s'identifie sans rien envoyer : pour vérifier les réglages d'un compte.
-pub async fn check(server: &ServerConfig, password: &str) -> Result<(), ProviderError> {
-    quit(session(server, password).await?).await;
+pub async fn check(server: &ServerConfig, login: &Login) -> Result<(), ProviderError> {
+    quit(session(server, login).await?).await;
     Ok(())
 }
 
@@ -167,7 +168,22 @@ async fn quit(mut conn: AsyncSmtpConnection) {
 }
 
 /// Session identifiée. La connexion et son chiffrement passent par [`connect`], comme pour l'IMAP : mêmes certificats, même refus du clair hors de cet ordinateur.
-async fn session(server: &ServerConfig, password: &str) -> Result<AsyncSmtpConnection, ProviderError> {
+async fn session(server: &ServerConfig, login: &Login) -> Result<AsyncSmtpConnection, ProviderError> {
+    let secret = login.secret().await?;
+    match attempt(server, login, &secret).await {
+        Err(ProviderError::Auth) => match login.renewed(&secret).await? {
+            Some(fresh) => attempt(server, login, &fresh).await,
+            None => Err(ProviderError::Auth),
+        },
+        other => other,
+    }
+}
+
+async fn attempt(
+    server: &ServerConfig,
+    login: &Login,
+    secret: &str,
+) -> Result<AsyncSmtpConnection, ProviderError> {
     let opened = async {
         let tcp = connect::tcp(server).await?;
         let peer = tcp
@@ -185,12 +201,21 @@ async fn session(server: &ServerConfig, password: &str) -> Result<AsyncSmtpConne
         let mut conn = AsyncSmtpConnection::connect_with_transport(stream, &ClientId::default())
             .await
             .map_err(|e| smtp_error(server, &e))?;
+        let mechanisms: &[Mechanism] = if login.is_oauth() {
+            &[Mechanism::Xoauth2]
+        } else {
+            &[Mechanism::Plain, Mechanism::Login]
+        };
         conn.auth(
-            &[Mechanism::Plain, Mechanism::Login],
-            &Credentials::new(server.username.clone(), password.to_owned()),
+            mechanisms,
+            &Credentials::new(server.username.clone(), secret.to_owned()),
         )
         .await
-        .map_err(|e| smtp_error(server, &e))?;
+        .map_err(|e| match smtp_error(server, &e) {
+            // Un jeton refusé revient comme un défi que lettre ne sait pas lire, au lieu d'un code d'erreur.
+            _ if login.is_oauth() && e.is_client() => ProviderError::Auth,
+            other => other,
+        })?;
         Ok(conn)
     };
     tokio::time::timeout(SMTP_TIMEOUT, opened)
@@ -720,7 +745,7 @@ pub(crate) mod tests {
                 in_data = false;
                 b"250 queued\r\n"
             } else if line.starts_with("EHLO") {
-                b"250-test\r\n250 AUTH PLAIN LOGIN\r\n"
+                b"250-test\r\n250 AUTH PLAIN LOGIN XOAUTH2\r\n"
             } else if line.starts_with("AUTH") {
                 auth_reply.as_bytes()
             } else if line == "DATA" {
@@ -742,7 +767,8 @@ pub(crate) mod tests {
     async fn a_local_self_signed_certificate_is_accepted_once_pinned() {
         for security in [Security::Tls, Security::Starttls] {
             let (mut server, log) = fake_smtp_with("235 ok\r\n", security).await;
-            let Err(ProviderError::LocalCertificate(fingerprint)) = check(&server, "secret").await else {
+            let Err(ProviderError::LocalCertificate(fingerprint)) = check(&server, &"secret".into()).await
+            else {
                 panic!("certificat inconnu attendu ({security:?})")
             };
             assert!(
@@ -752,13 +778,13 @@ pub(crate) mod tests {
 
             server.certificate = Some("00".repeat(32));
             assert!(matches!(
-                check(&server, "secret").await,
+                check(&server, &"secret".into()).await,
                 Err(ProviderError::LocalCertificate(f)) if f == fingerprint
             ));
 
             server.certificate = Some(fingerprint);
-            check(&server, "secret").await.unwrap();
-            send(&server, "secret", &build(&outgoing()).unwrap())
+            check(&server, &"secret".into()).await.unwrap();
+            send(&server, &"secret".into(), &build(&outgoing()).unwrap())
                 .await
                 .unwrap();
             let log = log.lock().unwrap();
@@ -796,7 +822,7 @@ pub(crate) mod tests {
             certificate: None,
         };
         let started = std::time::Instant::now();
-        tokio::time::timeout(QUIT_TIMEOUT * 2, check(&server, "secret"))
+        tokio::time::timeout(QUIT_TIMEOUT * 2, check(&server, &"secret".into()))
             .await
             .expect("vérification bloquée par QUIT")
             .unwrap();
@@ -819,7 +845,7 @@ pub(crate) mod tests {
     async fn starttls_needs_the_server_to_offer_it() {
         let (mut server, _) = fake_smtp("235 ok\r\n").await;
         server.security = Security::Starttls;
-        let result = check(&server, "secret").await;
+        let result = check(&server, &"secret".into()).await;
         assert!(
             matches!(&result, Err(ProviderError::Network(m)) if m.contains("TLS")),
             "{result:?}"
@@ -829,7 +855,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sends_to_every_recipient() {
         let (server, log) = fake_smtp("235 ok\r\n").await;
-        send(&server, "secret", &build(&outgoing()).unwrap())
+        send(&server, &"secret".into(), &build(&outgoing()).unwrap())
             .await
             .unwrap();
         let log = log.lock().unwrap();
@@ -846,7 +872,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn checks_the_login_without_sending() {
         let (server, log) = fake_smtp("235 ok\r\n").await;
-        check(&server, "secret").await.unwrap();
+        check(&server, &"secret".into()).await.unwrap();
         let log = log.lock().unwrap();
         assert!(log.iter().any(|l| l.starts_with("AUTH")), "{log:?}");
         assert!(!log.iter().any(|l| l == "DATA"), "{log:?}");
@@ -868,7 +894,7 @@ pub(crate) mod tests {
             username: "thomas".into(),
             certificate: None,
         };
-        let result = check(&server, "secret").await;
+        let result = check(&server, &"secret".into()).await;
         assert!(
             matches!(&result, Err(ProviderError::Network(m)) if m.contains(&format!("127.0.0.1:{port}")) && m.contains("port")),
             "{result:?}"
@@ -878,7 +904,33 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_password_is_an_auth_error() {
         let (server, _) = fake_smtp("535 bad credentials\r\n").await;
-        let result = send(&server, "faux", &build(&outgoing()).unwrap()).await;
+        let result = send(&server, &"faux".into(), &build(&outgoing()).unwrap()).await;
         assert!(matches!(result, Err(ProviderError::Auth)), "{result:?}");
+    }
+
+    /// Google refuse un jeton par un défi (334), pas par un code d'erreur : c'est bien l'identification qui échoue, après un essai avec un autre jeton.
+    #[tokio::test]
+    async fn a_refused_access_token_is_an_auth_error() {
+        let (server, log) = fake_smtp("334 eyJzdGF0dXMiOiI0MDEifQ==\r\n").await;
+        let (url, _) = crate::oauth::tests::token_server(vec![
+            (
+                200,
+                serde_json::json!({ "access_token": "a1", "expires_in": 3600 }),
+            ),
+            (
+                200,
+                serde_json::json!({ "access_token": "a2", "expires_in": 3600 }),
+            ),
+        ])
+        .await;
+        let login = Login::from(Arc::new(crate::oauth::tests::tokens(url).0));
+        assert!(matches!(check(&server, &login).await, Err(ProviderError::Auth)));
+        let attempts = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("AUTH XOAUTH2 "))
+            .count();
+        assert_eq!(attempts, 2);
     }
 }

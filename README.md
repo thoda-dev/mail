@@ -7,13 +7,13 @@
 A clean, keyboard-first desktop mail client. Open source, for macOS, Linux and Windows.
 
 - **Uncluttered.** A single list, two filters and a reading drawer. Everything else goes through the command palette (`⌘K` / `Ctrl+K`).
-- **Next to no setup.** An address and a password; the app works out the rest.
+- **Next to no setup.** Sign in with Google or Microsoft, or enter an address and a password; the app works out the rest.
 - **Private by default.** Sanitized HTML, remote images blocked, a plain-text mode.
 - **Local-first.** Everything is cached locally in SQLite: the app opens instantly and search works offline.
 
 Built with [Tauri 2](https://tauri.app), [Nuxt 4](https://nuxt.com) and [Nuxt UI](https://ui.nuxt.com). The interface is in French and English: it follows the system language, and the command palette (⌘K) can set another one.
 
-> **Status: milestone 5 (filters and navigation).** Add an IMAP account from its address and password; the app finds the server settings and keeps your mail in sync (IDLE, CONDSTORE). Read whole conversations, with quoted history folded away, and reply in the thread or write a new message in a visual editor (headings, lists, links, tables, alignment, resizable images) or straight in Markdown, with attachments, images pasted into the text and a signature per account. Forward a message, archive or delete a thread or a single message, mark it unread to come back to it later, report spam and block senders. New mail in the Inbox shows a system notification, which you can turn off from the command palette. Search every account from the command palette, with `de:`, `dans:` and `compte:` to narrow it down, group your accounts and switch between groups with `1`–`9`, and move through the list with `j` / `k` (`?` lists every shortcut). Recipients are suggested as you type, from your contacts and the people you have written to, and an account can send from its other addresses (aliases, a custom domain). What you write is saved to the server's Drafts folder as you go, and drafts from any client can be picked up again. See [ROADMAP.md](ROADMAP.md).
+> **Status: milestone 5 (filters and navigation).** Sign in to a Gmail or Outlook account in your browser, or add any IMAP account from its address and password; the app finds the server settings and keeps your mail in sync (IDLE, CONDSTORE). Read whole conversations, with quoted history folded away, and reply in the thread or write a new message in a visual editor (headings, lists, links, tables, alignment, resizable images) or straight in Markdown, with attachments, images pasted into the text and a signature per account. Forward a message, archive or delete a thread or a single message, mark it unread to come back to it later, report spam and block senders. New mail in the Inbox shows a system notification, which you can turn off from the command palette. Search every account from the command palette, with `de:`, `dans:` and `compte:` to narrow it down, group your accounts and switch between groups with `1`–`9`, and move through the list with `j` / `k` (`?` lists every shortcut). Recipients are suggested as you type, from your contacts and the people you have written to, and an account can send from its other addresses (aliases, a custom domain). What you write is saved to the server's Drafts folder as you go, and drafts from any client can be picked up again. See [ROADMAP.md](ROADMAP.md).
 
 ---
 
@@ -76,6 +76,10 @@ pnpm tauri signer generate -w ~/.tauri/thoda-mail.key
 ### macOS signing and notarization
 
 Same secrets as Pairwise, in this repository's GitHub secrets: `CSC_LINK` (the Developer ID Application certificate, `.p12` in base64), `CSC_KEY_PASSWORD`, `APPLE_API_KEY` (the content of the App Store Connect `.p8` key), `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. Without them, the release still builds, unsigned.
+
+### Google and Microsoft sign-in
+
+`THODA_GOOGLE_CLIENT_ID`, `THODA_GOOGLE_CLIENT_SECRET` and `THODA_MICROSOFT_CLIENT_ID`, in this repository's GitHub secrets, are compiled into the app. How to create them: [CONTRIBUTING.md](CONTRIBUTING.md#google-and-microsoft-sign-in). Without them, the release still builds, without the matching button, and accounts already signed in that way stop syncing: don't remove them once a version has shipped with them.
 
 ## License
 

@@ -138,12 +138,30 @@ jobs:
             echo "APPLE_API_KEY_PATH=$key"
           } >> "$GITHUB_ENV"
 
+      # Compiled into the app. An account signed in through a provider stops syncing in a version built without its client ID.
+      - name: Check the Google and Microsoft client IDs
+        shell: bash
+        env:
+          GOOGLE_ID: ${{ secrets.THODA_GOOGLE_CLIENT_ID }}
+          GOOGLE_SECRET: ${{ secrets.THODA_GOOGLE_CLIENT_SECRET }}
+          MICROSOFT_ID: ${{ secrets.THODA_MICROSOFT_CLIENT_ID }}
+        run: |
+          if [ -z "$GOOGLE_ID" ] || [ -z "$GOOGLE_SECRET" ]; then
+            echo "::warning::No Google client in the secrets: this version can't sign in to Google accounts."
+          fi
+          if [ -z "$MICROSOFT_ID" ]; then
+            echo "::warning::No Microsoft client in the secrets: this version can't sign in to Microsoft accounts."
+          fi
+
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Update signing (required): see the README, "Update signing keys".
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          THODA_GOOGLE_CLIENT_ID: ${{ secrets.THODA_GOOGLE_CLIENT_ID }}
+          THODA_GOOGLE_CLIENT_SECRET: ${{ secrets.THODA_GOOGLE_CLIENT_SECRET }}
+          THODA_MICROSOFT_CLIENT_ID: ${{ secrets.THODA_MICROSOFT_CLIENT_ID }}
           # Windows code signing (later, needs a certificate): bundle.windows in tauri.conf.json (certificateThumbprint or signCommand).
         with:
           releaseId: ${{ needs.draft.outputs.release-id }}

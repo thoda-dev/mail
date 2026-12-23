@@ -18,6 +18,8 @@ use tokio::sync::{Mutex, mpsc};
 use crate::config::ServerConfig;
 use crate::connect::{Session, command_error, connect};
 use crate::folders::{Listed, remote_folders};
+use crate::login::Login;
+use crate::oauth::OauthProvider;
 use crate::parse::{Envelope, parse};
 use crate::plan::{plan, uid_set};
 
@@ -53,9 +55,9 @@ struct Conn {
 
 pub struct ImapProvider {
     server: ServerConfig,
-    /// Serveur d'envoi, avec le même mot de passe.
+    /// Serveur d'envoi, avec la même identification.
     smtp: Option<ServerConfig>,
-    password: String,
+    login: Login,
     conn: Mutex<Option<Conn>>,
     timeout: Duration,
     /// Inactive depuis plus longtemps, la connexion est vérifiée (NOOP) avant d'être réutilisée.
@@ -84,11 +86,11 @@ struct Progress {
 }
 
 impl ImapProvider {
-    pub fn new(server: ServerConfig, password: String) -> Self {
+    pub fn new(server: ServerConfig, login: Login) -> Self {
         Self {
             server,
             smtp: None,
-            password,
+            login,
             conn: Mutex::new(None),
             timeout: OPERATION_TIMEOUT,
             revalidate_after: REVALIDATE_AFTER,
@@ -102,14 +104,22 @@ impl ImapProvider {
         self
     }
 
-    /// Gmail range lui-même une copie de chaque envoi dans ses Messages envoyés.
+    /// Gmail et Microsoft rangent eux-mêmes une copie de chaque envoi dans les messages envoyés : en ranger une autre ferait un doublon. Chez Microsoft 365, c'est le réglage par défaut (`MessageCopyForSMTPClientSubmissionEnabled`), qu'un administrateur peut couper : <https://learn.microsoft.com/en-us/exchange/troubleshoot/send-emails/smtp-submission-improvements>.
+    ///
+    /// Seulement si le message part par leur serveur et depuis la même boîte : un relais externe, ou un autre compte, ne range rien ici.
     fn server_saves_sent(&self) -> bool {
-        self.is_gmail()
+        let Some(smtp) = &self.smtp else { return false };
+        let receiving = OauthProvider::for_host(&self.server.host);
+        receiving.is_some()
+            && receiving == OauthProvider::for_sending_host(&smtp.host)
+            && smtp
+                .username
+                .trim()
+                .eq_ignore_ascii_case(self.server.username.trim())
     }
 
     fn is_gmail(&self) -> bool {
-        let host = self.server.host.to_ascii_lowercase();
-        host == "imap.gmail.com" || host == "imap.googlemail.com"
+        OauthProvider::for_host(&self.server.host) == Some(OauthProvider::Google)
     }
 
     /// Range une copie de l'envoi dans Envoyés, sauf si elle y est déjà (serveur qui le fait lui-même).
@@ -198,7 +208,7 @@ impl ImapProvider {
                 *guard = None;
             }
             if guard.is_none() {
-                let mut session = connect(&self.server, &self.password).await?;
+                let mut session = connect(&self.server, &self.login).await?;
                 let caps = session.capabilities().await.map_err(command_error)?;
                 let condstore = caps.has_str("CONDSTORE") || caps.has_str("QRESYNC");
                 *guard = Some(Conn {
@@ -252,9 +262,9 @@ fn drain(conn: Option<&mut Conn>) {
     }
 }
 
-/// Vérifie l'adresse, le mot de passe et le serveur, sans rien synchroniser.
-pub async fn check_login(server: &ServerConfig, password: &str) -> Result<(), ProviderError> {
-    let mut session = connect(server, password).await?;
+/// Vérifie l'identification et le serveur, sans rien synchroniser.
+pub async fn check_login(server: &ServerConfig, login: &Login) -> Result<(), ProviderError> {
+    let mut session = connect(server, login).await?;
     // Déconnexion de politesse : un serveur qui n'y répond pas ne doit pas bloquer l'ajout du compte.
     let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
     Ok(())
@@ -668,7 +678,7 @@ impl MailProvider for ImapProvider {
             )));
         };
         let mime = crate::smtp::build(message)?;
-        crate::smtp::send(smtp, &self.password, &mime).await?;
+        crate::smtp::send(smtp, &self.login, &mime).await?;
         // Le message est parti : une copie manquée dans Envoyés ne doit pas le faire renvoyer, mais elle est signalée.
         let mut report = SendReport::default();
         if !self.server_saves_sent() {
@@ -703,7 +713,7 @@ impl MailProvider for ImapProvider {
 
     fn watch(&self) -> BoxStream<'static, WatchHint> {
         let (tx, rx) = mpsc::channel(1);
-        tokio::spawn(watch_inbox(self.server.clone(), self.password.clone(), tx));
+        tokio::spawn(watch_inbox(self.server.clone(), self.login.clone(), tx));
         Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|hint| (hint, rx))
         }))
@@ -1088,9 +1098,9 @@ fn check_validity(
 }
 
 /// Connexion IDLE dédiée à la boîte de réception. Se reconnecte après une coupure, s'arrête quand le moteur n'écoute plus.
-async fn watch_inbox(server: ServerConfig, password: String, tx: mpsc::Sender<WatchHint>) {
+async fn watch_inbox(server: ServerConfig, login: Login, tx: mpsc::Sender<WatchHint>) {
     loop {
-        match idle_session(&server, &password, &tx).await {
+        match idle_session(&server, &login, &tx).await {
             Ok(()) => return,
             Err(e) => tracing::info!(host = %server.host, error = %e, "IDLE interrompu, reconnexion"),
         }
@@ -1104,10 +1114,10 @@ async fn watch_inbox(server: ServerConfig, password: String, tx: mpsc::Sender<Wa
 /// `Ok` : le moteur n'écoute plus. `Err` : la connexion est à refaire.
 async fn idle_session(
     server: &ServerConfig,
-    password: &str,
+    login: &Login,
     tx: &mpsc::Sender<WatchHint>,
 ) -> Result<(), ProviderError> {
-    let mut session = connect(server, password).await?;
+    let mut session = connect(server, login).await?;
     let caps = bounded(server, session.capabilities()).await?;
     if !caps.has_str("IDLE") {
         drop(session);
@@ -1786,8 +1796,11 @@ mod tests {
     #[tokio::test]
     async fn login_check_does_not_wait_forever_for_logout() {
         let server = silent_after_login().await;
-        let result =
-            tokio::time::timeout(Duration::from_secs(10), super::check_login(&server, "secret")).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::check_login(&server, &"secret".into()),
+        )
+        .await;
         assert!(matches!(result, Ok(Ok(()))), "{result:?}");
     }
 
@@ -2021,5 +2034,40 @@ mod tests {
         // CONDSTORE annoncé, mais NOMODSEQ pour ce dossier : rien à comparer.
         assert_eq!(flags_query(true, None, None), "(UID FLAGS)");
         assert_eq!(flags_query(true, Some(41), None), "(UID FLAGS)");
+    }
+
+    #[test]
+    fn only_the_mailbox_own_sending_server_keeps_a_copy() {
+        let server = |host: &str, username: &str| ServerConfig {
+            host: host.into(),
+            port: 993,
+            security: Security::Tls,
+            username: username.into(),
+            certificate: None,
+        };
+        let saves = |imap: &str, smtp: Option<(&str, &str)>| {
+            ImapProvider::new(server(imap, "moi@exemple.fr"), "secret".into())
+                .with_smtp(smtp.map(|(host, username)| server(host, username)))
+                .server_saves_sent()
+        };
+        let me = "Moi@exemple.fr";
+        assert!(saves("imap.gmail.com", Some(("smtp.gmail.com", me))));
+        assert!(saves("outlook.office365.com", Some(("smtp.office365.com", me))));
+        assert!(saves(
+            "outlook.office365.com",
+            Some(("smtp-mail.outlook.com", me))
+        ));
+        assert!(!saves("outlook.office365.com", Some(("smtp.relais.example", me))));
+        assert!(!saves("imap.gmail.com", Some(("smtp.relais.example", me))));
+        assert!(!saves("imap.gmail.com", Some(("smtp.office365.com", me))));
+        assert!(!saves("imap.exemple.fr", Some(("smtp.gmail.com", me))));
+        assert!(
+            !saves(
+                "outlook.office365.com",
+                Some(("smtp.office365.com", "autre@exemple.fr"))
+            ),
+            "la copie va dans l'autre boîte"
+        );
+        assert!(!saves("imap.gmail.com", None));
     }
 }

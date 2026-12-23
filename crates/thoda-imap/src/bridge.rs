@@ -44,6 +44,7 @@ async fn locate_on(
     ImapAccountConfig {
         imap: server(imap.unwrap_or((1143, Security::Starttls))),
         smtp: Some(server(smtp.unwrap_or((1025, Security::Starttls)))),
+        oauth: None,
     }
 }
 

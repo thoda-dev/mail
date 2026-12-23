@@ -9,6 +9,8 @@ use crate::model::{
 #[derive(Debug)]
 pub enum ProviderError {
     Auth,
+    /// Le fournisseur (Google, Microsoft) ne reconnaît plus l'autorisation donnée à l'appli ; porte son nom.
+    SignInAgain(&'static str),
     Network(String),
     FolderGone(String),
     Unsupported,
@@ -22,6 +24,10 @@ impl std::fmt::Display for ProviderError {
         use crate::tr;
         match self {
             ProviderError::Auth => f.write_str(&tr!("authentification refusée", "authentication failed")),
+            ProviderError::SignInAgain(name) => f.write_str(&tr!(
+                "{name} demande de te reconnecter : ouvre Gestion des comptes",
+                "{name} needs you to sign in again: open Manage accounts"
+            )),
             ProviderError::Network(e) => f.write_str(&tr!("réseau : {e}", "network: {e}")),
             ProviderError::FolderGone(name) => f.write_str(&tr!(
                 "le dossier « {name} » n'existe plus",

@@ -63,6 +63,14 @@ export const commands = {
 	syncStates: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in number]: SyncState_Serialize }>("sync_states", undefined, options),
 	/** Synchronise tout de suite les comptes donnés (tous si `None`). Un compte dont la synchro n'a pas pu démarrer (trousseau…) est relancé. */
 	syncNow: (accounts: number[] | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("sync_now", { accounts }, options),
+	/** Fournisseurs proposés par cette version de l'appli. */
+	oauthProviders: (options?: InvokeOptions) => __TAURI_INVOKE<OauthProvider[]>("oauth_providers", undefined, options),
+	/** Connecte un compte dans le navigateur, l'enregistre et lance sa synchro. Renvoie son adresse, choisie sur la page du fournisseur. */
+	addOauthAccount: (provider: OauthProvider, displayName: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("add_oauth_account", { provider, displayName }, options),
+	/** Refait la connexion d'un compte dont l'autorisation n'est plus valable, ou remplace par elle le mot de passe d'un compte Gmail. Sa copie locale reste : c'est la même boîte. */
+	reconnectOauthAccount: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("reconnect_oauth_account", { id }, options),
+	/** Abandonne la connexion en cours (fenêtre fermée, bouton Annuler). */
+	cancelOauthSignIn: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_oauth_sign_in", undefined, options),
 	/** Les messages visibles d'un fil, du plus ancien au plus récent, plus `reveal` : un message du spam ou de la corbeille ouvert depuis la recherche. */
 	openThread: (id: number, reveal: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ThreadView_Serialize>("open_thread", { id, reveal }, options),
 	/** Fil actuel d'un message : le drawer suit ainsi un fil que la synchro a réuni à un autre. */
@@ -300,15 +308,15 @@ export type Discovery = Discovery_Serialize | Discovery_Deserialize;
 
 /**  Résultat de la recherche. */
 export type Discovery_Deserialize = { kind: "found"; config: ImapAccountConfig_Deserialize; source: Source } | 
-/**  Le fournisseur n'accepte que OAuth (Outlook, Hotmail…), pas encore pris en charge. */
-{ kind: "oauthOnly"; providerName: string } | 
+/**  Le fournisseur n'accepte que OAuth (Outlook, Hotmail…). `provider` manque s'il n'est pas pris en charge. */
+{ kind: "oauthOnly"; providerName: string; provider?: OauthProvider | null } | 
 /**  Rien trouvé : formulaire manuel. */
 { kind: "notFound" };
 
 /**  Résultat de la recherche. */
 export type Discovery_Serialize = { kind: "found"; config: ImapAccountConfig_Serialize; source: Source } | 
-/**  Le fournisseur n'accepte que OAuth (Outlook, Hotmail…), pas encore pris en charge. */
-{ kind: "oauthOnly"; providerName: string } | 
+/**  Le fournisseur n'accepte que OAuth (Outlook, Hotmail…). `provider` manque s'il n'est pas pris en charge. */
+{ kind: "oauthOnly"; providerName: string; provider: OauthProvider | null } | 
 /**  Rien trouvé : formulaire manuel. */
 { kind: "notFound" };
 
@@ -381,12 +389,16 @@ export type ImapAccountConfig = ImapAccountConfig_Serialize | ImapAccountConfig_
 export type ImapAccountConfig_Deserialize = {
 	imap: ServerConfig_Deserialize,
 	smtp?: ServerConfig_Deserialize | null,
+	/**  Compte connecté sur la page de ce fournisseur : le trousseau garde un jeton de renouvellement au lieu d'un mot de passe. */
+	oauth?: OauthProvider | null,
 };
 
 /**  Serveurs d'un compte IMAP. Le SMTP, utilisé au jalon 4, est déjà découvert à l'ajout du compte. */
 export type ImapAccountConfig_Serialize = {
 	imap: ServerConfig_Serialize,
 	smtp: ServerConfig_Serialize | null,
+	/**  Compte connecté sur la page de ce fournisseur : le trousseau garde un jeton de renouvellement au lieu d'un mot de passe. */
+	oauth?: OauthProvider,
 };
 
 /**  Langue de l'appli. */
@@ -610,6 +622,8 @@ export type NewImapAccount_Serialize = {
 	displayName: string | null,
 	config: ImapAccountConfig_Serialize,
 };
+
+export type OauthProvider = "google" | "microsoft";
 
 /**  Une partie repliable : en texte, ou en document HTML. */
 export type Part = Part_Serialize | Part_Deserialize;

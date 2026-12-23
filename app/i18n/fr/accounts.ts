@@ -1,7 +1,7 @@
 export default {
   add: {
     title: 'Ajouter un compte',
-    description: 'Une adresse et son mot de passe : Thoda Mail trouve les réglages des serveurs.',
+    description: 'Connecte un compte Google ou Microsoft, ou donne une adresse et son mot de passe : Thoda Mail trouve les réglages des serveurs.',
     added: 'Compte ajouté',
     syncing: '{address} se synchronise.',
     address: 'Adresse',
@@ -12,7 +12,7 @@ export default {
     optional: 'Facultatif',
     yourNameHelp: 'Affiché à tes destinataires quand tu écris depuis ce compte.',
     oauthTitle: '{provider} n’accepte que la connexion par son propre site',
-    oauthDescription: 'Cette méthode (OAuth) n’est pas encore prise en charge. Elle est prévue : voir la feuille de route.',
+    oauthDescription: 'Cette connexion n’est pas disponible dans cette version de Thoda Mail.',
     servers: 'Serveurs',
     incoming: 'Réception {server}',
     outgoing: 'Envoi {server}',
@@ -35,6 +35,18 @@ export default {
       bridge: 'Proton Mail Bridge, sur cet ordinateur',
     },
   },
+  oauth: {
+    continue: 'Continuer avec {provider}',
+    or: 'ou avec un mot de passe',
+    waiting: 'Termine la connexion sur la page de {provider}',
+    waitingHelp: 'Elle vient de s’ouvrir dans ton navigateur. Thoda Mail prendra la suite.',
+    required: 'Utilise « Continuer avec {provider} », en haut de cette fenêtre. Aucun mot de passe à donner ici.',
+    connected: 'Connecté avec {provider}',
+    reconnect: 'Se reconnecter',
+    reconnected: 'Compte reconnecté',
+    available: 'Se passer du mot de passe d’application',
+    availableHelp: 'Connecte ce compte sur la page de son fournisseur. Tes messages restent en place.',
+  },
   manage: {
     title: 'Gestion des comptes',
     description: 'Serveurs, mot de passe, adresses d’envoi et signature de chaque compte.',
@@ -56,7 +68,7 @@ export default {
   remove: {
     title: 'Retirer {label} ?',
     titleNoAccount: 'Retirer le compte ?',
-    body: '{email} et sa copie locale des messages quittent Thoda Mail, ainsi que son mot de passe enregistré dans le trousseau. {strong} : tu peux ajouter le compte de nouveau à tout moment.',
+    body: '{email} et sa copie locale des messages quittent Thoda Mail, ainsi que son mot de passe ou son autorisation dans le trousseau. {strong} : tu peux ajouter le compte de nouveau à tout moment.',
     bodyStrong: 'Rien n’est supprimé sur le serveur',
     confirm: 'Retirer le compte',
     failed: 'Impossible de retirer le compte',

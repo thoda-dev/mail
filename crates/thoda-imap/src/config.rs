@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::oauth::OauthProvider;
+
 /// Chiffrement de la connexion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +46,9 @@ impl ServerConfig {
 pub struct ImapAccountConfig {
     pub imap: ServerConfig,
     pub smtp: Option<ServerConfig>,
+    /// Compte connecté sur la page de ce fournisseur : le trousseau garde un jeton de renouvellement au lieu d'un mot de passe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OauthProvider>,
 }
 
 #[cfg(test)]

@@ -6,10 +6,14 @@ const open = defineModel<boolean>('open', { default: false })
 const { t } = useI18n()
 const toast = useToast()
 
-const { email, password, displayName, busy, error, oauthOnly, config, source, editServers, canSubmit, submit } = useAddAccount(
+const { email, password, displayName, busy, error, oauthOnly, signingIn, config, source, editServers, canSubmit, submit, signIn, cancelSignIn } = useAddAccount(
   open,
   address => toast.add({ title: t('accounts.add.added'), description: t('accounts.add.syncing', { address }), icon: 'i-lucide-check' }),
 )
+
+const providers = useOauthProviders()
+/** Page à proposer quand le fournisseur refuse les mots de passe. */
+const requiredProvider = computed(() => providers.value.find(p => p === oauthOnly.value?.provider))
 
 function describe(server: ServerConfig) {
   return describeServer(server, t('accounts.add.securityNone'))
@@ -29,6 +33,27 @@ function describe(server: ServerConfig) {
         class="flex flex-col gap-4"
         @submit.prevent="submit"
       >
+        <template v-if="providers.length">
+          <OauthWaiting
+            v-if="signingIn"
+            :provider="signingIn"
+            @cancel="cancelSignIn"
+          />
+          <div
+            v-else
+            class="flex gap-2"
+          >
+            <OauthButton
+              v-for="provider in providers"
+              :key="provider"
+              :provider="provider"
+              :disabled="busy !== null"
+              class="flex-1"
+              @click="signIn(provider)"
+            />
+          </div>
+          <USeparator :label="t('accounts.oauth.or')" />
+        </template>
         <UFormField :label="t('accounts.add.address')">
           <UInput
             v-model="email"
@@ -48,6 +73,7 @@ function describe(server: ServerConfig) {
             v-model="password"
             type="password"
             autocomplete="current-password"
+            :disabled="busy === 'browser'"
             class="w-full"
           />
         </UFormField>
@@ -68,8 +94,8 @@ function describe(server: ServerConfig) {
           color="warning"
           variant="subtle"
           icon="i-lucide-lock"
-          :title="t('accounts.add.oauthTitle', { provider: oauthOnly })"
-          :description="t('accounts.add.oauthDescription')"
+          :title="t('accounts.add.oauthTitle', { provider: oauthOnly.name })"
+          :description="requiredProvider ? t('accounts.oauth.required', { provider: oauthName(requiredProvider) }) : t('accounts.add.oauthDescription')"
         />
         <UAlert
           v-else-if="error"
@@ -144,7 +170,7 @@ function describe(server: ServerConfig) {
           type="submit"
           form="add-account"
           :label="busy === 'searching' ? t('accounts.add.searching') : busy === 'connecting' ? t('accounts.add.connecting') : t('common.add')"
-          :loading="busy !== null"
+          :loading="busy === 'searching' || busy === 'connecting'"
           :disabled="!canSubmit"
         />
       </div>

@@ -11,6 +11,7 @@ mod filing;
 mod forward;
 mod groups;
 mod notify;
+mod oauth;
 mod people;
 mod prefs;
 mod quit;
@@ -66,6 +67,10 @@ fn specta_builder() -> Builder<tauri::Wry> {
             accounts::update_account_servers,
             accounts::sync_states,
             accounts::sync_now,
+            oauth::oauth_providers,
+            oauth::add_oauth_account,
+            oauth::reconnect_oauth_account,
+            oauth::cancel_oauth_sign_in,
             reading::open_thread,
             reading::message_thread,
             reading::message_content,
@@ -173,6 +178,7 @@ pub fn run() {
                 account_locks: Default::default(),
                 account_ids: Default::default(),
                 picked_files: Default::default(),
+                sign_ins: Default::default(),
             };
             attachments::drop_legacy_cache(app.handle());
             attachments::drop_draft_files(app.handle());

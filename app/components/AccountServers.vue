@@ -16,8 +16,16 @@ const saving = ref(false)
 const discovering = ref(false)
 /** Origine des réglages qui viennent d'être retrouvés, pas encore enregistrés. */
 const discovered = ref<Source | null>(null)
+const providers = useOauthProviders()
 /** Boîte enregistrée : un autre hôte, port ou identifiant peut en désigner une autre, dont la copie locale repart de zéro. */
 const saved = ref<{ host: string, port: number, username: string } | null>(null)
+
+/** Connexion dans le navigateur : celle du compte, ou celle qui pourrait remplacer son mot de passe. */
+const oauthProvider = computed(() => {
+  if (config.value?.oauth) return config.value.oauth
+  const provider = saved.value && oauthProviderOf(saved.value.host)
+  return provider && providers.value.includes(provider) ? provider : null
+})
 
 const otherMailbox = computed(() => {
   const imap = config.value?.imap
@@ -118,8 +126,16 @@ async function save() {
         @click="load"
       />
     </div>
+    <AccountOauth
+      v-else-if="config && oauthProvider"
+      :key="account.id"
+      :account="account"
+      :provider="oauthProvider"
+      :config="config"
+      @connected="load"
+    />
     <form
-      v-else-if="config"
+      v-if="!loadError && config && !config.oauth"
       class="flex flex-col gap-4"
       @submit.prevent="save"
     >

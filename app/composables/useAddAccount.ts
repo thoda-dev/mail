@@ -2,17 +2,19 @@ import { computed, ref, watch } from 'vue'
 import type { Ref } from 'vue'
 import { commands } from '~/bindings'
 import { t } from '~/i18n'
-import type { ImapAccountConfig_Deserialize, ServerConfig, Source } from '~/bindings'
+import type { ImapAccountConfig_Deserialize, OauthProvider, ServerConfig, Source } from '~/bindings'
 
-/** Formulaire d'ajout de compte : recherche des réglages, puis connexion. Une réponse arrivée après une remise à zéro (adresse changée, fenêtre fermée ou rouverte) ne touche plus au formulaire. */
+/** Formulaire d'ajout de compte : connexion dans le navigateur (Google, Microsoft), ou recherche des réglages puis connexion par mot de passe. Une réponse arrivée après une remise à zéro (adresse changée, fenêtre fermée ou rouverte) ne touche plus au formulaire. */
 export function useAddAccount(open: Ref<boolean>, onAdded: (email: string) => void) {
   const email = ref('')
   const password = ref('')
   const displayName = ref('')
-  const busy = ref<'searching' | 'connecting' | null>(null)
+  const busy = ref<'searching' | 'connecting' | 'browser' | null>(null)
   const error = ref<string | null>(null)
-  /** Fournisseur qui n'accepte que sa propre page de connexion (OAuth). */
-  const oauthOnly = ref<string | null>(null)
+  /** Fournisseur qui n'accepte que sa propre page de connexion (OAuth) ; `provider` manque si l'appli ne sait pas l'ouvrir. */
+  const oauthOnly = ref<{ name: string, provider: OauthProvider | null } | null>(null)
+  /** Fournisseur dont la page est ouverte dans le navigateur. */
+  const signingIn = ref<OauthProvider | null>(null)
   const config = ref<ImapAccountConfig_Deserialize | null>(null)
   const source = ref<Source | null>(null)
   /** Adresse pour laquelle `config` a été trouvée : changer d'adresse relance la recherche. */
@@ -31,6 +33,7 @@ export function useAddAccount(open: Ref<boolean>, onAdded: (email: string) => vo
     busy.value = null
     error.value = null
     oauthOnly.value = null
+    signingIn.value = null
     config.value = null
     source.value = null
     configFor.value = ''
@@ -38,7 +41,10 @@ export function useAddAccount(open: Ref<boolean>, onAdded: (email: string) => vo
   }
 
   watch(open, (isOpen) => {
-    if (!isOpen) return
+    if (!isOpen) {
+      cancelSignIn()
+      return
+    }
     email.value = ''
     password.value = ''
     displayName.value = ''
@@ -66,7 +72,7 @@ export function useAddAccount(open: Ref<boolean>, onAdded: (email: string) => vo
       if (!current() || normalized.value !== searched) return
       configFor.value = searched
       if (found.kind === 'oauthOnly') {
-        oauthOnly.value = found.providerName
+        oauthOnly.value = { name: found.providerName, provider: found.provider }
         return
       }
       if (found.kind === 'notFound') {
@@ -100,7 +106,41 @@ export function useAddAccount(open: Ref<boolean>, onAdded: (email: string) => vo
     }
   }
 
-  return { email, password, displayName, busy, error, oauthOnly, config, source, editServers, canSubmit, submit }
+  /** Le compte est choisi sur la page du fournisseur : l'adresse saisie ici ne sert pas. */
+  async function signIn(provider: OauthProvider) {
+    if (busy.value) return
+    reset()
+    const started = generation
+    const current = () => started === generation && open.value
+    busy.value = 'browser'
+    signingIn.value = provider
+    try {
+      const address = await commands.addOauthAccount(provider, displayName.value.trim() || null)
+      onAdded(address)
+      if (current()) {
+        // Avant de fermer : il n'y a plus rien à abandonner.
+        reset()
+        open.value = false
+      }
+    }
+    catch (e) {
+      if (current()) error.value = String(e)
+    }
+    finally {
+      if (current()) {
+        busy.value = null
+        signingIn.value = null
+      }
+    }
+  }
+
+  function cancelSignIn() {
+    if (busy.value !== 'browser') return
+    void commands.cancelOauthSignIn()
+    reset()
+  }
+
+  return { email, password, displayName, busy, error, oauthOnly, signingIn, config, source, editServers, canSubmit, submit, signIn, cancelSignIn }
 }
 
 /** Réglages à compléter quand rien n'a été trouvé : les noms d'hôte les plus courants. */

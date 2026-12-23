@@ -17,6 +17,7 @@ use specta::Type;
 
 use crate::config::{ImapAccountConfig, Security, ServerConfig};
 use crate::connect::probe;
+use crate::oauth::OauthProvider;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const ISPDB: &str = "https://autoconfig.thunderbird.net/v1.1/";
@@ -41,9 +42,12 @@ pub enum Discovery {
         config: ImapAccountConfig,
         source: Source,
     },
-    /// Le fournisseur n'accepte que OAuth (Outlook, Hotmail…), pas encore pris en charge.
+    /// Le fournisseur n'accepte que OAuth (Outlook, Hotmail…). `provider` manque s'il n'est pas pris en charge.
     #[serde(rename_all = "camelCase")]
-    OauthOnly { provider_name: String },
+    OauthOnly {
+        provider_name: String,
+        provider: Option<OauthProvider>,
+    },
     /// Rien trouvé : formulaire manuel.
     NotFound,
 }
@@ -151,7 +155,13 @@ async fn fetch_config(http: &reqwest::Client, url: &str, ctx: &Ctx<'_>, source: 
     let xml = response.text().await.ok()?;
     match parse_autoconfig(&xml, ctx.email, ctx.local, ctx.domain) {
         Autoconfig::Config(config) => Some(Discovery::Found { config, source }),
-        Autoconfig::OauthOnly(provider_name) => Some(Discovery::OauthOnly { provider_name }),
+        Autoconfig::OauthOnly {
+            provider_name,
+            provider,
+        } => Some(Discovery::OauthOnly {
+            provider_name,
+            provider,
+        }),
         Autoconfig::Unusable => None,
     }
 }
@@ -160,7 +170,10 @@ async fn fetch_config(http: &reqwest::Client, url: &str, ctx: &Ctx<'_>, source: 
 pub enum Autoconfig {
     Config(ImapAccountConfig),
     /// IMAP seulement par OAuth ; porte le nom affiché du fournisseur.
-    OauthOnly(String),
+    OauthOnly {
+        provider_name: String,
+        provider: Option<OauthProvider>,
+    },
     Unusable,
 }
 
@@ -184,7 +197,7 @@ pub fn parse_autoconfig(xml: &str, email: &str, local: &str, domain: &str) -> Au
             .map(|a| a.trim().to_lowercase())
             .collect()
     };
-    // Sans précision, le mot de passe est la règle ; OAuth seul ne nous sert pas.
+    // Sans précision, le mot de passe est la règle.
     let by_password = |n: &roxmltree::Node<'_, '_>| {
         let a = auths(n);
         a.is_empty() || a.iter().any(|a| a.starts_with("password"))
@@ -220,20 +233,32 @@ pub fn parse_autoconfig(xml: &str, email: &str, local: &str, domain: &str) -> Au
     };
     if let Some(imap) = servers("incomingServer", "imap").into_iter().next() {
         let smtp = servers("outgoingServer", "smtp").into_iter().next();
-        return Autoconfig::Config(ImapAccountConfig { imap, smtp });
+        return Autoconfig::Config(ImapAccountConfig {
+            imap,
+            smtp,
+            oauth: None,
+        });
     }
-    let oauth_imap = provider.children().any(|n| {
+    let oauth_imap = provider.children().find(|n| {
         n.has_tag_name("incomingServer")
             && n.attribute("type") == Some("imap")
-            && auths(&n).iter().any(|a| a == "oauth2")
+            && auths(n).iter().any(|a| a == "oauth2")
     });
-    if oauth_imap {
+    if let Some(imap) = oauth_imap {
         let name = provider
             .children()
             .find(|c| c.has_tag_name("displayName"))
             .and_then(|c| c.text())
             .map_or_else(|| domain.to_owned(), |t| t.trim().to_owned());
-        return Autoconfig::OauthOnly(name);
+        let host = imap
+            .children()
+            .find(|c| c.has_tag_name("hostname"))
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        return Autoconfig::OauthOnly {
+            provider_name: name,
+            provider: OauthProvider::for_host(host),
+        };
     }
     Autoconfig::Unusable
 }
@@ -249,7 +274,14 @@ async fn mx_base_domain(resolver: &TokioResolver, domain: &str) -> Option<String
             _ => None,
         })
         .min_by_key(|(pref, _)| *pref)?;
-    base_domain(&best.1)
+    base_domain(&best.1).map(|d| {
+        // Nouveaux serveurs MX de Microsoft 365, absents de l'ISPDB.
+        if d.eq_ignore_ascii_case("mx.microsoft") {
+            "outlook.com".into()
+        } else {
+            d
+        }
+    })
 }
 
 fn base_domain(host: &str) -> Option<String> {
@@ -292,7 +324,11 @@ async fn from_srv(resolver: &TokioResolver, email: &str, domain: &str) -> Option
         Some(s) => Some(s),
         None => srv("_submission._tcp", Security::Starttls).await,
     };
-    Some(ImapAccountConfig { imap, smtp })
+    Some(ImapAccountConfig {
+        imap,
+        smtp,
+        oauth: None,
+    })
 }
 
 /// Dernier recours : les noms d'hôte habituels. Seul l'IMAP est vérifié ; le SMTP est déduit.
@@ -325,6 +361,7 @@ async fn guess(email: &str, domain: &str) -> Option<ImapAccountConfig> {
                         username: email.to_owned(),
                         certificate: None,
                     }),
+                    oauth: None,
                 });
             }
         }
@@ -403,7 +440,10 @@ mod tests {
         </emailProvider></clientConfig>"#;
         assert_eq!(
             parse_autoconfig(xml, "a@outlook.fr", "a", "outlook.fr"),
-            Autoconfig::OauthOnly("Outlook.com (Microsoft)".into())
+            Autoconfig::OauthOnly {
+                provider_name: "Outlook.com (Microsoft)".into(),
+                provider: Some(OauthProvider::Microsoft),
+            }
         );
     }
 
